@@ -1,0 +1,19 @@
+name: Apple SwiftPM Check
+
+on:
+  push:
+    paths:
+      - "bulusky_tv_apple/**"
+      - ".github/workflows/apple-build.yml"
+  pull_request:
+
+jobs:
+  build-apple-core:
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: bulusky_tv_apple
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build BuluskyCore Swift Package
+        run: swift build -c release

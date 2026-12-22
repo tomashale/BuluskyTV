@@ -1,0 +1,62 @@
+openapi: 3.1.0
+info:
+  title: bulusky TV - Sync, Pairing & OTA API
+  version: 1.0.0
+  description: Six-platform protocol for pairing, encrypted config sync, OTA manifest delivery, and sanitized diagnostics.
+servers:
+  - url: https://api.buluskytv.example/v1
+paths:
+  /pairing/sessions:
+    post:
+      summary: Create short-lived QR / 6-digit pairing session (TV or Desktop host)
+      responses:
+        "201":
+          description: Session created with expiring token
+  /pairing/sessions/{sessionId}/authorize:
+    post:
+      summary: Authorize pairing using code, short-lived token, and anti-replay nonce
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Authorized }
+        "401": { description: Invalid code or expired token }
+        "409": { description: Replay detected }
+  /pairing/sessions/{sessionId}/revoke:
+    post:
+      summary: Revoke paired device authorization
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Revoked }
+  /sync/profile:
+    get:
+      summary: Pull encrypted user settings, favorites, and subscription metadata
+      responses:
+        "200": { description: Synced profile snapshot }
+    put:
+      summary: Push encrypted user settings snapshot (no plaintext credentials)
+      responses:
+        "200": { description: Snapshot saved }
+  /ota/latest:
+    get:
+      summary: Fetch latest OTA release manifest for a specific platform target
+      parameters:
+        - name: platform
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [android_mobile, android_tv, ios, ipados, macos, windows]
+      responses:
+        "200": { description: Platform-specific OTA manifest with SHA-256 }
+  /diagnostics/report:
+    post:
+      summary: Submit user-consented, pre-sanitized playback diagnostic report
+      responses:
+        "202": { description: Accepted }

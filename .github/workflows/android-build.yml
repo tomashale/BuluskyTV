@@ -1,0 +1,32 @@
+name: Android Mobile & TV Build
+
+on:
+  push:
+    paths:
+      - "bulusky_tv_android/**"
+      - ".github/workflows/android-build.yml"
+  pull_request:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bulusky_tv_android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Assemble Mobile & TV Debug APKs
+        run: gradle :app-mobile:assembleDebug :app-tv:assembleDebug --no-daemon
+      - name: Upload Debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-android-debug-apks
+          path: |
+            bulusky_tv_android/app-mobile/build/outputs/apk/debug/*.apk
+            bulusky_tv_android/app-tv/build/outputs/apk/debug/*.apk

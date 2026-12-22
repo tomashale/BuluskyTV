@@ -1,0 +1,224 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://buluskytv.local/schemas/nova-core-v1.json",
+  "title": "bulusky TV Core Data Protocol v1.0",
+  "type": "object",
+  "properties": {
+    "protocolVersion": { "type": "string", "const": "1.0.0" },
+    "subscriptions": { "type": "array", "items": { "$ref": "#/$defs/Subscription" } },
+    "channels": { "type": "array", "items": { "$ref": "#/$defs/Channel" } },
+    "channelGroups": { "type": "array", "items": { "$ref": "#/$defs/ChannelGroup" } },
+    "epgPrograms": { "type": "array", "items": { "$ref": "#/$defs/EpgProgram" } },
+    "favorites": { "type": "array", "items": { "$ref": "#/$defs/Favorite" } },
+    "playbackHistory": { "type": "array", "items": { "$ref": "#/$defs/PlaybackHistory" } },
+    "userSettings": { "$ref": "#/$defs/UserSettings" },
+    "devicePairings": { "type": "array", "items": { "$ref": "#/$defs/DevicePairing" } },
+    "playbackDiagnostics": { "type": "array", "items": { "$ref": "#/$defs/PlaybackDiagnostics" } },
+    "videoCapabilities": { "type": "array", "items": { "$ref": "#/$defs/VideoCapability" } },
+    "playbackQualitySettings": { "$ref": "#/$defs/PlaybackQualitySettings" }
+  },
+  "$defs": {
+    "Platform": {
+      "type": "string",
+      "enum": ["android_mobile", "android_tv", "ios", "ipados", "macos", "windows"]
+    },
+    "ChannelStatus": {
+      "type": "string",
+      "enum": [
+        "unchecked",
+        "available",
+        "check_failed",
+        "network_error",
+        "auth_failed",
+        "temporarily_unreachable",
+        "unsupported_format"
+      ]
+    },
+    "ChannelCategory": {
+      "type": "string",
+      "enum": [
+        "domestic",
+        "overseas",
+        "hk_mo_tw",
+        "sports",
+        "news",
+        "movies",
+        "tv_series",
+        "kids",
+        "music",
+        "adult",
+        "other"
+      ]
+    },
+    "HdrType": {
+      "type": "string",
+      "enum": ["sdr", "hlg", "hdr10", "hdr10_plus", "dolby_vision_p5", "dolby_vision_p7", "dolby_vision_p8"]
+    },
+    "DolbyVisionMode": {
+      "type": "string",
+      "enum": ["auto", "on", "off"]
+    },
+    "Subscription": {
+      "type": "object",
+      "required": ["id", "name", "sourceType", "enabled", "createdAt", "updatedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["m3u_url", "m3u_local", "xtream_codes", "custom"] },
+        "sourceUrlMasked": { "type": "string", "description": "Redacted URL safe for UI/logs" },
+        "epgUrl": { "type": ["string", "null"] },
+        "enabled": { "type": "boolean" },
+        "autoRefreshMinutes": { "type": "integer", "minimum": 0 },
+        "lastRefreshAt": { "type": ["string", "null"], "format": "date-time" },
+        "lastStatus": { "type": "string" },
+        "channelCount": { "type": "integer", "minimum": 0 },
+        "credentialRef": { "type": ["string", "null"], "description": "Keychain/Keystore/DPAPI reference ID; never plaintext password" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Channel": {
+      "type": "object",
+      "required": ["id", "subscriptionId", "name", "streamUrl", "category", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "subscriptionId": { "type": "string" },
+        "name": { "type": "string" },
+        "streamUrl": { "type": "string" },
+        "tvgId": { "type": ["string", "null"] },
+        "tvgName": { "type": ["string", "null"] },
+        "logoUrl": { "type": ["string", "null"] },
+        "rawGroup": { "type": ["string", "null"] },
+        "category": { "$ref": "#/$defs/ChannelCategory" },
+        "categoryManualOverride": { "type": "boolean" },
+        "status": { "$ref": "#/$defs/ChannelStatus" },
+        "statusMessage": { "type": ["string", "null"] },
+        "httpHeaders": { "type": "object", "additionalProperties": { "type": "string" } },
+        "detectedFormat": { "type": ["string", "null"] }
+      }
+    },
+    "ChannelGroup": {
+      "type": "object",
+      "required": ["id", "category", "displayName", "sortOrder"],
+      "properties": {
+        "id": { "type": "string" },
+        "category": { "$ref": "#/$defs/ChannelCategory" },
+        "displayName": { "type": "string" },
+        "sortOrder": { "type": "integer" },
+        "isProtected": { "type": "boolean" }
+      }
+    },
+    "EpgProgram": {
+      "type": "object",
+      "required": ["id", "channelTvgId", "title", "startUtc", "endUtc"],
+      "properties": {
+        "id": { "type": "string" },
+        "channelTvgId": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "category": { "type": ["string", "null"] },
+        "startUtc": { "type": "string", "format": "date-time" },
+        "endUtc": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Favorite": {
+      "type": "object",
+      "required": ["id", "channelKey", "createdAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "channelKey": { "type": "string", "description": "Stable key independent of subscription refresh" },
+        "subscriptionId": { "type": ["string", "null"] },
+        "channelName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "PlaybackHistory": {
+      "type": "object",
+      "required": ["id", "channelKey", "playedAt", "durationSeconds"],
+      "properties": {
+        "id": { "type": "string" },
+        "channelKey": { "type": "string" },
+        "channelName": { "type": "string" },
+        "playedAt": { "type": "string", "format": "date-time" },
+        "durationSeconds": { "type": "integer", "minimum": 0 },
+        "lastPositionSeconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "UserSettings": {
+      "type": "object",
+      "required": ["schemaVersion", "overseasProtectionEnabled", "adultProtectionEnabled"],
+      "properties": {
+        "schemaVersion": { "type": "string" },
+        "overseasProtectionEnabled": { "type": "boolean" },
+        "overseasPasswordHash": { "type": ["string", "null"] },
+        "adultProtectionEnabled": { "type": "boolean" },
+        "adultPasswordHash": { "type": ["string", "null"] },
+        "preferredLanguage": { "type": "string" },
+        "preferredAudioLang": { "type": ["string", "null"] },
+        "preferredSubtitleLang": { "type": ["string", "null"] },
+        "cloudSyncEnabled": { "type": "boolean" },
+        "aiCloudDiagnosisConsent": { "type": "boolean" }
+      }
+    },
+    "DevicePairing": {
+      "type": "object",
+      "required": ["sessionId", "deviceId", "platform", "pairingCode", "expiresAt", "status"],
+      "properties": {
+        "sessionId": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "platform": { "$ref": "#/$defs/Platform" },
+        "pairingCode": { "type": "string", "pattern": "^[0-9]{6}$" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["pending", "authorized", "expired", "revoked"] }
+      }
+    },
+    "PlaybackDiagnostics": {
+      "type": "object",
+      "required": ["id", "timestamp", "platform", "errorCategory", "summary", "sanitized"],
+      "properties": {
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "platform": { "$ref": "#/$defs/Platform" },
+        "errorCategory": { "type": "string" },
+        "errorCode": { "type": ["string", "null"] },
+        "httpStatus": { "type": ["integer", "null"] },
+        "decoderMode": { "type": ["string", "null"], "enum": ["hardware", "software", null] },
+        "resolution": { "type": ["string", "null"] },
+        "hdrStatus": { "$ref": "#/$defs/HdrType" },
+        "dolbyVisionActive": { "type": "boolean" },
+        "summary": { "type": "string" },
+        "recommendations": { "type": "array", "items": { "type": "string" } },
+        "sanitized": { "type": "boolean", "const": true }
+      }
+    },
+    "VideoCapability": {
+      "type": "object",
+      "required": ["platform", "deviceModel", "osVersion", "maxWidth", "maxHeight", "supportedVideoCodecs", "supportedHdrTypes"],
+      "properties": {
+        "platform": { "$ref": "#/$defs/Platform" },
+        "deviceModel": { "type": "string" },
+        "osVersion": { "type": "string" },
+        "maxWidth": { "type": "integer", "minimum": 0 },
+        "maxHeight": { "type": "integer", "minimum": 0 },
+        "hardwareDecodeSupported": { "type": "boolean" },
+        "supportedVideoCodecs": { "type": "array", "items": { "type": "string" } },
+        "supportedAudioCodecs": { "type": "array", "items": { "type": "string" } },
+        "supportedHdrTypes": { "type": "array", "items": { "$ref": "#/$defs/HdrType" } },
+        "displaySupportsHdr": { "type": "boolean" },
+        "hdmiOutputCapable": { "type": "boolean" }
+      }
+    },
+    "PlaybackQualitySettings": {
+      "type": "object",
+      "required": ["qualityPreset", "dolbyVisionMode", "preferHardwareDecode"],
+      "properties": {
+        "qualityPreset": { "type": "string", "enum": ["auto", "4k_uhd", "1080p", "720p", "480p", "original"] },
+        "dolbyVisionMode": { "$ref": "#/$defs/DolbyVisionMode" },
+        "preferHardwareDecode": { "type": "boolean" },
+        "autoBitrateFallback": { "type": "boolean" },
+        "aspectRatio": { "type": "string", "enum": ["fit", "fill", "16:9", "4:3", "original"] }
+      }
+    }
+  }
+}

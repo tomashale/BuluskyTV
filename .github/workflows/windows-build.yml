@@ -1,0 +1,22 @@
+name: Windows WinUI 3 Build
+
+on:
+  push:
+    paths:
+      - "bulusky_tv_windows/**"
+      - ".github/workflows/windows-build.yml"
+  pull_request:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: bulusky_tv_windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Restore & Build x64 Release
+        run: dotnet build BuluskyTV.Windows.csproj -c Release -p:Platform=x64

@@ -1,0 +1,17 @@
+#EXTM3U x-tvg-url="https://example.invalid/epg/guide.xml"
+#EXTINF:-1 tvg-id="cctv1" tvg-name="CCTV-1 综合" tvg-logo="https://example.invalid/logo/cctv1.png" group-title="国内频道",CCTV-1 综合高清
+#EXTVLCOPT:http-user-agent=BuluskyTV/1.0
+#EXTVLCOPT:http-referrer=https://example.invalid/live
+https://example.invalid/live/cctv1/index.m3u8
+#EXTINF:-1 tvg-id="tvb_jade" tvg-name="TVB 翡翠台" group-title="港澳台频道",TVB 翡翠台
+https://example.invalid/live/翡翠台.ts|User-Agent=CustomUA/2.0&Referer=https://example.invalid/hk
+#EXTINF:-1 tvg-id="espn_hd" group-title="Sports",ESPN HD
+https://example.invalid/sports/espn.mpd
+#EXTINF:-1 tvg-id="hbo_4k" group-title="Movies",HBO 4K Cinema
+https://example.invalid/movies/hbo.m3u8
+#EXTINF:-1 tvg-id="broken_entry" group-title="测试",损坏的地址频道
+not_a_valid_url_without_scheme
+#EXTINF:-1 tvg-id="adult_01" group-title="成人频道",Adult Night 18+
+https://example.invalid/adult/stream.m3u8
+#EXTINF:-1 tvg-id="jp_nhk" group-title="海外频道",NHK General
+https://example.invalid/world/nhk.m3u8

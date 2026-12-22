@@ -1,0 +1,141 @@
+package com.bulusky.tv.mobile
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.ui.PlayerView
+import com.bulusky.tv.core.DolbyVisionMode
+import com.bulusky.tv.core.Platform
+import com.bulusky.tv.player.AndroidDeviceDetector
+import com.bulusky.tv.player.Media3PlayerAdapter
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    MobileAppShell(
+                        adapterFactory = { onError ->
+                            Media3PlayerAdapter(this, Platform.ANDROID_MOBILE, onError)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private enum class MobileTab(val label: String) {
+    HOME("首页"),
+    LIVE("直播"),
+    SUBSCRIPTIONS("订阅"),
+    DIAGNOSTICS("诊断")
+}
+
+@Composable
+private fun MobileAppShell(
+    adapterFactory: ((String) -> Unit) -> Media3PlayerAdapter
+) {
+    var currentTab by remember { mutableStateOf(MobileTab.HOME) }
+    var lastError by remember { mutableStateOf<String?>(null) }
+    val playerAdapter = remember { adapterFactory { lastError = it } }
+    val capability = remember { playerAdapter.probeVideoCapability() }
+    val deviceInfo = remember { AndroidDeviceDetector.detect(Platform.ANDROID_MOBILE, "1.0.0", 100) }
+    var dvMode by remember { mutableStateOf(DolbyVisionMode.AUTO) }
+
+    DisposableEffect(Unit) {
+        onDispose { playerAdapter.release() }
+    }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                MobileTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = currentTab == tab,
+                        onClick = { currentTab = tab },
+                        icon = {},
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("bulusky TV", style = MaterialTheme.typography.headlineSmall)
+            when (currentTab) {
+                MobileTab.HOME -> {
+                    Text("设备: ${deviceInfo.manufacturer} ${deviceInfo.model} | Android ${deviceInfo.osVersion} (${deviceInfo.abi})")
+                    Text("当前版本: v${deviceInfo.appVersionName} (${deviceInfo.appVersionCode}) — 在线升级已就绪（HTTPS + SHA-256 校验）")
+                    Text("设备分辨率上限: ${capability.maxWidth}x${capability.maxHeight}")
+                    Text("支持 HDR: ${capability.supportedHdrTypes.joinToString { it.name }}")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DolbyVisionMode.entries.forEach { mode ->
+                            Button(onClick = {
+                                dvMode = mode
+                                playerAdapter.dolbyVisionMode = mode
+                            }) {
+                                Text(if (dvMode == mode) "DV: ${mode.name} ✓" else mode.name)
+                            }
+                        }
+                    }
+                }
+                MobileTab.LIVE -> {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp),
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                player = playerAdapter.getOrCreatePlayer()
+                            }
+                        }
+                    )
+                    lastError?.let { Text("播放诊断: $it", color = MaterialTheme.colorScheme.error) }
+                }
+                MobileTab.SUBSCRIPTIONS -> {
+                    Text("支持 M3U / M3U8 / Xtream Codes / XMLTV 与手机扫码传输配置。")
+                }
+                MobileTab.DIAGNOSTICS -> {
+                    Text("硬件解码: ${if (capability.hardwareDecodeSupported) "可用" else "不可用"}")
+                    Text("视频编码: ${capability.supportedVideoCodecs.joinToString()}")
+                    Text("音频编码: ${capability.supportedAudioCodecs.joinToString()}")
+                    Spacer(Modifier.height(4.dp))
+                    lastError?.let { Text("最近异常: $it") } ?: Text("当前无播放异常记录。")
+                }
+            }
+        }
+    }
+}

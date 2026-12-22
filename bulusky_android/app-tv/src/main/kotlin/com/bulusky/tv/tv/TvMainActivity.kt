@@ -1,0 +1,124 @@
+package com.bulusky.tv.tv
+
+import android.os.Bundle
+import android.view.KeyEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.ui.PlayerView
+import com.bulusky.tv.core.Platform
+import com.bulusky.tv.player.AndroidDeviceDetector
+import com.bulusky.tv.player.Media3PlayerAdapter
+
+class TvMainActivity : ComponentActivity() {
+    private var onChannelStep: ((Int) -> Unit)? = null
+    private var onToggleOverlay: ((String) -> Unit)? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    TvAppShell(
+                        adapterFactory = { onError ->
+                            Media3PlayerAdapter(this, Platform.ANDROID_TV, onError)
+                        },
+                        registerKeyCallbacks = { stepCb, overlayCb ->
+                            onChannelStep = stepCb
+                            onToggleOverlay = overlayCb
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    // D-pad remote control mapping compliant with Android TV rules.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
+                onChannelStep?.invoke(-1)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                onChannelStep?.invoke(1)
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                onToggleOverlay?.invoke("channels")
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                onToggleOverlay?.invoke("epg")
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                onToggleOverlay?.invoke("controls")
+                true
+            }
+            else -> super.onKeyDown(keyCode, event)
+        }
+    }
+}
+
+@Composable
+private fun TvAppShell(
+    adapterFactory: ((String) -> Unit) -> Media3PlayerAdapter,
+    registerKeyCallbacks: (((Int) -> Unit), ((String) -> Unit)) -> Unit
+) {
+    val playerAdapter = remember { adapterFactory {} }
+    val capability = remember { playerAdapter.probeVideoCapability() }
+    val deviceInfo = remember { AndroidDeviceDetector.detect(Platform.ANDROID_TV, "1.0.0", 100) }
+    var overlay by remember { mutableStateOf("controls") }
+    var channelOffset by remember { mutableStateOf(0) }
+
+    DisposableEffect(Unit) {
+        registerKeyCallbacks(
+            { delta -> channelOffset += delta },
+            { panel -> overlay = panel }
+        )
+        onDispose { playerAdapter.release() }
+    }
+
+    Row(modifier = Modifier.fillMaxSize().padding(24.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+        Column(modifier = Modifier.width(260.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("bulusky TV", style = MaterialTheme.typography.headlineSmall)
+            Text("${deviceInfo.model} | Android ${deviceInfo.osVersion} | v${deviceInfo.appVersionName}")
+            Text("输出上限: ${capability.maxWidth}x${capability.maxHeight}")
+            Text("HDR: ${capability.supportedHdrTypes.joinToString { it.name }}")
+            Text("当前面板: $overlay (索引偏移: $channelOffset)")
+            Button(onClick = { overlay = "channels" }) { Text("频道列表 (左键)") }
+            Button(onClick = { overlay = "epg" }) { Text("EPG 指南 (右键)") }
+            Button(onClick = { overlay = "qr_pair" }) { Text("手机扫码配置") }
+            Button(onClick = { overlay = "diagnostics" }) { Text("AI 诊断") }
+            Button(onClick = { overlay = "ota" }) { Text("版本与在线升级") }
+        }
+        AndroidView(
+            modifier = Modifier.weight(1f).fillMaxSize(),
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    player = playerAdapter.getOrCreatePlayer()
+                }
+            }
+        )
+    }
+}

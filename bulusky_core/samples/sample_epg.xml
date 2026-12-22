@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="BuluskySampleEPG">
+  <channel id="cctv1">
+    <display-name>CCTV-1 综合</display-name>
+  </channel>
+  <programme start="20261222180000 +0800" stop="20261222190000 +0800" channel="cctv1">
+    <title>傍晚资讯</title>
+    <desc>测试节目简介</desc>
+    <category>新闻</category>
+  </programme>
+  <programme start="20261222190000 +0800" stop="20261222193000 +0800" channel="cctv1">
+    <title>晚间新闻联播</title>
+    <desc>下一档测试节目</desc>
+    <category>新闻</category>
+  </programme>
+</tv>

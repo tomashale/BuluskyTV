@@ -1,0 +1,15 @@
+[
+  {
+    "num": 1,
+    "name": "BBC News HD",
+    "stream_id": 1001,
+    "category_id": "10",
+    "epg_channel_id": "bbc_news",
+    "stream_icon": "https://example.invalid/logo/bbc.png"
+  },
+  {
+    "num": 2,
+    "name": "Missing Stream ID",
+    "category_id": "10"
+  }
+]

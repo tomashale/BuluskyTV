@@ -1,0 +1,77 @@
+{
+  "schemaVersion": "1.0.0",
+  "platforms": {
+    "android_mobile": {
+      "platform": "android_mobile",
+      "versionName": "1.1.0",
+      "versionCode": 110,
+      "packageName": "com.bulusky.tv.mobile",
+      "minOSVersion": "7.0",
+      "downloadUrl": "https://updates.buluskytv.example/android/bulusky-tv-mobile-1.1.0.apk",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "releaseNotes": "1. 新增在线升级与版本说明页\n2. 自动识别设备型号与 Android 版本\n3. 优化订阅解析与异常提示",
+      "mandatory": false,
+      "publishedAt": "2026-12-22T00:00:00Z"
+    },
+    "android_tv": {
+      "platform": "android_tv",
+      "versionName": "1.1.0",
+      "versionCode": 110,
+      "packageName": "com.bulusky.tv.tv",
+      "minOSVersion": "7.0",
+      "downloadUrl": "https://updates.buluskytv.example/android-tv/bulusky-tv-1.1.0.apk",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "releaseNotes": "1. 新增电视端在线升级与设备识别\n2. 优化 D-pad 遥控器切台响应\n3. 增强 HDR/Dolby Vision 状态显示",
+      "mandatory": false,
+      "publishedAt": "2026-12-22T00:00:00Z"
+    },
+    "ios": {
+      "platform": "ios",
+      "versionName": "1.1.0",
+      "versionCode": 110,
+      "packageName": "com.bulusky.tv.ios",
+      "minOSVersion": "17.0",
+      "downloadUrl": "https://apps.apple.com/app/bulusky-tv",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "releaseNotes": "1. 新增 App Store 版本检查与更新提醒\n2. 新增实时遥测、音轨字幕切换与指数退避重连\n3. 密码页支持自助修改与恢复码重置",
+      "mandatory": false,
+      "publishedAt": "2026-12-22T00:00:00Z"
+    },
+    "ipados": {
+      "platform": "ipados",
+      "versionName": "1.1.0",
+      "versionCode": 110,
+      "packageName": "com.bulusky.tv.ipados",
+      "minOSVersion": "17.0",
+      "downloadUrl": "https://apps.apple.com/app/bulusky-tv",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "releaseNotes": "1. 优化三栏大屏布局与多窗口体验\n2. 新增设备版本识别与版本更新说明\n3. 同步遥测栏与音轨字幕切换",
+      "mandatory": false,
+      "publishedAt": "2026-12-22T00:00:00Z"
+    },
+    "macos": {
+      "platform": "macos",
+      "versionName": "1.1.0",
+      "versionCode": 110,
+      "packageName": "com.bulusky.tv.macos",
+      "minOSVersion": "14.0",
+      "downloadUrl": "https://updates.buluskytv.example/macos/bulusky-tv-1.1.0.dmg",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "releaseNotes": "1. 支持 Sparkle/Developer ID 合规升级检测\n2. 优化菜单快捷键、文件拖放与 Inspector 诊断栏\n3. 新增 Apple Silicon/Intel 与 macOS 版本识别",
+      "mandatory": false,
+      "publishedAt": "2026-12-22T00:00:00Z"
+    },
+    "windows": {
+      "platform": "windows",
+      "versionName": "1.1.0",
+      "versionCode": 110,
+      "packageName": "BuluskyTV.Windows",
+      "minOSVersion": "10.0.19041",
+      "downloadUrl": "https://updates.buluskytv.example/windows/bulusky-tv-1.1.0.msix",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "releaseNotes": "1. 新增 Windows 在线升级清单校验与版本说明\n2. 自动识别 Windows 10/11 版本与架构\n3. 预留 Media Foundation 与合规 FFmpeg 引擎切换",
+      "mandatory": false,
+      "publishedAt": "2026-12-22T00:00:00Z"
+    }
+  }
+}
