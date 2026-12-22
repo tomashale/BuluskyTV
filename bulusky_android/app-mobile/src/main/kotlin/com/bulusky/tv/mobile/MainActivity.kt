@@ -118,6 +118,7 @@ private fun MobileAppShell(
                         var showAdultUnlockDialog by remember { mutableStateOf(false) }
                         var adultCategoryVisible by remember { mutableStateOf(false) }
                         var adultPwdInput by remember { mutableStateOf("") }
+    var adultPwdError by remember { mutableStateOf("") }
 
                         val ctx = LocalContext.current
     if (showAdultUnlockDialog) {
@@ -139,11 +140,12 @@ private fun MobileAppShell(
 val savedHash = prefs.getString("adult_pwd_hash", null)
 val ok = if (savedHash.isNullOrBlank()) {
     if (adultPwdInput.length >= 4) {
+        adultPwdError = ""
         prefs.edit().putString("adult_pwd_hash", SecurityUtils.hashPassword(adultPwdInput)).apply()
         true
-    } else false
+    } else { adultPwdError = "首次设置密码至少需要 4 位"; false }
 } else {
-    SecurityUtils.verifyPassword(adultPwdInput, savedHash)
+    SecurityUtils.verifyPassword(adultPwdInput, savedHash).also { matched -> if (!matched) adultPwdError = "密码错误，请重试" else adultPwdError = "" }
 }
 if (ok) {
                                             adultCategoryVisible = true
