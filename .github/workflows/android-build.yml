@@ -21,14 +21,14 @@ jobs:
       with:
         gradle-version: 8.10.2
     - name: Assemble Mobile & TV Debug APKs
-      run: gradle :app-mobile:assembleDebug :app-tv:assembleDebug --no-daemon --stacktrace
+      run: gradle :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon --stacktrace
     - name: Upload Debug APKs
       uses: actions/upload-artifact@v4
       with:
         name: bulusky-android-debug-apks
-        path: 'bulusky_android/app-mobile/build/outputs/apk/debug/*.apk
+        path: 'bulusky_android/app-mobile/build/outputs/apk/release/*.apk
 
-          bulusky_android/app-tv/build/outputs/apk/debug/*.apk
+          bulusky_android/app-tv/build/outputs/apk/release/*.apk
 
           '
     - name: Publish to GitHub Releases
@@ -42,7 +42,7 @@ jobs:
         overwrite_files: true
         fail_on_unmatched_files: false
         files: |
-          bulusky_android/app-mobile/build/outputs/apk/debug/*.apk
-          bulusky_android/app-tv/build/outputs/apk/debug/*.apk
+          bulusky_android/app-mobile/build/outputs/apk/release/*.apk
+          bulusky_android/app-tv/build/outputs/apk/release/*.apk
 permissions:
   contents: write
