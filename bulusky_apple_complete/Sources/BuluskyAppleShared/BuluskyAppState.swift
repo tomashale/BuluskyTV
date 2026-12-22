@@ -31,6 +31,8 @@ public final class BuluskyAppState: ObservableObject {
     @Published public var diagnosticLogs: [String] = []
 
     public let playerAdapter = AVPlayerAdapter()
+    public let failover = AutoFailoverCoordinator()
+    public let aiSubtitles = AiSubtitleController()
 
     public init() {
         channels = []

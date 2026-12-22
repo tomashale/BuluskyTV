@@ -19,6 +19,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     public string CapabilityNote { get; }
+    public AutoFailoverCoordinator Failover { get; } = new();
+    public AiSubtitleConfig AiSubtitleSettings { get; set; } = new();
 
     public string StatusMessage
     {
