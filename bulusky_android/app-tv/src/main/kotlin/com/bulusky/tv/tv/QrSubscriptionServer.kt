@@ -108,15 +108,10 @@ class QrSubscriptionServer(
     private fun sendHtml(socket: Socket, html: String) {
         val bytes = html.toByteArray(Charsets.UTF_8)
         val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
-        writer.write("HTTP/1.1 200 OK
-")
-        writer.write("Content-Type: text/html; charset=utf-8
-")
-        writer.write("Content-Length: ${bytes.size}
-")
-        writer.write("Connection: close
-
-")
+        writer.write("HTTP/1.1 200 OK\r\n")
+        writer.write("Content-Type: text/html; charset=utf-8\r\n")
+        writer.write("Content-Length: ${bytes.size}\r\n")
+        writer.write("Connection: close\r\n\r\n")
         writer.flush()
         socket.getOutputStream().write(bytes)
         socket.getOutputStream().flush()
