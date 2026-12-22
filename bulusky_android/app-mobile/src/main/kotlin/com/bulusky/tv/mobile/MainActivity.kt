@@ -1,5 +1,7 @@
 package com.bulusky.tv.mobile
 
+import com.bulusky.tv.core.LocalCrashReporter
+
 import android.content.Context
 import androidx.compose.ui.platform.LocalContext
 import com.bulusky.tv.core.SecurityUtils
@@ -55,6 +57,7 @@ import com.bulusky.tv.player.Media3PlayerAdapter
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LocalCrashReporter.install(filesDir)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
