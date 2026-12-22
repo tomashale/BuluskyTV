@@ -41,8 +41,8 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: latest
-        name: bulusky TV Latest (6-Platform CI Build)
-        body: Auto-published from GitHub Actions (Apple unsigned IPA/ZIP for self-signing,
+        name: bulusky TV Latest (${{ steps.build_meta.outputs.short_sha }})
+        body: Auto-published from GitHub Actions (commit ${{ steps.build_meta.outputs.short_sha }} · ${{ steps.build_meta.outputs.build_time }})
           Android Debug APKs, Windows x64 unpackaged build).
         make_latest: 'true'
         overwrite_files: true
