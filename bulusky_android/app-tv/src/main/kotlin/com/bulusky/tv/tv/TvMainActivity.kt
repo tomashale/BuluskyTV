@@ -84,6 +84,11 @@ class TvMainActivity : ComponentActivity() {
     }
 
     // D-pad remote control mapping compliant with Android TV rules.
+    override fun onDestroy() {
+        qrSubscriptionServer.stop()
+        super.onDestroy()
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (!remoteControlHelper.shouldExitOnBack()) {
@@ -159,8 +164,5 @@ private fun TvAppShell(
         )
     }
 
-    override fun onDestroy() {
-        qrSubscriptionServer.stop()
-        super.onDestroy()
-    }
+
 }
