@@ -1,0 +1,94 @@
+name: BuluskyTV
+options:
+  bundleIdPrefix: com.bulusky.tv
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+
+packages:
+  BuluskyLocal:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "110"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+
+targets:
+  BuluskyIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Apps/iOS
+    info:
+      path: Apps/iOS/Info.plist
+      properties:
+        CFBundleDisplayName: "bulusky TV"
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "110"
+        UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    dependencies:
+      - package: BuluskyLocal
+        product: BuluskyCore
+      - package: BuluskyLocal
+        product: BuluskyAppleShared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.ios
+        PRODUCT_NAME: BuluskyIOS
+        TARGETED_DEVICE_FAMILY: "1"
+
+  BuluskyIPadOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Apps/iPadOS
+    info:
+      path: Apps/iPadOS/Info.plist
+      properties:
+        CFBundleDisplayName: "bulusky TV iPad"
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "110"
+        UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    dependencies:
+      - package: BuluskyLocal
+        product: BuluskyCore
+      - package: BuluskyLocal
+        product: BuluskyAppleShared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.ipados
+        PRODUCT_NAME: BuluskyIPadOS
+        TARGETED_DEVICE_FAMILY: "2"
+
+  BuluskyMacOS:
+    type: application
+    platform: macOS
+    sources:
+      - path: Apps/macOS
+    info:
+      path: Apps/macOS/Info.plist
+      properties:
+        CFBundleDisplayName: "bulusky TV"
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "110"
+        LSMinimumSystemVersion: "14.0"
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    dependencies:
+      - package: BuluskyLocal
+        product: BuluskyCore
+      - package: BuluskyLocal
+        product: BuluskyAppleShared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.macos
+        PRODUCT_NAME: BuluskyMacOS
+        ENABLE_APP_SANDBOX: NO
