@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-apple:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     defaults:
       run:
         working-directory: bulusky_apple_complete
