@@ -4,12 +4,12 @@ import BuluskyAppleShared
 
 private enum BuluskyAppleEngineRoute: String {
     case avPlayerNative = "AVPlayer · 硬件HDR"
-    case vlcKitCompat = "VLCKit · 兼容直解"
+    case vlcKit4Compat = "VLCKit 4.0 · 兼容直解"
 
     static func select(for url: URL, preferredMode: String) -> BuluskyAppleEngineRoute {
         let mode = preferredMode.lowercased()
         if mode.contains("vlc") || mode.contains("ffmpeg") || mode.contains("compat") {
-            return .vlcKitCompat
+            return .vlcKit4Compat
         }
         if mode.contains("av") || mode.contains("native") || mode.contains("system") {
             return .avPlayerNative
@@ -20,17 +20,17 @@ private enum BuluskyAppleEngineRoute: String {
         if avFriendlyExtensions.contains(ext) || (scheme.hasPrefix("http") && url.absoluteString.lowercased().contains(".m3u8")) {
             return .avPlayerNative
         }
-        return .vlcKitCompat
+        return .vlcKit4Compat
     }
 }
 
-#if canImport(VLCKitSPM)
-import VLCKitSPM
+#if canImport(VLCKit)
+import VLCKit
 
 #if os(iOS)
 import UIKit
 
-private struct HighBitrateVLCSurface: UIViewRepresentable {
+private struct HighBitrateVLC4Surface: UIViewRepresentable {
     let url: URL
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -64,7 +64,6 @@ private struct HighBitrateVLCSurface: UIViewRepresentable {
         func load(url: URL) {
             currentURL = url
             let media = VLCMedia(url: url)
-            // Tuned for high-bitrate 4K HDR / 100G Remux streams
             media.addOption(":network-caching=8000")
             media.addOption(":file-caching=5000")
             media.addOption(":live-caching=3000")
@@ -78,7 +77,7 @@ private struct HighBitrateVLCSurface: UIViewRepresentable {
 #elseif os(macOS)
 import AppKit
 
-private struct HighBitrateVLCSurface: NSViewRepresentable {
+private struct HighBitrateVLC4Surface: NSViewRepresentable {
     let url: URL
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -113,7 +112,6 @@ private struct HighBitrateVLCSurface: NSViewRepresentable {
         func load(url: URL) {
             currentURL = url
             let media = VLCMedia(url: url)
-            // Tuned for high-bitrate 4K HDR / 100G Remux streams
             media.addOption(":network-caching=8000")
             media.addOption(":file-caching=5000")
             media.addOption(":live-caching=3000")
@@ -139,10 +137,10 @@ struct BuluskyPlayerSurface: View {
                         preferredMode: state.failover.kernelMode.rawValue
                     )
                     Group {
-                        #if canImport(VLCKitSPM)
-                        if route == .vlcKitCompat {
-                            HighBitrateVLCSurface(url: url)
-                                .id("\(urlString)-vlc-\(state.failover.kernelMode.rawValue)")
+                        #if canImport(VLCKit)
+                        if route == .vlcKit4Compat {
+                            HighBitrateVLC4Surface(url: url)
+                                .id("\(urlString)-vlc4-\(state.failover.kernelMode.rawValue)")
                         } else {
                             VideoPlayer(player: AVPlayer(url: url))
                                 .id("\(urlString)-av-\(state.failover.kernelMode.rawValue)")

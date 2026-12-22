@@ -1,8 +1,8 @@
 import Foundation
 import SwiftUI
 
-#if canImport(VLCKitSPM)
-import VLCKitSPM
+#if canImport(VLCKit)
+import VLCKit
 
 #if os(iOS)
 import UIKit
@@ -75,7 +75,7 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
             if let referer = headers["Referer"] ?? headers["referer"] {
                 media.addOption(":http-referrer=\(referer)")
             }
-            media.addOption(":network-caching=1500")
+            media.addOption(":network-caching=8000")
             player?.media = media
             if autoPlay {
                 player?.play()
@@ -165,7 +165,7 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
             if let referer = headers["Referer"] ?? headers["referer"] {
                 media.addOption(":http-referrer=\(referer)")
             }
-            media.addOption(":network-caching=1500")
+            media.addOption(":network-caching=8000")
             player?.media = media
             if autoPlay {
                 player?.play()
@@ -186,7 +186,7 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
 
 public enum BuluskyVLCKitAvailability {
     public static let isAvailable = true
-    public static let engineName = "VLCKit 3.6.0 (LGPL 2.1)"
+    public static let engineName = "VLCKit 4.0.0-b1 (LGPL 2.1)"
 }
 
 #else
