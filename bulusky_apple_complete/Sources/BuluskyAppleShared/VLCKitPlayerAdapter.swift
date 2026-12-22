@@ -68,7 +68,12 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
 
         func load(url: URL, headers: [String: String], autoPlay: Bool) {
             currentURL = url
-            let media = VLCMedia(url: url)
+            guard let media = VLCMedia(url: url) else {
+                DispatchQueue.main.async {
+                    self.parent.onError?("Invalid media URL for VLCKit")
+                }
+                return
+            }
             if let ua = headers["User-Agent"] ?? headers["user-agent"] {
                 media.addOption(":http-user-agent=\(ua)")
             }
@@ -82,9 +87,8 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
             }
         }
 
-        public func mediaPlayerStateChanged(_ aNotification: Notification) {
-            guard let p = player else { return }
-            if p.state == .error {
+        public func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
+            if newState == .error {
                 DispatchQueue.main.async {
                     self.parent.onError?("VLCKit playback error")
                 }
@@ -158,7 +162,12 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
 
         func load(url: URL, headers: [String: String], autoPlay: Bool) {
             currentURL = url
-            let media = VLCMedia(url: url)
+            guard let media = VLCMedia(url: url) else {
+                DispatchQueue.main.async {
+                    self.parent.onError?("Invalid media URL for VLCKit")
+                }
+                return
+            }
             if let ua = headers["User-Agent"] ?? headers["user-agent"] {
                 media.addOption(":http-user-agent=\(ua)")
             }
@@ -172,9 +181,8 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
             }
         }
 
-        public func mediaPlayerStateChanged(_ aNotification: Notification) {
-            guard let p = player else { return }
-            if p.state == .error {
+        public func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
+            if newState == .error {
                 DispatchQueue.main.async {
                     self.parent.onError?("VLCKit playback error")
                 }
