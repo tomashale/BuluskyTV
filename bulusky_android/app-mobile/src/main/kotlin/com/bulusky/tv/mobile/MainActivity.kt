@@ -1,5 +1,13 @@
 package com.bulusky.tv.mobile
 
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+
+import androidx.compose.runtime.mutableLongStateOf
+
+import androidx.compose.runtime.mutableIntStateOf
+
+import androidx.compose.foundation.clickable
+
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -95,7 +103,41 @@ private fun MobileAppShell(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("bulusky TV", style = MaterialTheme.typography.headlineSmall)
-            when (currentTab) {
+            var versionTapCount by remember { mutableIntStateOf(0) }
+                        var lastTapTime by remember { mutableLongStateOf(0L) }
+                        var showAdultUnlockDialog by remember { mutableStateOf(false) }
+                        var adultCategoryVisible by remember { mutableStateOf(false) }
+                        var adultPwdInput by remember { mutableStateOf("") }
+
+                        if (showAdultUnlockDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showAdultUnlockDialog = false },
+                                title = { Text("解锁隐藏分类") },
+                                text = {
+                                    OutlinedTextField(
+                                        value = adultPwdInput,
+                                        onValueChange = { adultPwdInput = it },
+                                        label = { Text("请输入解锁密码") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        singleLine = true
+                                    )
+                                },
+                                confirmButton = {
+                                    Button(onClick = {
+                                        if (adultPwdInput.isNotEmpty()) {
+                                            adultCategoryVisible = true
+                                            showAdultUnlockDialog = false
+                                            adultPwdInput = ""
+                                        }
+                                    }) { Text("确认解锁") }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { showAdultUnlockDialog = false }) { Text("取消") }
+                                }
+                            )
+                        }
+
+                        when (currentTab) {
                 MobileTab.HOME -> {
                     Text("设备: ${deviceInfo.manufacturer} ${deviceInfo.model} | Android ${deviceInfo.osVersion} (${deviceInfo.abi})")
                     Text("当前版本: v${deviceInfo.appVersionName} (${deviceInfo.appVersionCode}) — 在线升级已就绪（HTTPS + SHA-256 校验）")
