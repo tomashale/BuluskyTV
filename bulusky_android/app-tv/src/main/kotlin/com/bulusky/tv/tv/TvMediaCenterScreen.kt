@@ -53,7 +53,10 @@ fun TvMediaCenterScreen(
             Text("电影与剧集海报墙（支持遥控器方向键选片）", color = Color.White, style = MaterialTheme.typography.titleMedium)
             if (items.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("请在「资源库」挂载 WebDAV / Xtream / Jellyfin 或 M3U 列表", color = Color(0xFFA0AEC0))
+                    Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("请在「资源库」挂载 WebDAV / Xtream / Jellyfin 或 M3U 列表", color = Color(0xFFA0AEC0))
+                                Text("或手机连接同一 Wi‑Fi 后访问：http://<电视IP>:8899 推送订阅", color = Color(0xFF38BDF8))
+                            }
                 }
             } else {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {

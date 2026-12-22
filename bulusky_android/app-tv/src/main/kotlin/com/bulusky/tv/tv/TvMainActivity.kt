@@ -1,5 +1,7 @@
 package com.bulusky.tv.tv
 
+import android.content.Context
+
 import android.widget.Toast
 
 import com.bulusky.tv.core.LocalCrashReporter
@@ -39,8 +41,22 @@ class TvMainActivity : ComponentActivity() {
 
     private val remoteControlHelper = TvRemoteControlHelper()
 
+    private val qrSubscriptionServer = QrSubscriptionServer { name, url ->
+        runOnUiThread {
+            getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
+                .edit()
+                .putString("latest_name", name)
+                .putString("latest_url", url)
+                .putLong("latest_time", System.currentTimeMillis())
+                .apply()
+            Toast.makeText(this, "收到手机推送订阅：$name", Toast.LENGTH_LONG).show()
+        }
+    }
+    private var qrServerUrl: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        qrServerUrl = qrSubscriptionServer.start()
         LocalCrashReporter.install(filesDir)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -133,5 +149,10 @@ private fun TvAppShell(
                 }
             }
         )
+    }
+
+    override fun onDestroy() {
+        qrSubscriptionServer.stop()
+        super.onDestroy()
     }
 }
