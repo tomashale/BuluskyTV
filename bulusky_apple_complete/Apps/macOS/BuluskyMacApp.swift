@@ -134,7 +134,7 @@ struct MacWorkspaceView: View {
             .frame(minWidth: 280)
         } detail: {
             VStack(alignment: .leading, spacing: 10) {
-                VideoPlayer(player: state.playerAdapter.player)
+                BuluskyPlayerSurface(state: state)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .overlay(

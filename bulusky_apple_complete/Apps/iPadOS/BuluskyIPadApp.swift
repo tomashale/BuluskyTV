@@ -106,7 +106,7 @@ struct IPadWorkspaceView: View {
             .searchable(text: $state.searchText, prompt: "筛选当前分类")
         } detail: {
             VStack(alignment: .leading, spacing: 14) {
-                VideoPlayer(player: state.playerAdapter.player)
+                BuluskyPlayerSurface(state: state)
                     .frame(maxWidth: .infinity, minHeight: 340)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 

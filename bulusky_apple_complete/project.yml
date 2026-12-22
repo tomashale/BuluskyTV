@@ -8,12 +8,15 @@ options:
 packages:
   BuluskyLocal:
     path: .
+  KSPlayer:
+    url: https://github.com/kingslay/KSPlayer.git
+    from: "5.6.2"
 
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "110"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "120"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 
@@ -23,12 +26,14 @@ targets:
     platform: iOS
     sources:
       - path: Apps/iOS
+      - path: Apps/Shared
+      - path: Assets.xcassets
     info:
       path: Apps/iOS/Info.plist
       properties:
         CFBundleDisplayName: "bulusky TV"
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "110"
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "120"
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -37,23 +42,30 @@ targets:
         product: BuluskyCore
       - package: BuluskyLocal
         product: BuluskyAppleShared
+      - package: KSPlayer
+        product: KSPlayer
+      - package: KSPlayer
+        product: KSPlayerUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.ios
         PRODUCT_NAME: BuluskyIOS
         TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
   BuluskyIPadOS:
     type: application
     platform: iOS
     sources:
       - path: Apps/iPadOS
+      - path: Apps/Shared
+      - path: Assets.xcassets
     info:
       path: Apps/iPadOS/Info.plist
       properties:
         CFBundleDisplayName: "bulusky TV iPad"
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "110"
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "120"
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -62,23 +74,30 @@ targets:
         product: BuluskyCore
       - package: BuluskyLocal
         product: BuluskyAppleShared
+      - package: KSPlayer
+        product: KSPlayer
+      - package: KSPlayer
+        product: KSPlayerUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.ipados
         PRODUCT_NAME: BuluskyIPadOS
         TARGETED_DEVICE_FAMILY: "2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
   BuluskyMacOS:
     type: application
     platform: macOS
     sources:
       - path: Apps/macOS
+      - path: Apps/Shared
+      - path: Assets.xcassets
     info:
       path: Apps/macOS/Info.plist
       properties:
         CFBundleDisplayName: "bulusky TV"
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "110"
+        CFBundleShortVersionString: "1.2.0"
+        CFBundleVersion: "120"
         LSMinimumSystemVersion: "14.0"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -87,8 +106,13 @@ targets:
         product: BuluskyCore
       - package: BuluskyLocal
         product: BuluskyAppleShared
+      - package: KSPlayer
+        product: KSPlayer
+      - package: KSPlayer
+        product: KSPlayerUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.macos
         PRODUCT_NAME: BuluskyMacOS
         ENABLE_APP_SANDBOX: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

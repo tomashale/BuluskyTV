@@ -145,7 +145,7 @@ private struct IOSLiveTab: View {
         NavigationStack {
             VStack(spacing: 0) {
                 ZStack(alignment: .topTrailing) {
-                    VideoPlayer(player: state.playerAdapter.player)
+                    BuluskyPlayerSurface(state: state)
                         .frame(height: 220)
                         .background(Color.black)
                     #if os(iOS)
