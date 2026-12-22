@@ -1,5 +1,6 @@
 package com.bulusky.tv.mobile
 
+import com.bulusky.tv.core.SmartPreloader
 import com.bulusky.tv.core.StartupOptimizer
 
 import com.bulusky.tv.core.LocalCrashReporter
@@ -61,6 +62,11 @@ class MainActivity : ComponentActivity() {
         StartupOptimizer.markAppStart()
         super.onCreate(savedInstanceState)
         LocalCrashReporter.install(filesDir)
+        SmartPreloader.warmUpAfterFirstFrame(
+            context = this,
+            onCacheReady = { _, _ -> /* 本地缓存已预热，可供首页立即消费 */ },
+            onNetworkRefreshNeeded = { /* 缓存已过期且网络可用，交由后台静默更新 */ }
+        )
         window.decorView.post { StartupOptimizer.markFirstFrameDrawn("MobileMainActivity") }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
