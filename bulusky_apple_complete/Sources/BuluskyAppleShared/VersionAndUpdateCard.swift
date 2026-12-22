@@ -77,25 +77,42 @@ public struct VersionAndUpdateCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .sheet(isPresented: $showAdultUnlockSheet) {
             ProtectionGateView(
-                category: .adult,
-                hasExistingPassword: appState.hasProtectionPassword(category: .adult),
-                onUnlock: { pwd in
-                    let ok = appState.verifyUnlock(category: .adult, inputPassword: pwd)
-                    if ok {
-                        appState.adultCategoryVisible = true
-                        showAdultUnlockSheet = false
-                    }
-                    return ok
-                },
-                onSetPassword: { newPwd in
-                    let ok = appState.setProtectionPassword(category: .adult, newPassword: newPwd)
-                    if ok {
-                        appState.adultCategoryVisible = true
-                        showAdultUnlockSheet = false
-                    }
-                    return ok
-                }
-            )
+                        category: .adult,
+                        hasExistingPassword: appState.hasProtectionPassword(category: .adult),
+                        onUnlock: { pwd in
+                            let ok = appState.verifyUnlock(category: .adult, inputPassword: pwd)
+                            if ok {
+                                appState.adultCategoryVisible = true
+                                showAdultUnlockSheet = false
+                            }
+                            return ok
+                        },
+                        onChangePassword: { current, newPwd, confirm in
+                            guard newPwd == confirm else {
+                                return (false, "两次输入的新密码不一致", nil)
+                            }
+                            let ok = appState.setProtectionPassword(category: .adult, newPassword: newPwd)
+                            if ok {
+                                appState.adultCategoryVisible = true
+                                showAdultUnlockSheet = false
+                                return (true, "密码已更新", nil)
+                            }
+                            return (false, "密码设置失败", nil)
+                        },
+                        onResetPassword: { _, newPwd, confirm in
+                            guard newPwd == confirm else {
+                                return (false, "两次输入的新密码不一致", nil)
+                            }
+                            let ok = appState.setProtectionPassword(category: .adult, newPassword: newPwd)
+                            if ok {
+                                appState.adultCategoryVisible = true
+                                showAdultUnlockSheet = false
+                                return (true, "密码已重置", nil)
+                            }
+                            return (false, "密码重置失败", nil)
+                        },
+                        onDisableOverseasProtection: nil
+                    )
         }
     }
 }
