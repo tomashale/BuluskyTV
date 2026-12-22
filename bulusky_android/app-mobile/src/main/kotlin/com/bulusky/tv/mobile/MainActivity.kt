@@ -1,6 +1,7 @@
 package com.bulusky.tv.mobile
 
 import android.content.Context
+import androidx.compose.ui.platform.LocalContext
 import com.bulusky.tv.core.SecurityUtils
 
 import androidx.compose.material3.TextButton
@@ -118,7 +119,8 @@ private fun MobileAppShell(
                         var adultCategoryVisible by remember { mutableStateOf(false) }
                         var adultPwdInput by remember { mutableStateOf("") }
 
-                        if (showAdultUnlockDialog) {
+                        val ctx = LocalContext.current
+    if (showAdultUnlockDialog) {
                             AlertDialog(
                                 onDismissRequest = { showAdultUnlockDialog = false },
                                 title = { Text("解锁隐藏分类") },
@@ -133,7 +135,7 @@ private fun MobileAppShell(
                                 },
                                 confirmButton = {
                                     Button(onClick = {
-                                        val prefs = this@MainActivity.getSharedPreferences("bulusky_sec", Context.MODE_PRIVATE)
+                                        val prefs = ctx.getSharedPreferences("bulusky_sec", Context.MODE_PRIVATE)
 val savedHash = prefs.getString("adult_pwd_hash", null)
 val ok = if (savedHash.isNullOrBlank()) {
     if (adultPwdInput.length >= 4) {
