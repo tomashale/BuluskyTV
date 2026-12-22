@@ -23,11 +23,21 @@ struct IPadWorkspaceView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(selection: $state.selectedCategory) {
+            List {
                 Section("频道分类") {
                     ForEach(ChannelCategory.allCases, id: \.self) { category in
-                        Label(category.displayName, systemImage: category.systemImage)
-                            .tag(category)
+                        Button {
+                            state.selectedCategory = category
+                        } label: {
+                            HStack {
+                                Label(category.displayName, systemImage: category.systemImage)
+                                Spacer()
+                                if state.selectedCategory == category {
+                                    Image(systemName: "checkmark").foregroundStyle(BuluskyTheme.accent)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
                 Section("快捷入口") {
@@ -66,7 +76,7 @@ struct IPadWorkspaceView: View {
                         } : nil
                     )
                 } else {
-                    List(state.filteredChannels, selection: $state.selectedChannel) { channel in
+                    List(state.filteredChannels) { channel in
                         Button {
                             state.playChannel(channel)
                         } label: {

@@ -49,9 +49,19 @@ struct MacWorkspaceView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(ChannelCategory.allCases, id: \.self, selection: $state.selectedCategory) { category in
-                Label(category.displayName, systemImage: category.systemImage)
-                    .tag(category)
+            List(ChannelCategory.allCases, id: \.self) { category in
+                Button {
+                    state.selectedCategory = category
+                } label: {
+                    HStack {
+                        Label(category.displayName, systemImage: category.systemImage)
+                        Spacer()
+                        if state.selectedCategory == category {
+                            Image(systemName: "checkmark").foregroundStyle(BuluskyTheme.accent)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
             }
             .navigationTitle("分类")
             .frame(minWidth: 190)
