@@ -3,7 +3,7 @@ name: Core Tests & Schema Check
 on:
   push:
     paths:
-      - "bulusky_tv_core/**"
+      - "bulusky_core/**"
       - ".github/workflows/core-tests.yml"
   pull_request:
 
@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: bulusky_tv_core
+        working-directory: bulusky_core
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

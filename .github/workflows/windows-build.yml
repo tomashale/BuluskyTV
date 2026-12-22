@@ -3,7 +3,7 @@ name: Windows WinUI 3 Build
 on:
   push:
     paths:
-      - "bulusky_tv_windows/**"
+      - "bulusky_windows/**"
       - ".github/workflows/windows-build.yml"
   pull_request:
 
@@ -12,7 +12,7 @@ jobs:
     runs-on: windows-latest
     defaults:
       run:
-        working-directory: bulusky_tv_windows
+        working-directory: bulusky_windows
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4

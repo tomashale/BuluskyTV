@@ -3,7 +3,7 @@ name: Apple SwiftPM Check
 on:
   push:
     paths:
-      - "bulusky_tv_apple/**"
+      - "bulusky_apple_complete/**"
       - ".github/workflows/apple-build.yml"
   pull_request:
 
@@ -12,7 +12,7 @@ jobs:
     runs-on: macos-14
     defaults:
       run:
-        working-directory: bulusky_tv_apple
+        working-directory: bulusky_apple_complete
     steps:
       - uses: actions/checkout@v4
       - name: Build BuluskyCore Swift Package
