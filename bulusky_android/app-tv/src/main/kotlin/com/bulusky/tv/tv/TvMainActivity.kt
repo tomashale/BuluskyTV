@@ -1,5 +1,7 @@
 package com.bulusky.tv.tv
 
+import android.widget.Toast
+
 import com.bulusky.tv.core.LocalCrashReporter
 
 import android.os.Bundle
@@ -35,6 +37,8 @@ class TvMainActivity : ComponentActivity() {
     private var onChannelStep: ((Int) -> Unit)? = null
     private var onToggleOverlay: ((String) -> Unit)? = null
 
+    private val remoteControlHelper = TvRemoteControlHelper()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LocalCrashReporter.install(filesDir)
@@ -57,6 +61,12 @@ class TvMainActivity : ComponentActivity() {
 
     // D-pad remote control mapping compliant with Android TV rules.
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (!remoteControlHelper.shouldExitOnBack()) {
+                Toast.makeText(this, "再按一次返回键退出 Bulusky TV", Toast.LENGTH_SHORT).show()
+                return true
+            }
+        }
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
                 onChannelStep?.invoke(-1)
