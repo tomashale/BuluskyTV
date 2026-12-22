@@ -146,7 +146,7 @@ class EnhancedEpgEngine(
 
     companion object {
         private val SUFFIX_REGEX = Regex(
-            "(超高清|高清|标清|综合|频道|台|\buhd\b|\bfhd\b|\bhd\b|\bsd\b|\b4k\b|\b1080p\b|\b720p\b|\+)",
+            """(超高清|高清|标清|综合|频道|台|\buhd\b|\bfhd\b|\bhd\b|\bsd\b|\b4k\b|\b1080p\b|\b720p\b|\+)""",
             RegexOption.IGNORE_CASE
         )
     private val STRIP_REGEX = Regex("""[\s\-_·•()（）\[\]【】]+""")
