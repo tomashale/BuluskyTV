@@ -12,17 +12,20 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
     public let httpHeaders: [String: String]
     @Binding public var isPlaying: Bool
     public var onError: ((String) -> Void)?
+    public var onBufferingChange: ((Bool) -> Void)?
 
     public init(
         url: URL,
         httpHeaders: [String: String] = [:],
         isPlaying: Binding<Bool> = .constant(true),
-        onError: ((String) -> Void)? = nil
+        onError: ((String) -> Void)? = nil,
+        onBufferingChange: ((Bool) -> Void)? = nil
     ) {
         self.url = url
         self.httpHeaders = httpHeaders
         self._isPlaying = isPlaying
         self.onError = onError
+        self.onBufferingChange = onBufferingChange
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -70,6 +73,7 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
             currentURL = url
             guard let media = VLCMedia(url: url) else {
                 DispatchQueue.main.async {
+                    self.parent.onBufferingChange?(false)
                     self.parent.onError?("Invalid media URL for VLCKit")
                 }
                 return
@@ -81,6 +85,12 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
                 media.addOption(":http-referrer=\(referer)")
             }
             media.addOption(":network-caching=8000")
+            media.addOption(":file-caching=5000")
+            media.addOption(":live-caching=3000")
+            media.addOption(":avcodec-hw=any")
+            DispatchQueue.main.async {
+                self.parent.onBufferingChange?(true)
+            }
             player?.media = media
             if autoPlay {
                 player?.play()
@@ -88,9 +98,17 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
         }
 
         public func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
-            if newState == .error {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                switch newState {
+                case .opening, .buffering:
+                    self.parent.onBufferingChange?(true)
+                case .playing, .paused, .stopped, .ended:
+                    self.parent.onBufferingChange?(false)
+                case .error:
+                    self.parent.onBufferingChange?(false)
                     self.parent.onError?("VLCKit playback error")
+                @unknown default:
+                    break
                 }
             }
         }
@@ -105,17 +123,20 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
     public let httpHeaders: [String: String]
     @Binding public var isPlaying: Bool
     public var onError: ((String) -> Void)?
+    public var onBufferingChange: ((Bool) -> Void)?
 
     public init(
         url: URL,
         httpHeaders: [String: String] = [:],
         isPlaying: Binding<Bool> = .constant(true),
-        onError: ((String) -> Void)? = nil
+        onError: ((String) -> Void)? = nil,
+        onBufferingChange: ((Bool) -> Void)? = nil
     ) {
         self.url = url
         self.httpHeaders = httpHeaders
         self._isPlaying = isPlaying
         self.onError = onError
+        self.onBufferingChange = onBufferingChange
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -164,6 +185,7 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
             currentURL = url
             guard let media = VLCMedia(url: url) else {
                 DispatchQueue.main.async {
+                    self.parent.onBufferingChange?(false)
                     self.parent.onError?("Invalid media URL for VLCKit")
                 }
                 return
@@ -175,6 +197,12 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
                 media.addOption(":http-referrer=\(referer)")
             }
             media.addOption(":network-caching=8000")
+            media.addOption(":file-caching=5000")
+            media.addOption(":live-caching=3000")
+            media.addOption(":avcodec-hw=any")
+            DispatchQueue.main.async {
+                self.parent.onBufferingChange?(true)
+            }
             player?.media = media
             if autoPlay {
                 player?.play()
@@ -182,9 +210,17 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
         }
 
         public func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
-            if newState == .error {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                switch newState {
+                case .opening, .buffering:
+                    self.parent.onBufferingChange?(true)
+                case .playing, .paused, .stopped, .ended:
+                    self.parent.onBufferingChange?(false)
+                case .error:
+                    self.parent.onBufferingChange?(false)
                     self.parent.onError?("VLCKit playback error")
+                @unknown default:
+                    break
                 }
             }
         }
