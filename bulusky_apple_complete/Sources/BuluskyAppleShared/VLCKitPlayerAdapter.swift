@@ -112,7 +112,7 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
                 switch newState {
                 case .opening:
                     self.parent.onBufferingChange?(true)
-                case .playing, .paused, .stopped, .ended:
+                case .playing, .paused, .stopped:
                     self.parent.onBufferingChange?(false)
                 case .error:
                     self.parent.onBufferingChange?(false)
@@ -215,7 +215,7 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
                 switch newState {
                 case .opening:
                     self.parent.onBufferingChange?(true)
-                case .playing, .paused, .stopped, .ended:
+                case .playing, .paused, .stopped:
                     self.parent.onBufferingChange?(false)
                 case .error:
                     self.parent.onBufferingChange?(false)
