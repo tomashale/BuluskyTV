@@ -2,6 +2,10 @@ import BuluskyCore
 import SwiftUI
 
 public struct VersionAndUpdateCard: View {
+    @EnvironmentObject private var appState: BuluskyAppState
+    @State private var versionTapCount = 0
+    @State private var lastTapTime = Date.distantPast
+    @State private var showAdultUnlockSheet = false
     public let device: DeviceVersionInfo
     public let releaseNotesSummary: String
     @State private var checkMessage: String = "点击下方按钮检查版本更新"
@@ -27,6 +31,19 @@ public struct VersionAndUpdateCard: View {
                     .background(BuluskyTheme.accent.opacity(0.2))
                     .foregroundStyle(BuluskyTheme.accent)
                     .clipShape(Capsule())
+                    .onTapGesture {
+                        let now = Date()
+                        if now.timeIntervalSince(lastTapTime) > 3.0 {
+                            versionTapCount = 1
+                        } else {
+                            versionTapCount += 1
+                        }
+                        lastTapTime = now
+                        if versionTapCount >= 7 {
+                            versionTapCount = 0
+                            showAdultUnlockSheet = true
+                        }
+                    }
             }
 
             HStack(spacing: 14) {
@@ -58,5 +75,27 @@ public struct VersionAndUpdateCard: View {
         .padding()
         .background(BuluskyTheme.card)
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .sheet(isPresented: $showAdultUnlockSheet) {
+            ProtectionGateView(
+                category: .adult,
+                hasExistingPassword: appState.hasProtectionPassword(category: .adult),
+                onUnlock: { pwd in
+                    let ok = appState.verifyUnlock(category: .adult, inputPassword: pwd)
+                    if ok {
+                        appState.adultCategoryVisible = true
+                        showAdultUnlockSheet = false
+                    }
+                    return ok
+                },
+                onSetPassword: { newPwd in
+                    let ok = appState.setProtectionPassword(category: .adult, newPassword: newPwd)
+                    if ok {
+                        appState.adultCategoryVisible = true
+                        showAdultUnlockSheet = false
+                    }
+                    return ok
+                }
+            )
+        }
     }
 }

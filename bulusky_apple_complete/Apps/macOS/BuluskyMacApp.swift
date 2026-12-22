@@ -49,7 +49,7 @@ struct MacWorkspaceView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(ChannelCategory.allCases, id: \.self) { category in
+            List(state.visibleCategories, id: \.self) { category in
                 Button {
                     state.selectedCategory = category
                 } label: {

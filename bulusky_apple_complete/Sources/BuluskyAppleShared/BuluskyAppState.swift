@@ -25,6 +25,13 @@ public final class BuluskyAppState: ObservableObject {
     @Published public var dolbyVisionMode: DolbyVisionMode = .auto
     @Published public var overseasProtectionEnabled: Bool = true
     @Published public var adultProtectionEnabled: Bool = true
+    @Published public var adultCategoryVisible: Bool = false
+
+    public var visibleCategories: [ChannelCategory] {
+        ChannelCategory.allCases.filter { category in
+            category != .adult || adultCategoryVisible
+        }
+    }
     @Published public var overseasUnlocked: Bool = false
     @Published public var adultUnlocked: Bool = false
     @Published public var lastImportReport: ImportReport?

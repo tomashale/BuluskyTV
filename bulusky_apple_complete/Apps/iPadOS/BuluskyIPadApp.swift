@@ -25,7 +25,7 @@ struct IPadWorkspaceView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             List {
                 Section("频道分类") {
-                    ForEach(ChannelCategory.allCases, id: \.self) { category in
+                    ForEach(state.visibleCategories, id: \.self) { category in
                         Button {
                             state.selectedCategory = category
                         } label: {
