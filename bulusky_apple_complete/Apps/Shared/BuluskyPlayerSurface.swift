@@ -1,12 +1,97 @@
+import SwiftUI
 import AVKit
 import BuluskyAppleShared
-import BuluskyCore
-import SwiftUI
-#if canImport(VLCKit)
-import Foundation
+
+#if canImport(VLCKitSPM)
+import VLCKitSPM
+
+#if os(iOS)
+import UIKit
+
+private struct InlineVLCSurface: UIViewRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .black
+        let player = VLCMediaPlayer()
+        player.drawable = view
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=1500")
+        player.media = media
+        player.play()
+        context.coordinator.player = player
+        context.coordinator.currentURL = url
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard context.coordinator.currentURL != url else { return }
+        context.coordinator.currentURL = url
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=1500")
+        context.coordinator.player?.media = media
+        context.coordinator.player?.play()
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.player?.stop()
+        coordinator.player?.drawable = nil
+        coordinator.player = nil
+    }
+
+    final class Coordinator {
+        var player: VLCMediaPlayer?
+        var currentURL: URL?
+    }
+}
+
+#elseif os(macOS)
+import AppKit
+
+private struct InlineVLCSurface: NSViewRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        let player = VLCMediaPlayer()
+        player.drawable = view
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=1500")
+        player.media = media
+        player.play()
+        context.coordinator.player = player
+        context.coordinator.currentURL = url
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard context.coordinator.currentURL != url else { return }
+        context.coordinator.currentURL = url
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=1500")
+        context.coordinator.player?.media = media
+        context.coordinator.player?.play()
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.player?.stop()
+        coordinator.player?.drawable = nil
+        coordinator.player = nil
+    }
+
+    final class Coordinator {
+        var player: VLCMediaPlayer?
+        var currentURL: URL?
+    }
+}
 #endif
-#if canImport(VLCKitUI)
-// import VLCKitUI removed (switched to VLCKitSPM)
 #endif
 
 struct BuluskyPlayerSurface: View {
@@ -15,71 +100,26 @@ struct BuluskyPlayerSurface: View {
     var body: some View {
         VStack(spacing: 6) {
             ZStack(alignment: .bottom) {
-                #if canImport(VLCKit)
                 if let urlString = state.selectedChannel?.streamUrl,
                    let url = URL(string: urlString) {
-                    KSVideoPlayerView(url: url, options: makeKSOptions())
+                    #if canImport(VLCKitSPM)
+                    InlineVLCSurface(url: url)
                         .id("\(urlString)-\(state.failover.kernelMode.rawValue)")
+                    #else
+                    VideoPlayer(player: AVPlayer(url: url))
+                        .id("\(urlString)-\(state.failover.kernelMode.rawValue)")
+                    #endif
                 } else {
                     ZStack {
                         Color.black
-                        Text("请选择频道开始播放（AVPlayer / FFmpeg 双核）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("请选择频道开始播放")
+                            .foregroundColor(.gray)
+                            .font(.callout)
                     }
                 }
-                #else
-                VideoPlayer(player: state.playerAdapter.player)
-                #endif
-
-                LiveSubtitleOverlayView(controller: state.aiSubtitles)
             }
-
-            HStack(spacing: 10) {
-                Picker("内核", selection: Binding(
-                    get: { state.failover.kernelMode },
-                    set: { state.failover.kernelMode = $0 }
-                )) {
-                    ForEach(PlaybackKernelMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.menu)
-                .font(.caption)
-
-                Spacer()
-
-                Toggle("AI字幕", isOn: Binding(
-                    get: { state.aiSubtitles.isEnabled },
-                    set: { state.aiSubtitles.isEnabled = $0 }
-                ))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                Text("AI 字幕")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black)
         }
     }
-
-    #if canImport(VLCKit)
-    private func makeKSOptions() -> KSOptions {
-        switch state.failover.kernelMode {
-        case .auto:
-            KSOptions.firstPlayerType = KSAVPlayer.self
-            KSOptions.secondPlayerType = KSMEPlayer.self
-        case .nativeOnly:
-            KSOptions.firstPlayerType = KSAVPlayer.self
-            KSOptions.secondPlayerType = KSAVPlayer.self
-        case .ffmpegOnly:
-            KSOptions.firstPlayerType = KSMEPlayer.self
-            KSOptions.secondPlayerType = KSMEPlayer.self
-        }
-        let options = KSOptions()
-        options.isSecondOpen = true
-        options.isAutoPlay = true
-        return options
-    }
-    #endif
 }
