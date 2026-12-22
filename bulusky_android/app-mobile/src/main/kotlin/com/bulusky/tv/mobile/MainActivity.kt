@@ -133,7 +133,7 @@ private fun MobileAppShell(
                                 },
                                 confirmButton = {
                                     Button(onClick = {
-                                        val prefs = getSharedPreferences("bulusky_sec", Context.MODE_PRIVATE)
+                                        val prefs = this@MainActivity.getSharedPreferences("bulusky_sec", Context.MODE_PRIVATE)
 val savedHash = prefs.getString("adult_pwd_hash", null)
 val ok = if (savedHash.isNullOrBlank()) {
     if (adultPwdInput.length >= 4) {
