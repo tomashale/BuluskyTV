@@ -1,5 +1,5 @@
 name: Apple 3-Platform Unsigned Build
-true:
+on:
   push:
     paths:
     - bulusky_apple_complete/**

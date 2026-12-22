@@ -1,5 +1,5 @@
 name: Android Mobile & TV Build
-true:
+on:
   push:
     paths:
     - bulusky_android/**

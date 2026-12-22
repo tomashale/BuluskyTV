@@ -1,5 +1,5 @@
 name: Windows WinUI 3 Build
-true:
+on:
   push:
     paths:
     - bulusky_windows/**
