@@ -1,5 +1,8 @@
 package com.bulusky.tv.mobile
 
+import android.content.Context
+import com.bulusky.tv.core.SecurityUtils
+
 import androidx.compose.material3.TextButton
 
 import androidx.compose.material3.OutlinedTextField
@@ -130,7 +133,17 @@ private fun MobileAppShell(
                                 },
                                 confirmButton = {
                                     Button(onClick = {
-                                        if (adultPwdInput.isNotEmpty()) {
+                                        val prefs = getSharedPreferences("bulusky_sec", Context.MODE_PRIVATE)
+val savedHash = prefs.getString("adult_pwd_hash", null)
+val ok = if (savedHash.isNullOrBlank()) {
+    if (adultPwdInput.length >= 4) {
+        prefs.edit().putString("adult_pwd_hash", SecurityUtils.hashPassword(adultPwdInput)).apply()
+        true
+    } else false
+} else {
+    SecurityUtils.verifyPassword(adultPwdInput, savedHash)
+}
+if (ok) {
                                             adultCategoryVisible = true
                                             showAdultUnlockDialog = false
                                             adultPwdInput = ""
