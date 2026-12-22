@@ -20,3 +20,8 @@ jobs:
           dotnet-version: "8.0.x"
       - name: Restore & Build x64 Release
         run: dotnet build BuluskyTV.Windows.csproj -c Release -p:Platform=x64
+      - name: Upload Windows Release Output
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulusky-windows-release-x64
+          path: bulusky_windows/bin/x64/Release/net8.0-windows10.0.19041.0/
