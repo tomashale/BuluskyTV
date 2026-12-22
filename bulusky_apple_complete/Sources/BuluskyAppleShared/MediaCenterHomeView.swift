@@ -439,7 +439,7 @@ public struct MediaProfileSettingsView: View {
     public var body: some View {
         List {
             Section("播放与 AI 能力") {
-                LabeledContent("解码引擎", value: "AVPlayer / KSPlayer(FFmpeg)")
+                LabeledContent("解码引擎", value: "AVPlayer / VLCKit(FFmpeg)")
                 LabeledContent("自动切核/切源", value: "已启用策略模块")
                 LabeledContent("AI 实时字幕", value: "需配置本地 Whisper 地址")
             }

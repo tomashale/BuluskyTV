@@ -1,0 +1,199 @@
+import Foundation
+import SwiftUI
+
+#if canImport(VLCKitSPM)
+import VLCKitSPM
+
+#if os(iOS)
+import UIKit
+
+public struct VLCVideoSurfaceView: UIViewRepresentable {
+    public let url: URL
+    public let httpHeaders: [String: String]
+    @Binding public var isPlaying: Bool
+    public var onError: ((String) -> Void)?
+
+    public init(
+        url: URL,
+        httpHeaders: [String: String] = [:],
+        isPlaying: Binding<Bool> = .constant(true),
+        onError: ((String) -> Void)? = nil
+    ) {
+        self.url = url
+        self.httpHeaders = httpHeaders
+        self._isPlaying = isPlaying
+        self.onError = onError
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    public func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .black
+        let player = VLCMediaPlayer()
+        player.drawable = view
+        player.delegate = context.coordinator
+        context.coordinator.player = player
+        context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        return view
+    }
+
+    public func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.currentURL != url {
+            context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        } else if isPlaying && context.coordinator.player?.isPlaying == false {
+            context.coordinator.player?.play()
+        } else if !isPlaying && context.coordinator.player?.isPlaying == true {
+            context.coordinator.player?.pause()
+        }
+    }
+
+    public static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.player?.stop()
+        coordinator.player?.drawable = nil
+        coordinator.player = nil
+    }
+
+    public final class Coordinator: NSObject, VLCMediaPlayerDelegate {
+        var parent: VLCVideoSurfaceView
+        var player: VLCMediaPlayer?
+        var currentURL: URL?
+
+        init(_ parent: VLCVideoSurfaceView) {
+            self.parent = parent
+        }
+
+        func load(url: URL, headers: [String: String], autoPlay: Bool) {
+            currentURL = url
+            let media = VLCMedia(url: url)
+            if let ua = headers["User-Agent"] ?? headers["user-agent"] {
+                media.addOption(":http-user-agent=\(ua)")
+            }
+            if let referer = headers["Referer"] ?? headers["referer"] {
+                media.addOption(":http-referrer=\(referer)")
+            }
+            media.addOption(":network-caching=1500")
+            player?.media = media
+            if autoPlay {
+                player?.play()
+            }
+        }
+
+        public func mediaPlayerStateChanged(_ aNotification: Notification) {
+            guard let p = player else { return }
+            if p.state == .error {
+                DispatchQueue.main.async {
+                    self.parent.onError?("VLCKit playback error")
+                }
+            }
+        }
+    }
+}
+
+#elseif os(macOS)
+import AppKit
+
+public struct VLCVideoSurfaceView: NSViewRepresentable {
+    public let url: URL
+    public let httpHeaders: [String: String]
+    @Binding public var isPlaying: Bool
+    public var onError: ((String) -> Void)?
+
+    public init(
+        url: URL,
+        httpHeaders: [String: String] = [:],
+        isPlaying: Binding<Bool> = .constant(true),
+        onError: ((String) -> Void)? = nil
+    ) {
+        self.url = url
+        self.httpHeaders = httpHeaders
+        self._isPlaying = isPlaying
+        self.onError = onError
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    public func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        let player = VLCMediaPlayer()
+        player.drawable = view
+        player.delegate = context.coordinator
+        context.coordinator.player = player
+        context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        return view
+    }
+
+    public func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.currentURL != url {
+            context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        } else if isPlaying && context.coordinator.player?.isPlaying == false {
+            context.coordinator.player?.play()
+        } else if !isPlaying && context.coordinator.player?.isPlaying == true {
+            context.coordinator.player?.pause()
+        }
+    }
+
+    public static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.player?.stop()
+        coordinator.player?.drawable = nil
+        coordinator.player = nil
+    }
+
+    public final class Coordinator: NSObject, VLCMediaPlayerDelegate {
+        var parent: VLCVideoSurfaceView
+        var player: VLCMediaPlayer?
+        var currentURL: URL?
+
+        init(_ parent: VLCVideoSurfaceView) {
+            self.parent = parent
+        }
+
+        func load(url: URL, headers: [String: String], autoPlay: Bool) {
+            currentURL = url
+            let media = VLCMedia(url: url)
+            if let ua = headers["User-Agent"] ?? headers["user-agent"] {
+                media.addOption(":http-user-agent=\(ua)")
+            }
+            if let referer = headers["Referer"] ?? headers["referer"] {
+                media.addOption(":http-referrer=\(referer)")
+            }
+            media.addOption(":network-caching=1500")
+            player?.media = media
+            if autoPlay {
+                player?.play()
+            }
+        }
+
+        public func mediaPlayerStateChanged(_ aNotification: Notification) {
+            guard let p = player else { return }
+            if p.state == .error {
+                DispatchQueue.main.async {
+                    self.parent.onError?("VLCKit playback error")
+                }
+            }
+        }
+    }
+}
+#endif
+
+public enum BuluskyVLCKitAvailability {
+    public static let isAvailable = true
+    public static let engineName = "VLCKit 3.6.0 (LGPL 2.1)"
+}
+
+#else
+
+public enum BuluskyVLCKitAvailability {
+    public static let isAvailable = false
+    public static let engineName = "VLCKit unavailable (AVPlayer fallback)"
+}
+
+#endif

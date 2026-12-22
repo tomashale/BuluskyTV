@@ -2,11 +2,11 @@ import AVKit
 import BuluskyAppleShared
 import BuluskyCore
 import SwiftUI
-#if canImport(KSPlayer)
-import KSPlayer
+#if canImport(VLCKit)
+import Foundation
 #endif
-#if canImport(KSPlayerUI)
-import KSPlayerUI
+#if canImport(VLCKitUI)
+// import VLCKitUI removed (switched to VLCKitSPM)
 #endif
 
 struct BuluskyPlayerSurface: View {
@@ -15,7 +15,7 @@ struct BuluskyPlayerSurface: View {
     var body: some View {
         VStack(spacing: 6) {
             ZStack(alignment: .bottom) {
-                #if canImport(KSPlayer)
+                #if canImport(VLCKit)
                 if let urlString = state.selectedChannel?.streamUrl,
                    let url = URL(string: urlString) {
                     KSVideoPlayerView(url: url, options: makeKSOptions())
@@ -63,7 +63,7 @@ struct BuluskyPlayerSurface: View {
         }
     }
 
-    #if canImport(KSPlayer)
+    #if canImport(VLCKit)
     private func makeKSOptions() -> KSOptions {
         switch state.failover.kernelMode {
         case .auto:
