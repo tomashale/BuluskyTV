@@ -1,13 +1,11 @@
 name: Apple 3-Platform Unsigned Build
-
-on:
+true:
   push:
     paths:
-      - "bulusky_apple_complete/**"
-      - ".github/workflows/apple-build.yml"
-  pull_request:
-  workflow_dispatch:
-
+    - bulusky_apple_complete/**
+    - .github/workflows/apple-build.yml
+  pull_request: null
+  workflow_dispatch: null
 jobs:
   build-apple:
     runs-on: macos-15-intel
@@ -15,48 +13,86 @@ jobs:
       run:
         working-directory: bulusky_apple_complete
     steps:
-      - uses: actions/checkout@v4
+    - uses: actions/checkout@v4
+    - name: Ensure AppIcon Placeholder Exists
+      run: "if [ ! -f Assets.xcassets/AppIcon.appiconset/AppIcon.png ]; then\n  sed\
+        \ -i '' 's/\"filename\" : \"AppIcon.png\",//' Assets.xcassets/AppIcon.appiconset/Contents.json\n\
+        fi\n"
+    - name: Install XcodeGen & Generate Project
+      run: 'brew install xcodegen
 
-      - name: Ensure AppIcon Placeholder Exists
-        run: |
-          if [ ! -f Assets.xcassets/AppIcon.appiconset/AppIcon.png ]; then
-            sed -i '' 's/"filename" : "AppIcon.png",//' Assets.xcassets/AppIcon.appiconset/Contents.json
-          fi
+        xcodegen generate
 
-      - name: Install XcodeGen & Generate Project
-        run: |
-          brew install xcodegen
-          xcodegen generate
+        '
+    - name: Patch KSPlayer libshaderc_combined Bundle ID (Xcode 26)
+      run: 'find . -path "*libshaderc_combined.framework/Info.plist" -exec /usr/libexec/PlistBuddy
+        -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined" {} \;
+        || true
 
-      - name: Patch KSPlayer libshaderc_combined Bundle ID (Xcode 26)
-        run: |
-          find . -path "*libshaderc_combined.framework/Info.plist" -exec /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined" {} \; || true
+        '
+    - name: Build & Package iOS (iPhone) IPA
+      run: 'mkdir -p dist build/ios_pkg/Payload
 
-      - name: Build & Package iOS (iPhone) IPA
-        run: |
-          mkdir -p dist build/ios_pkg/Payload
-          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          find build/ios/Build/Products/Release-iphoneos/BuluskyIOS.app -path "*libshaderc_combined.framework/Info.plist" -exec /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined" {} \; || true
-          cp -R build/ios/Build/Products/Release-iphoneos/BuluskyIOS.app build/ios_pkg/Payload/
-          (cd build/ios_pkg && zip -qry ../../dist/BuluskyTV-iOS-unsigned.ipa Payload)
+        xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIOS -configuration
+        Release -destination ''generic/platform=iOS'' -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO
+        CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 
-      - name: Build & Package iPadOS (iPad) IPA
-        run: |
-          mkdir -p dist build/ipad_pkg/Payload
-          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIPadOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/ipad CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          find build/ipad/Build/Products/Release-iphoneos/BuluskyIPadOS.app -path "*libshaderc_combined.framework/Info.plist" -exec /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined" {} \; || true
-          cp -R build/ipad/Build/Products/Release-iphoneos/BuluskyIPadOS.app build/ipad_pkg/Payload/
-          (cd build/ipad_pkg && zip -qry ../../dist/BuluskyTV-iPadOS-unsigned.ipa Payload)
+        find build/ios/Build/Products/Release-iphoneos/BuluskyIOS.app -path "*libshaderc_combined.framework/Info.plist"
+        -exec /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined"
+        {} \; || true
 
-      - name: Build & Package macOS App
-        run: |
-          mkdir -p dist
-          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyMacOS -configuration Release -destination 'generic/platform=macOS' -derivedDataPath build/macos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-          find build/macos/Build/Products/Release/BuluskyMacOS.app -path "*libshaderc_combined.framework/Info.plist" -exec /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined" {} \; || true
-          ditto -c -k --keepParent build/macos/Build/Products/Release/BuluskyMacOS.app dist/BuluskyTV-macOS-unsigned.zip
+        cp -R build/ios/Build/Products/Release-iphoneos/BuluskyIOS.app build/ios_pkg/Payload/
 
-      - name: Upload Unsigned Apple Packages
-        uses: actions/upload-artifact@v4
-        with:
-          name: bulusky-apple-unsigned-apps
-          path: bulusky_apple_complete/dist/*
+        (cd build/ios_pkg && zip -qry ../../dist/BuluskyTV-iOS-unsigned.ipa Payload)
+
+        '
+    - name: Build & Package iPadOS (iPad) IPA
+      run: 'mkdir -p dist build/ipad_pkg/Payload
+
+        xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIPadOS -configuration
+        Release -destination ''generic/platform=iOS'' -derivedDataPath build/ipad
+        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+        find build/ipad/Build/Products/Release-iphoneos/BuluskyIPadOS.app -path "*libshaderc_combined.framework/Info.plist"
+        -exec /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined"
+        {} \; || true
+
+        cp -R build/ipad/Build/Products/Release-iphoneos/BuluskyIPadOS.app build/ipad_pkg/Payload/
+
+        (cd build/ipad_pkg && zip -qry ../../dist/BuluskyTV-iPadOS-unsigned.ipa Payload)
+
+        '
+    - name: Build & Package macOS App
+      run: 'mkdir -p dist
+
+        xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyMacOS -configuration
+        Release -destination ''generic/platform=macOS'' -derivedDataPath build/macos
+        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+        find build/macos/Build/Products/Release/BuluskyMacOS.app -path "*libshaderc_combined.framework/Info.plist"
+        -exec /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kintan.ksplayer.libshaderc-combined"
+        {} \; || true
+
+        ditto -c -k --keepParent build/macos/Build/Products/Release/BuluskyMacOS.app
+        dist/BuluskyTV-macOS-unsigned.zip
+
+        '
+    - name: Upload Unsigned Apple Packages
+      uses: actions/upload-artifact@v4
+      with:
+        name: bulusky-apple-unsigned-apps
+        path: bulusky_apple_complete/dist/*
+    - name: Publish to GitHub Releases
+      if: github.event_name != 'pull_request'
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: latest
+        name: bulusky TV Latest (6-Platform CI Build)
+        body: Auto-published from GitHub Actions (Apple unsigned IPA/ZIP for self-signing,
+          Android Debug APKs, Windows x64 unpackaged build).
+        make_latest: 'true'
+        overwrite_files: true
+        fail_on_unmatched_files: false
+        files: bulusky_apple_complete/dist/*
+permissions:
+  contents: write
