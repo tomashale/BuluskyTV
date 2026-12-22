@@ -1,5 +1,7 @@
 package com.bulusky.tv.tv
 
+import com.bulusky.tv.core.StartupOptimizer
+
 import android.content.Context
 
 import android.widget.Toast
@@ -55,6 +57,7 @@ class TvMainActivity : ComponentActivity() {
     private var qrServerUrl: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        StartupOptimizer.markAppStart()
         super.onCreate(savedInstanceState)
         window.decorView.postDelayed({
             Thread({
@@ -62,6 +65,7 @@ class TvMainActivity : ComponentActivity() {
             }, "BuluskyQrBoot").start()
         }, 1500L)
         LocalCrashReporter.install(filesDir)
+        window.decorView.post { StartupOptimizer.markFirstFrameDrawn("TvMainActivity") }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {

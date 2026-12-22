@@ -1,5 +1,7 @@
 package com.bulusky.tv.mobile
 
+import com.bulusky.tv.core.StartupOptimizer
+
 import com.bulusky.tv.core.LocalCrashReporter
 
 import android.content.Context
@@ -56,8 +58,10 @@ import com.bulusky.tv.player.Media3PlayerAdapter
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        StartupOptimizer.markAppStart()
         super.onCreate(savedInstanceState)
         LocalCrashReporter.install(filesDir)
+        window.decorView.post { StartupOptimizer.markFirstFrameDrawn("MobileMainActivity") }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
