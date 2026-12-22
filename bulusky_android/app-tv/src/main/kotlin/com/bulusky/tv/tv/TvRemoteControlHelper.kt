@@ -5,8 +5,8 @@ import android.os.Looper
 import android.view.KeyEvent
 
 class TvRemoteControlHelper(
-    private val exitIntervalMs: Long = 2000L,
-    private val digitCommitDelayMs: Long = 1200L
+    private val exitIntervalMs: Long = 1800L,
+    private val digitCommitDelayMs: Long = 600L
 ) {
     private var lastBackPressTime: Long = 0L
     private val digitBuffer = StringBuilder()
