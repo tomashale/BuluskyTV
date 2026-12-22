@@ -56,7 +56,11 @@ class TvMainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        qrServerUrl = qrSubscriptionServer.start()
+        window.decorView.postDelayed({
+            Thread({
+                qrServerUrl = qrSubscriptionServer.start()
+            }, "BuluskyQrBoot").start()
+        }, 1500L)
         LocalCrashReporter.install(filesDir)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
