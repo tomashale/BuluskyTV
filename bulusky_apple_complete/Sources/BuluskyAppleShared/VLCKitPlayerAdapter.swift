@@ -110,7 +110,7 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
         public func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
             DispatchQueue.main.async {
                 switch newState {
-                case .opening, .buffering:
+                case .opening:
                     self.parent.onBufferingChange?(true)
                 case .playing, .paused, .stopped, .ended:
                     self.parent.onBufferingChange?(false)
@@ -213,7 +213,7 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
         public func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
             DispatchQueue.main.async {
                 switch newState {
-                case .opening, .buffering:
+                case .opening:
                     self.parent.onBufferingChange?(true)
                 case .playing, .paused, .stopped, .ended:
                     self.parent.onBufferingChange?(false)
