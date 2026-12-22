@@ -89,7 +89,6 @@ jobs:
         tag_name: latest
         name: bulusky TV Latest (${{ steps.build_meta.outputs.short_sha }})
         body: Auto-published from GitHub Actions (commit ${{ steps.build_meta.outputs.short_sha }} · ${{ steps.build_meta.outputs.build_time }})
-          Android Debug APKs, Windows x64 unpackaged build).
         make_latest: 'true'
         overwrite_files: true
         fail_on_unmatched_files: false
