@@ -4,6 +4,25 @@ import SwiftUI
 #if canImport(VLCKit)
 import VLCKit
 
+private let buluskyDefaultAppleUserAgent = "BuluskyTV/1.0 (Apple)"
+
+private func applyVlcHttpOptions(to media: VLCMedia, headers: [String: String]) {
+    let lowerMap = Dictionary(
+        headers.map { ($0.key.lowercased(), $0.value) },
+        uniquingKeysWith: { _, latest in latest }
+    )
+    let ua = lowerMap["user-agent"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+    media.addOption(":http-user-agent=\((ua?.isEmpty == false) ? ua! : buluskyDefaultAppleUserAgent)")
+    if let referer = lowerMap["referer"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !referer.isEmpty {
+        media.addOption(":http-referrer=\(referer)")
+    }
+    media.addOption(":network-caching=8000")
+    media.addOption(":file-caching=5000")
+    media.addOption(":live-caching=3000")
+    media.addOption(":avcodec-hw=any")
+}
+
 #if os(iOS)
 import UIKit
 
@@ -78,16 +97,7 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
                 }
                 return
             }
-            if let ua = headers["User-Agent"] ?? headers["user-agent"] {
-                media.addOption(":http-user-agent=\(ua)")
-            }
-            if let referer = headers["Referer"] ?? headers["referer"] {
-                media.addOption(":http-referrer=\(referer)")
-            }
-            media.addOption(":network-caching=8000")
-            media.addOption(":file-caching=5000")
-            media.addOption(":live-caching=3000")
-            media.addOption(":avcodec-hw=any")
+            applyVlcHttpOptions(to: media, headers: headers)
             DispatchQueue.main.async {
                 self.parent.onBufferingChange?(true)
             }
@@ -190,16 +200,7 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
                 }
                 return
             }
-            if let ua = headers["User-Agent"] ?? headers["user-agent"] {
-                media.addOption(":http-user-agent=\(ua)")
-            }
-            if let referer = headers["Referer"] ?? headers["referer"] {
-                media.addOption(":http-referrer=\(referer)")
-            }
-            media.addOption(":network-caching=8000")
-            media.addOption(":file-caching=5000")
-            media.addOption(":live-caching=3000")
-            media.addOption(":avcodec-hw=any")
+            applyVlcHttpOptions(to: media, headers: headers)
             DispatchQueue.main.async {
                 self.parent.onBufferingChange?(true)
             }

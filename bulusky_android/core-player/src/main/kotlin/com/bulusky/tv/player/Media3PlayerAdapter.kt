@@ -13,6 +13,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -23,8 +24,39 @@ import com.bulusky.tv.core.DolbyVisionMode
 import com.bulusky.tv.core.HdrType
 import com.bulusky.tv.core.Platform
 import com.bulusky.tv.core.VideoCapability
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+private class InMemoryCookieJar : CookieJar {
+    private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        if (cookies.isEmpty()) return
+        val existing = store.getOrPut(url.host) { mutableListOf() }
+        synchronized(existing) {
+            for (cookie in cookies) {
+                existing.removeAll { it.name == cookie.name && it.path == cookie.path }
+                if (cookie.expiresAt > System.currentTimeMillis()) {
+                    existing.add(cookie)
+                }
+            }
+        }
+    }
+
+    override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val list = store[url.host] ?: return emptyList()
+        val now = System.currentTimeMillis()
+        synchronized(list) {
+            list.removeAll { it.expiresAt <= now }
+            return list.filter { it.matches(url) }
+        }
+    }
+}
 
 @OptIn(UnstableApi::class)
 class Media3PlayerAdapter(
@@ -32,7 +64,21 @@ class Media3PlayerAdapter(
     private val platform: Platform,
     private val onPlaybackError: (categoryMessage: String) -> Unit
 ) {
-    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+    private companion object {
+        const val DEFAULT_USER_AGENT = "BuluskyTV/1.0 (Android)"
+        val SENSITIVE_HEADERS = setOf(
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-auth",
+            "x-token"
+        )
+    }
+
+    private val cookieJar = InMemoryCookieJar()
+
+    private val baseOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(true)
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -53,8 +99,9 @@ class Media3PlayerAdapter(
             .also { player ->
                 player.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
+                        val httpStatus = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                         val (_, message) = DiagnosticsEngine.classifyHttpFailure(
-                            httpStatus = null,
+                            httpStatus = httpStatus,
                             errorMessage = error.errorCodeName + " " + (error.message ?: "")
                         )
                         onPlaybackError(message)
@@ -64,13 +111,50 @@ class Media3PlayerAdapter(
             }
     }
 
+    private fun buildChannelHttpClient(streamUrl: String, headers: Map<String, String>): OkHttpClient {
+        val originHost = streamUrl.toHttpUrlOrNull()?.host?.lowercase()
+        val sensitive = headers.filterKeys { it.lowercase() in SENSITIVE_HEADERS }
+        if (sensitive.isEmpty() || originHost == null) {
+            return baseOkHttpClient
+        }
+        return baseOkHttpClient.newBuilder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                if (request.url.host.lowercase() == originHost) {
+                    val builder = request.newBuilder()
+                    for ((k, v) in sensitive) {
+                        if (request.header(k) == null) {
+                            builder.header(k, v)
+                        }
+                    }
+                    chain.proceed(builder.build())
+                } else {
+                    // Do not forward Authorization/Cookie/Token across different redirect hosts.
+                    chain.proceed(request)
+                }
+            }
+            .build()
+    }
+
     fun playChannel(channel: Channel) {
         val player = getOrCreatePlayer()
-        val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient).apply {
-            if (channel.httpHeaders.isNotEmpty()) {
-                setDefaultRequestProperties(channel.httpHeaders)
+        val nonSensitiveHeaders = channel.httpHeaders.filterKeys { it.lowercase() !in SENSITIVE_HEADERS }
+        val userAgent = nonSensitiveHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_USER_AGENT
+        val remainingHeaders = nonSensitiveHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+
+        val client = buildChannelHttpClient(channel.streamUrl, channel.httpHeaders)
+        val dataSourceFactory = OkHttpDataSource.Factory(client)
+            .setUserAgent(userAgent)
+            .apply {
+                if (remainingHeaders.isNotEmpty()) {
+                    setDefaultRequestProperties(remainingHeaders)
+                }
             }
-        }
+
         val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
             .createMediaSource(MediaItem.fromUri(channel.streamUrl))
 
