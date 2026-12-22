@@ -149,7 +149,7 @@ class EnhancedEpgEngine(
             "(超高清|高清|标清|综合|频道|台|\buhd\b|\bfhd\b|\bhd\b|\bsd\b|\b4k\b|\b1080p\b|\b720p\b|\+)",
             RegexOption.IGNORE_CASE
         )
-        private val STRIP_REGEX = Regex("[\s\-_.·()（）\[\]【】]+")
+    private val STRIP_REGEX = Regex("""[\s\-_·•()（）\[\]【】]+""")
 
         fun normalizeChannelKey(value: String): String {
             return value.trim().lowercase()
