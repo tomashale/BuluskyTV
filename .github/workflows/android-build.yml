@@ -25,7 +25,7 @@ jobs:
     - name: Upload Debug APKs
       uses: actions/upload-artifact@v4
       with:
-          name: v1.0.${{ github.run_number }}
+        name: bulusky-android-debug-apks
         path: 'bulusky_android/app-mobile/build/outputs/apk/release/*.apk
 
           bulusky_android/app-tv/build/outputs/apk/release/*.apk
@@ -36,8 +36,8 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: v1.0.${{ github.run_number }}
-          generate_release_notes: true
-          name: v1.0.${{ github.run_number }}
+        generate_release_notes: true
+        name: v1.0.${{ github.run_number }}
         body: Auto-published from GitHub Actions (commit ${{ steps.build_meta.outputs.short_sha }} · ${{ steps.build_meta.outputs.build_time }})
         make_latest: 'true'
         overwrite_files: true
