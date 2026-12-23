@@ -86,7 +86,7 @@ jobs:
       if: github.event_name != 'pull_request'
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: latest
+        tag_name: v${{ github.run_number }}-${{ github.sha }}
         name: bulusky TV Latest (${{ steps.build_meta.outputs.short_sha }})
         body: Auto-published from GitHub Actions (commit ${{ steps.build_meta.outputs.short_sha }} · ${{ steps.build_meta.outputs.build_time }})
         make_latest: 'true'
