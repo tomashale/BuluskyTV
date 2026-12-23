@@ -328,9 +328,7 @@ public struct MediaFilterSearchView: View {
     @State private var searchText: String = ""
 
     private let columns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10)
+        GridItem(.adaptive(minimum: 140), spacing: 12)
     ]
 
     private var filteredItems: [MediaEntry] {
