@@ -27,8 +27,9 @@ fun TvMediaCenterScreen(
     onPlay: (LibraryItem) -> Unit = {},
     onOpenSources: () -> Unit = {}
 ) {
-    var activeNav by remember { mutableStateOf(BuluskyL10n.t(LocalContext.current, "library")) }
-    val navs = listOf(BuluskyL10n.t(LocalContext.current, "library"), "直播频道", "资源库", BuluskyL10n.t(LocalContext.current, "settings"))
+    val ctx = LocalContext.current
+    var activeNav by remember { mutableStateOf(BuluskyL10n.t(ctx, "library")) }
+    val navs = listOf(BuluskyL10n.t(ctx, "library"), "直播频道", "资源库", BuluskyL10n.t(ctx, "settings"))
 
     Row(modifier = Modifier.fillMaxSize().background(Color(0xFF0E1117)).padding(24.dp)) {
         Column(modifier = Modifier.width(160.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {

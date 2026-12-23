@@ -84,7 +84,7 @@ class TvMainActivity : ComponentActivity() {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     TvAppShell(
                         adapterFactory = { onError ->
-                            Media3PlayerAdapter(this, Platform.ANDROID_TV, onError)
+                            Media3PlayerAdapter(this@TvMainActivity, Platform.ANDROID_TV, onError)
                         },
                         registerKeyCallbacks = { stepCb, overlayCb ->
                             onChannelStep = stepCb

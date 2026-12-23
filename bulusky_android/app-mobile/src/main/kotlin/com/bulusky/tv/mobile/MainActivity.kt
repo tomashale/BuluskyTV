@@ -94,8 +94,8 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class MobileTab(val label: String) {
-    HOME(BuluskyL10n.t(LocalContext.current, "home")),
-    LIVE(BuluskyL10n.t(LocalContext.current, "live")),
+    HOME("首页"),
+    LIVE("直播"),
     SUBSCRIPTIONS("订阅"),
     DIAGNOSTICS("诊断")
 }
