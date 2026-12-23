@@ -20,3 +20,5 @@ include(":core-data")
 include(":core-player")
 include(":app-mobile")
 include(":app-tv")
+
+include(":macrobenchmark")
