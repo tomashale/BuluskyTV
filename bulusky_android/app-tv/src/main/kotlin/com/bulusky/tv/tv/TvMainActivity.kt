@@ -1,5 +1,7 @@
 package com.bulusky.tv.tv
 
+import com.bulusky.tv.tv.ui.BuluskyAmbientBackground
+
 import com.bulusky.tv.data.CacheCleaner
 
 import com.bulusky.tv.core.SmartPreloader
@@ -77,6 +79,7 @@ class TvMainActivity : ComponentActivity() {
         )
         window.decorView.post { StartupOptimizer.markFirstFrameDrawn("TvMainActivity") }
         setContent {
+        BuluskyAmbientBackground {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     TvAppShell(
@@ -90,7 +93,8 @@ class TvMainActivity : ComponentActivity() {
                     )
                 }
             }
-        }
+                }
+    }
     }
 
     // D-pad remote control mapping compliant with Android TV rules.

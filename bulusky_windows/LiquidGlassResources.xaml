@@ -1,0 +1,24 @@
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- 全局微光背景画刷 -->
+    <LinearGradientBrush x:Key="BuluskyAmbientBackgroundBrush" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#FF0A0D14" Offset="0.0" />
+        <GradientStop Color="#FF101828" Offset="0.5" />
+        <GradientStop Color="#FF0D111C" Offset="1.0" />
+    </LinearGradientBrush>
+
+    <!-- 玻璃卡片底色与高光描边 -->
+    <SolidColorBrush x:Key="BuluskyGlassCardBackground" Color="#1FFFFFFF" />
+    <SolidColorBrush x:Key="BuluskyGlassCardBorder" Color="#40FFFFFF" />
+
+    <!-- 统一液态玻璃按钮样式 -->
+    <Style x:Key="BuluskyGlassButtonStyle" TargetType="Button">
+        <Setter Property="Background" Value="#24FFFFFF" />
+        <Setter Property="Foreground" Value="#FFFFFFFF" />
+        <Setter Property="BorderBrush" Value="#48FFFFFF" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="14" />
+        <Setter Property="Padding" Value="16,10" />
+    </Style>
+</ResourceDictionary>

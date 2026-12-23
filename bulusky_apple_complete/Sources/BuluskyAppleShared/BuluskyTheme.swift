@@ -18,7 +18,7 @@ public extension ChannelCategory {
         case .hkMoTw: return "港澳台"
         case .sports: return "体育"
         case .news: return "新闻"
-        case .movies: return "电影"
+        case .movies: return BuluskyL10n.t("movies")
         case .tvSeries: return "电视剧"
         case .kids: return "儿童"
         case .music: return "音乐"

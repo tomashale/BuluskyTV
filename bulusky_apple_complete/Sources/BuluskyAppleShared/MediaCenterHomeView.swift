@@ -4,7 +4,7 @@ import SwiftUI
 public enum MediaContentCategory: String, CaseIterable, Identifiable {
     case all = "全部"
     case series = "电视剧"
-    case movie = "电影"
+    case movie = BuluskyL10n.t("movies")
     case anime = "动漫"
     case variety = "综艺"
     case doc = "纪录片"
@@ -114,6 +114,9 @@ public struct BuluskyMediaShellView: View {
     }
 
     public var body: some View {
+        ZStack {
+            BuluskyAmbientBackground()
+
         TabView(selection: $selectedTab) {
             NavigationStack {
                 MediaCenterHomeView(
@@ -124,7 +127,7 @@ public struct BuluskyMediaShellView: View {
                     onPlayUrl: onPlayUrl
                 )
             }
-            .tabItem { Label("媒体库", systemImage: "play.rectangle.fill") }
+            .tabItem { Label(BuluskyL10n.t("library"), systemImage: "play.rectangle.fill") }
             .tag(0)
 
             NavigationStack {
@@ -146,6 +149,9 @@ public struct BuluskyMediaShellView: View {
                 MediaFilterSearchView(entries: entries, onPlayUrl: onPlayUrl)
             }
         }
+    
+        }
+        .buttonStyle(BuluskyGlassButtonStyle())
     }
 }
 

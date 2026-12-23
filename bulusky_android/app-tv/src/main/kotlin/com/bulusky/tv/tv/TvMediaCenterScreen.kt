@@ -1,5 +1,8 @@
 package com.bulusky.tv.tv
 
+import com.bulusky.tv.tv.i18n.BuluskyL10n
+import androidx.compose.ui.platform.LocalContext
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,8 +27,8 @@ fun TvMediaCenterScreen(
     onPlay: (LibraryItem) -> Unit = {},
     onOpenSources: () -> Unit = {}
 ) {
-    var activeNav by remember { mutableStateOf("媒体库") }
-    val navs = listOf("媒体库", "直播频道", "资源库", "设置")
+    var activeNav by remember { mutableStateOf(BuluskyL10n.t(LocalContext.current, "library")) }
+    val navs = listOf(BuluskyL10n.t(LocalContext.current, "library"), "直播频道", "资源库", BuluskyL10n.t(LocalContext.current, "settings"))
 
     Row(modifier = Modifier.fillMaxSize().background(Color(0xFF0E1117)).padding(24.dp)) {
         Column(modifier = Modifier.width(160.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {

@@ -70,7 +70,7 @@ public struct PlayerTelemetryBar: View {
                 }
 
                 if !adapter.subtitleTracks.isEmpty {
-                    Menu("字幕") {
+                    Menu(BuluskyL10n.t("subtitles")) {
                         Button("关闭字幕") {
                             adapter.selectSubtitleTrack(id: nil)
                         }

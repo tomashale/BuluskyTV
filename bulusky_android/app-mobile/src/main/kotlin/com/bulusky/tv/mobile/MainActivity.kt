@@ -1,5 +1,10 @@
 package com.bulusky.tv.mobile
 
+import com.bulusky.tv.mobile.i18n.BuluskyL10n
+import androidx.compose.ui.platform.LocalContext
+
+import com.bulusky.tv.mobile.ui.BuluskyAmbientBackground
+
 import com.bulusky.tv.data.CacheCleaner
 
 import com.bulusky.tv.core.SmartPreloader
@@ -73,6 +78,7 @@ class MainActivity : ComponentActivity() {
         )
         window.decorView.post { StartupOptimizer.markFirstFrameDrawn("MobileMainActivity") }
         setContent {
+        BuluskyAmbientBackground {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     MobileAppShell(
@@ -82,13 +88,14 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-        }
+                }
+    }
     }
 }
 
 private enum class MobileTab(val label: String) {
-    HOME("首页"),
-    LIVE("直播"),
+    HOME(BuluskyL10n.t(LocalContext.current, "home")),
+    LIVE(BuluskyL10n.t(LocalContext.current, "live")),
     SUBSCRIPTIONS("订阅"),
     DIAGNOSTICS("诊断")
 }

@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
 
     <application
+        android:resizeableActivity="true"
         android:allowBackup="true"
         android:label="bulusky TV"
         android:supportsRtl="true"

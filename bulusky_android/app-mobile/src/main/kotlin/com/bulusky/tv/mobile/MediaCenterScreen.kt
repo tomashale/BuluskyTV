@@ -1,5 +1,10 @@
 package com.bulusky.tv.mobile
 
+import com.bulusky.tv.mobile.i18n.BuluskyL10n
+import androidx.compose.ui.platform.LocalContext
+
+import com.bulusky.tv.mobile.ui.buluskyGlassCard
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -35,7 +40,7 @@ fun MediaCenterScreen(
     var selectedCategory by remember { mutableStateOf("全部") }
     var selectedYear by remember { mutableStateOf("全部") }
 
-    val categories = listOf("全部", "电影", "电视剧", "动漫", "综艺", "纪录片")
+    val categories = listOf("全部", BuluskyL10n.t(LocalContext.current, "movies"), "电视剧", "动漫", "综艺", "纪录片")
     val years = listOf("全部", "2026", "2025", "2024", "2023")
 
     val filtered = remember(items, searchQuery, sortMode, selectedYear) {
@@ -46,7 +51,7 @@ fun MediaCenterScreen(
     Scaffold(
         bottomBar = {
             NavigationBar {
-                NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0 }, icon = {}, label = { Text("媒体库") })
+                NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0 }, icon = {}, label = { Text(BuluskyL10n.t(LocalContext.current, "library")) })
                 NavigationBarItem(selected = selectedTab == 1, onClick = { selectedTab = 1; onOpenSources() }, icon = {}, label = { Text("资源库") })
                 NavigationBarItem(selected = selectedTab == 2, onClick = { selectedTab = 2 }, icon = {}, label = { Text("我的") })
             }
