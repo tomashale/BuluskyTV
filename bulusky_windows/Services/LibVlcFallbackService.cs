@@ -9,7 +9,7 @@ public sealed class LibVlcFallbackService : IDisposable
 
     public LibVlcFallbackService()
     {
-        Core.Initialize();
+        global::LibVLCSharp.Shared.Core.Initialize();
         _libVlc = new LibVLC("--network-caching=1500", "--rtsp-tcp", "--drop-late-frames");
         Player = new MediaPlayer(_libVlc);
     }
