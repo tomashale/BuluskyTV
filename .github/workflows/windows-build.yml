@@ -21,7 +21,7 @@ jobs:
     - name: Upload Windows Release Output
       uses: actions/upload-artifact@v4
       with:
-          name: v1.0.${{ github.run_number }}
+        name: bulusky-windows-release-x64
         path: bulusky_windows/bin/x64/Release/net8.0-windows10.0.19041.0/
     - name: Zip Windows Release Output
       if: github.event_name != 'pull_request'
@@ -41,8 +41,8 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: v1.0.${{ github.run_number }}
-          generate_release_notes: true
-          name: v1.0.${{ github.run_number }}
+        generate_release_notes: true
+        name: bulusky TV Latest (${{ steps.build_meta.outputs.short_sha }})
         body: Auto-published from GitHub Actions (commit ${{ steps.build_meta.outputs.short_sha }} · ${{ steps.build_meta.outputs.build_time }})
           Android Debug APKs, Windows x64 unpackaged build).
         make_latest: 'true'

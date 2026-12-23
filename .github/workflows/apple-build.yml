@@ -80,15 +80,15 @@ jobs:
     - name: Upload Unsigned Apple Packages
       uses: actions/upload-artifact@v4
       with:
-          name: v1.0.${{ github.run_number }}
+        name: bulusky-apple-unsigned-apps
         path: bulusky_apple_complete/dist/*
     - name: Publish to GitHub Releases
       if: github.event_name != 'pull_request'
       uses: softprops/action-gh-release@v2
       with:
         tag_name: v1.0.${{ github.run_number }}
-          generate_release_notes: true
-          name: v1.0.${{ github.run_number }}
+        generate_release_notes: true
+        name: bulusky TV Latest (${{ steps.build_meta.outputs.short_sha }})
         body: Auto-published from GitHub Actions (commit ${{ steps.build_meta.outputs.short_sha }} · ${{ steps.build_meta.outputs.build_time }})
         make_latest: 'true'
         overwrite_files: true
