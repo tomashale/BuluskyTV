@@ -7,7 +7,7 @@ import android.util.Log
  * 用于包裹播放器切换、订阅解析、图片解码等高风险路径，确保异常只记录日志并降级恢复。
  */
 object BuluskyCrashGuard {
-    private const val TAG = "BuluskyGuard"
+    const val TAG = "BuluskyGuard"
 
     inline fun <T> runSafe(
         scope: String,
