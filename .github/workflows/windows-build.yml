@@ -42,7 +42,7 @@ jobs:
       with:
         tag_name: v1.0.${{ github.run_number }}
         generate_release_notes: true
-        name: bulusky TV Latest (${{ steps.build_meta.outputs.short_sha }})
+        name: v1.0.${{ github.run_number }}
         body: Auto-published from GitHub Actions (commit ${{ steps.build_meta.outputs.short_sha }} · ${{ steps.build_meta.outputs.build_time }})
           Android Debug APKs, Windows x64 unpackaged build).
         make_latest: 'true'
