@@ -1,16 +1,20 @@
-# bulusky TV — 六端 GitHub Actions 就绪源码总包
+[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Português](README.pt.md) | [Русский](README.ru.md) | [Italiano](README.it.md)
 
-解压后直接推送到 GitHub 仓库根目录，即可自动识别 `.github/workflows/` 并触发四平台构建校验。
+---
 
-## 目录结构
+# Bulusky TV — 6-Platform GitHub Actions Ready Source Bundle
 
-- `.github/workflows/` — 已置于根目录，路径已对齐：
-  - `core-tests.yml`（共享核心 Schema 与单元测试）
-  - `android-build.yml`（Android Mobile / TV Debug APK 编译）
-  - `apple-build.yml`（SwiftPM `BuluskyCore` + `BuluskyAppleShared` macOS 编译）
-  - `windows-build.yml`（Windows WinUI 3 .NET 8 编译）
-- `bulusky_core/` — 共享核心、`bulusky_core_schema.json`、**六端 OTA 清单模板** `release_manifest.json`、SQLite 建表脚本与单元测试。
-- `bulusky_android/` — Android Mobile & TV（新增 `AndroidDeviceDetector` 与 `UpdateEvaluator`）。
-- `bulusky_apple_complete/` — Apple iOS / iPadOS / macOS 统一包（新增 `AppleDeviceDetector`、`UpdateEvaluator` 与 `VersionAndUpdateCard`）。
-- `bulusky_windows/` — Windows 10/11 WinUI 3（新增 `UpdateAndDeviceService` 与系统/版本识别显示）。
-- `docs/` — 架构说明、OpenAPI 3.1 联调规范与六端真机验收矩阵。
+Push this repository directly to GitHub to automatically detect `.github/workflows/` and trigger cross-platform builds across Android, Android TV, iOS, iPadOS, macOS, and Windows.
+
+## Key Features
+- **Unified Liquid Glass UI** & ambient background across 6 platforms
+- **Foldable & Large-Screen Adaptive Layouts**
+- **On-Device AI Bridge**, optional **BYOK (Bring Your Own Key)** advanced AI engine, and **on-demand offline model manager**
+- **11-Language i18n (`BuluskyL10n`)** with IP-based automatic language detection
+
+## Directory Structure
+- `.github/workflows/` — CI/CD workflows (`core-tests.yml`, `android-build.yml`, `apple-build.yml`, `windows-build.yml`)
+- `bulusky_core/` — Shared core, schema, OTA manifest template, SQLite scripts & unit tests
+- `bulusky_android/` — Android Mobile & Android TV apps
+- `bulusky_apple_complete/` — iOS, iPadOS & macOS SwiftUI apps
+- `bulusky_windows/` — Windows WinUI 3 (.NET 8) app
