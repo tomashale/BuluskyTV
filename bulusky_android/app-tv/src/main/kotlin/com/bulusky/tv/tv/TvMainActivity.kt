@@ -1,5 +1,7 @@
 package com.bulusky.tv.tv
 
+import com.bulusky.tv.data.CacheCleaner
+
 import com.bulusky.tv.core.SmartPreloader
 import com.bulusky.tv.core.StartupOptimizer
 
@@ -60,6 +62,8 @@ class TvMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupOptimizer.markAppStart()
         super.onCreate(savedInstanceState)
+        Thread { CacheCleaner.autoClean(applicationContext, isTv = true) }.start()
+
         window.decorView.postDelayed({
             Thread({
                 qrServerUrl = qrSubscriptionServer.start()

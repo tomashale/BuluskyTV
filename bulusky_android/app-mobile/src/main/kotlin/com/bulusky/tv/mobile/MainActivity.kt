@@ -1,5 +1,7 @@
 package com.bulusky.tv.mobile
 
+import com.bulusky.tv.data.CacheCleaner
+
 import com.bulusky.tv.core.SmartPreloader
 import com.bulusky.tv.core.StartupOptimizer
 
@@ -61,6 +63,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupOptimizer.markAppStart()
         super.onCreate(savedInstanceState)
+        Thread { CacheCleaner.autoClean(applicationContext, isTv = false) }.start()
+
         LocalCrashReporter.install(filesDir)
         SmartPreloader.warmUpAfterFirstFrame(
             context = this,
