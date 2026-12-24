@@ -1,0 +1,96 @@
+name: Inspect Apple Repo (Phase 2 Batch 0)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/inspect-apple.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-apple:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Read-Only Audit of bulusky_apple_complete & apple-build.yml
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          from pathlib import Path
+
+          root = Path.cwd()
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          ignore_dirs = {".git", "Pods", ".build", "DerivedData", "xcuserdata", "build"}
+          secret_exts = {".p12", ".p8", ".cer", ".mobileprovision", ".pem", ".env", ".keystore"}
+
+          lines = ["### 第二阶段 Batch 0：Apple 端仓库现状盘点（只读）", ""]
+          lines.append(f"- Commit: `{os.environ.get('GITHUB_SHA', '')[:12]}`")
+          lines.append("")
+
+          def dump_file(rel_path, lang="text", max_lines=120):
+              p = root / rel_path
+              if not p.is_file():
+                  lines.append(f"- 未找到 `{rel_path}`")
+                  return
+              raw = p.read_text(encoding="utf-8", errors="replace").splitlines()
+              lines.append(f"#### `{rel_path}`（共 {len(raw)} 行）")
+              lines.append(f"```{lang}")
+              lines.extend(raw[:max_lines])
+              if len(raw) > max_lines:
+                  lines.append(f"... 截断，剩余 {len(raw) - max_lines} 行")
+              lines.append("```")
+              lines.append("")
+
+          dump_file(".github/workflows/apple-build.yml", "yaml", 180)
+
+          apple_dir = root / "bulusky_apple_complete"
+          if apple_dir.is_dir():
+              all_files = []
+              for p in sorted(apple_dir.rglob("*")):
+                  if any(part in ignore_dirs for part in p.parts):
+                      continue
+                  if p.is_file() and p.suffix.lower() not in secret_exts:
+                      all_files.append(p.relative_to(root).as_posix())
+
+              lines.append(f"#### `bulusky_apple_complete/` 文件清单（共 {len(all_files)} 个）")
+              lines.append("```text")
+              lines.extend(all_files[:200])
+              if len(all_files) > 200:
+                  lines.append(f"... 省略其余 {len(all_files) - 200} 个文件")
+              lines.append("```")
+              lines.append("")
+
+              config_matches = [
+                  f for f in all_files
+                  if Path(f).name in ("Package.swift", "project.yml", "project.yaml")
+              ]
+              for f in config_matches[:4]:
+                  dump_file(f, "swift" if f.endswith(".swift") else "yaml", 160)
+
+              swift_files = [f for f in all_files if f.endswith(".swift")]
+              priority_keys = ("app", "content", "root", "ipad", "theme", "token", "subscription", "import", "player")
+              picked = [
+                  f for f in swift_files
+                  if any(k in Path(f).name.lower() for k in priority_keys)
+              ]
+              if not picked:
+                  picked = swift_files[:6]
+              for f in picked[:8]:
+                  dump_file(f, "swift", 90)
+          else:
+              lines.append("- 未找到 `bulusky_apple_complete/` 目录。")
+
+          report = "\n".join(lines) + "\n"
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(report)
+          print(f"Audit complete, chars={len(report)}")
+          PYEOF
