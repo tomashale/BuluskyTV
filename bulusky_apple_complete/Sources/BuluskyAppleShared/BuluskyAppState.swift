@@ -18,7 +18,13 @@ public final class BuluskyAppState: ObservableObject {
     @Published public var channels: [Channel] = []
     @Published public var favoriteKeys: Set<String> = []
     @Published public var recentChannelKeys: [String] = []
-    @Published public var selectedCategory: ChannelCategory = .domestic
+    /// 默认展示「全部频道」（仅包含可见且未加锁分类）；保留 selectedCategory 为非可选以兼容现有视图。
+    @Published public var showAllChannels: Bool = true
+    @Published public var selectedCategory: ChannelCategory = .domestic {
+        didSet {
+            showAllChannels = false
+        }
+    }
     @Published public var selectedChannel: Channel?
     @Published public var searchText: String = ""
     @Published public var qualityPreset: QualityPreset = .auto
@@ -202,13 +208,28 @@ public final class BuluskyAppState: ObservableObject {
     }
 
     public var filteredChannels: [Channel] {
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        if showAllChannels {
+            return channels.filter { ch in
+                let visible = ch.category != .adult || adultCategoryVisible
+                guard visible, !isCategoryLocked(ch.category) else { return false }
+                return query.isEmpty || ch.name.localizedCaseInsensitiveContains(query)
+            }
+        }
         guard !isCategoryLocked(selectedCategory) else { return [] }
         return channels.filter { ch in
             let matchesCategory = ch.category == selectedCategory
-            let matchesQuery = searchText.trimmingCharacters(in: .whitespaces).isEmpty ||
-                ch.name.localizedCaseInsensitiveContains(searchText)
+            let matchesQuery = query.isEmpty || ch.name.localizedCaseInsensitiveContains(query)
             return matchesCategory && matchesQuery
         }
+    }
+
+    public func selectAllChannels() {
+        showAllChannels = true
+    }
+
+    public func selectCategory(_ category: ChannelCategory) {
+        selectedCategory = category
     }
 
     public func toggleFavorite(_ channel: Channel) {
@@ -240,10 +261,47 @@ public final class BuluskyAppState: ObservableObject {
     }
 
     public func importM3uText(_ content: String, subscriptionId: String = UUID().uuidString) {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.contains("\n"),
+           (trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://")),
+           let url = URL(string: trimmed) {
+            diagnosticLogs.insert("正在联网拉取订阅：\(trimmed)", at: 0)
+            Task { @MainActor in
+                do {
+                    var req = URLRequest(url: url, timeoutInterval: 20)
+                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                    let (data, response) = try await URLSession.shared.data(for: req)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        self.diagnosticLogs.insert("订阅拉取失败：HTTP \(http.statusCode)", at: 0)
+                        return
+                    }
+                    let body = String(data: data, encoding: .utf8)
+                        ?? String(data: data, encoding: .isoLatin1)
+                        ?? ""
+                    guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        self.diagnosticLogs.insert("订阅内容为空：\(trimmed)", at: 0)
+                        return
+                    }
+                    self.applyImportedM3uContent(body, subscriptionId: subscriptionId)
+                } catch {
+                    self.diagnosticLogs.insert("订阅拉取异常：\(error.localizedDescription)", at: 0)
+                }
+            }
+            return
+        }
+        applyImportedM3uContent(content, subscriptionId: subscriptionId)
+    }
+
+    private func applyImportedM3uContent(_ content: String, subscriptionId: String) {
         let (parsed, report) = M3uParser.parse(content: content, subscriptionId: subscriptionId)
         channels.removeAll { $0.subscriptionId == subscriptionId }
         channels.append(contentsOf: parsed)
         lastImportReport = report
+        if !showAllChannels && !parsed.isEmpty && !parsed.contains(where: { $0.category == selectedCategory }) {
+            if let firstAvailable = parsed.first(where: { ($0.category != .adult || adultCategoryVisible) && !isCategoryLocked($0.category) }) {
+                selectedCategory = firstAvailable.category
+            }
+        }
         diagnosticLogs.insert(
             "导入完成：识别 \(report.detectedFormat)，成功 \(report.parsedChannels)，跳过异常 \(report.skippedInvalid)",
             at: 0

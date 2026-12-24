@@ -18,11 +18,13 @@ struct AirPlayButton: UIViewRepresentable {
 @main
 struct BuluskyIOSApp: App {
     @StateObject private var state = BuluskyAppState()
+    @StateObject private var vodStore = VodSourceStore()
 
     var body: some Scene {
         WindowGroup {
             IOSRootView()
                 .environmentObject(state)
+                .environmentObject(vodStore)
                 .preferredColorScheme(.dark)
         }
     }
@@ -30,23 +32,26 @@ struct BuluskyIOSApp: App {
 
 struct IOSRootView: View {
     @EnvironmentObject private var state: BuluskyAppState
+    @EnvironmentObject private var vodStore: VodSourceStore
     @State private var showImportSheet = false
     @State private var showQrSheet = false
     private let capability = AVPlayerAdapter.probeCapability(for: .ios)
 
     var body: some View {
         TabView {
-            IOSHomeTab(capability: capability, onOpenImport: { showImportSheet = true }, onOpenQr: { showQrSheet = true })
-                .tabItem { Label("首页", systemImage: "house.fill") }
-
-            IOSLiveTab()
+            IOSLiveTab(onOpenImport: { showImportSheet = true }, onOpenQr: { showQrSheet = true })
                 .tabItem { Label("直播", systemImage: "play.tv.fill") }
 
-            IOSSubscriptionsTab(onOpenImport: { showImportSheet = true }, onOpenQr: { showQrSheet = true })
-                .tabItem { Label("订阅", systemImage: "list.bullet.rectangle") }
+            NavigationStack {
+                VodHubView(store: vodStore)
+            }
+            .tabItem { Label("点播", systemImage: "film.stack.fill") }
 
-            IOSDiagnosticsTab(capability: capability)
-                .tabItem { Label("诊断", systemImage: "waveform.path.ecg") }
+            IOSSourcesTab(onOpenImport: { showImportSheet = true }, onOpenQr: { showQrSheet = true })
+                .tabItem { Label("线路", systemImage: "list.bullet.rectangle") }
+
+            IOSSettingsTab(capability: capability)
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
         .tint(BuluskyTheme.accent)
         .sheet(isPresented: $showImportSheet) {
@@ -58,88 +63,10 @@ struct IOSRootView: View {
     }
 }
 
-private struct IOSHomeTab: View {
-    @EnvironmentObject private var state: BuluskyAppState
-    let capability: AppleMediaCapabilityReport
-    let onOpenImport: () -> Void
-    let onOpenQr: () -> Void
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("设备播放能力")
-                                .font(.headline)
-                            Spacer()
-                            HdrBadgeView(label: capability.eligibleForHDRPlayback ? "HDR 就绪" : "SDR 回退", isDolbyVision: false)
-                        }
-                        Text(capability.note)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding()
-                    .background(BuluskyTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Dolby Vision 模式").font(.headline)
-                        Picker("Dolby Vision", selection: $state.dolbyVisionMode) {
-                            ForEach(DolbyVisionMode.allCases, id: \.self) { mode in
-                                Text(mode.rawValue.uppercased()).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        Picker("默认画质", selection: $state.qualityPreset) {
-                            ForEach(QualityPreset.allCases) { preset in
-                                Text(preset.rawValue).tag(preset)
-                            }
-                        }
-                    }
-                    .padding()
-                    .background(BuluskyTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-
-                    HStack(spacing: 12) {
-                        Button(action: onOpenImport) {
-                            Label("导入 M3U", systemImage: "plus.circle.fill")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button(action: onOpenQr) {
-                            Label("扫码配电视", systemImage: "qrcode.viewfinder")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    VersionAndUpdateCard(device: AppleDeviceDetector.detect(for: .ios))
-
-                    if !state.recentChannelKeys.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("最近观看").font(.headline)
-                            Text("已记录 \(state.recentChannelKeys.count) 条播放历史")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(BuluskyTheme.card)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                    }
-                }
-                .padding()
-            }
-            .background(BuluskyTheme.surface)
-            .navigationTitle("bulusky TV")
-        }
-    }
-}
-
 private struct IOSLiveTab: View {
     @EnvironmentObject private var state: BuluskyAppState
+    let onOpenImport: () -> Void
+    let onOpenQr: () -> Void
 
     var body: some View {
         NavigationStack {
@@ -155,40 +82,67 @@ private struct IOSLiveTab: View {
                     #endif
                 }
 
-                PlayerTelemetryBar(adapter: state.playerAdapter)
-                    .padding(.horizontal, 8)
-                    .padding(.top, 6)
-
-                if let err = state.playerAdapter.lastError {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(BuluskyTheme.warningOrange)
-                        .padding(.horizontal)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(BuluskyTheme.card)
-                }
-
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        Button {
+                            state.selectAllChannels()
+                        } label: {
+                            Label("全部频道", systemImage: "square.grid.2x2")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(state.showAllChannels ? BuluskyTheme.accent : BuluskyTheme.card)
+                                .foregroundStyle(.white)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
                         ForEach(state.visibleCategories, id: \.self) { category in
+                            let selected = !state.showAllChannels && state.selectedCategory == category
                             Button {
-                                state.selectedCategory = category
+                                state.selectCategory(category)
                             } label: {
                                 Label(category.displayName, systemImage: category.systemImage)
-                                    .font(.caption)
+                                    .font(.caption.weight(.medium))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .background(state.selectedCategory == category ? BuluskyTheme.accent : BuluskyTheme.card)
+                                    .background(selected ? BuluskyTheme.accent : BuluskyTheme.card)
                                     .foregroundStyle(.white)
                                     .clipShape(Capsule())
                             }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .padding()
+                    .padding(.horizontal)
+                    .padding(.vertical, 10)
                 }
 
-                if state.isCategoryLocked(state.selectedCategory) {
+                if state.channels.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "tv.and.mediabox")
+                            .font(.system(size: 42, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("尚未导入直播源")
+                            .font(.headline)
+                        Text("支持 M3U / M3U8 订阅链接、文本粘贴或局域网扫码推送。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 12) {
+                            Button(action: onOpenImport) {
+                                Label("导入订阅", systemImage: "plus.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button(action: onOpenQr) {
+                                Label("扫码配电视", systemImage: "qrcode.viewfinder")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !state.showAllChannels && state.isCategoryLocked(state.selectedCategory) {
                     ProtectionGateView(
                         category: state.selectedCategory,
                         hasExistingPassword: state.hasProtectionPassword(category: state.selectedCategory),
@@ -220,11 +174,15 @@ private struct IOSLiveTab: View {
                         Button {
                             state.playChannel(channel)
                         } label: {
-                            HStack {
+                            HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(channel.name).foregroundStyle(.primary)
-                                    if let fmt = channel.detectedFormat {
-                                        Text(fmt.uppercased()).font(.caption2).foregroundStyle(.secondary)
+                                    Text(channel.name)
+                                        .font(.body.weight(state.selectedChannel?.id == channel.id ? .semibold : .regular))
+                                        .foregroundStyle(state.selectedChannel?.id == channel.id ? BuluskyTheme.accent : .primary)
+                                    if let grp = channel.rawGroup, !grp.isEmpty {
+                                        Text(grp)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
                                 Spacer()
@@ -244,62 +202,137 @@ private struct IOSLiveTab: View {
             .background(BuluskyTheme.surface)
             .navigationTitle("直播")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: onOpenImport) {
+                        Image(systemName: "plus.circle")
+                    }
+                }
+            }
             .searchable(text: $state.searchText, prompt: "搜索频道")
             .onDisappear { state.playerAdapter.stopAndRelease() }
         }
     }
 }
 
-private struct IOSSubscriptionsTab: View {
+private struct IOSSourcesTab: View {
     @EnvironmentObject private var state: BuluskyAppState
+    @EnvironmentObject private var vodStore: VodSourceStore
     let onOpenImport: () -> Void
     let onOpenQr: () -> Void
 
     var body: some View {
         NavigationStack {
             List {
-                Section("订阅操作") {
-                    Button("导入 M3U / M3U8 文本", systemImage: "doc.badge.plus", action: onOpenImport)
-                    Button("扫码向 Android TV 推送配置", systemImage: "qrcode.viewfinder", action: onOpenQr)
+                Section("直播源") {
+                    Button("导入 M3U 链接或列表文本", systemImage: "doc.badge.plus", action: onOpenImport)
+                    Button("扫码向电视推送配置", systemImage: "qrcode.viewfinder", action: onOpenQr)
+                    LabeledContent("已加载频道", value: "\(state.channels.count)")
                 }
-                if let report = state.lastImportReport {
-                    Section("最近导入报告") {
-                        LabeledContent("识别格式", value: report.detectedFormat)
-                        LabeledContent("解析成功", value: "\(report.parsedChannels)")
-                        LabeledContent("跳过异常", value: "\(report.skippedInvalid)")
-                        LabeledContent("重复条目", value: "\(report.duplicateCount)")
+
+                Section("点播线路") {
+                    NavigationLink {
+                        VodSourceManagerView(store: vodStore)
+                    } label: {
+                        HStack {
+                            Label("管理点播源", systemImage: "film.stack")
+                            Spacer()
+                            Text("\(vodStore.enabledSourcesSorted.count) 条启用")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
-            .navigationTitle("订阅管理")
+            .navigationTitle("线路与源")
         }
     }
 }
 
-private struct IOSDiagnosticsTab: View {
+private struct IOSSettingsTab: View {
     @EnvironmentObject private var state: BuluskyAppState
     let capability: AppleMediaCapabilityReport
 
     var body: some View {
         NavigationStack {
             List {
-                Section("播放能力（如实检测）") {
-                    LabeledContent("HDR 可用性", value: capability.eligibleForHDRPlayback ? "符合条件" : "SDR 回退")
-                    LabeledContent("Dolby Vision 模式", value: state.dolbyVisionMode.rawValue.uppercased())
-                    Text(capability.note).font(.caption).foregroundStyle(.secondary)
-                }
-                Section("本地诊断日志（已脱敏）") {
-                    if state.diagnosticLogs.isEmpty {
-                        Text("暂无异常日志").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(state.diagnosticLogs, id: \.self) { line in
-                            Text(line).font(.caption)
+                Section("播放偏好") {
+                    Picker("默认画质", selection: $state.qualityPreset) {
+                        ForEach(QualityPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+                    Picker("Dolby Vision 模式", selection: $state.dolbyVisionMode) {
+                        ForEach(DolbyVisionMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue.uppercased()).tag(mode)
                         }
                     }
                 }
+
+                Section("高级") {
+                    NavigationLink {
+                        IOSAdvancedDiagnosticsView(capability: capability)
+                    } label: {
+                        Label("高级与诊断", systemImage: "wrench.and.screwdriver")
+                    }
+                }
+
+                Section("关于") {
+                    LabeledContent("应用名称", value: "Bulusky TV")
+                    LabeledContent(
+                        "版本号",
+                        value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+                    )
+                }
             }
-            .navigationTitle("AI 诊断")
+            .navigationTitle("设置")
         }
+    }
+}
+
+private struct IOSAdvancedDiagnosticsView: View {
+    @EnvironmentObject private var state: BuluskyAppState
+    let capability: AppleMediaCapabilityReport
+
+    var body: some View {
+        List {
+            Section("实时播放遥测") {
+                PlayerTelemetryBar(adapter: state.playerAdapter)
+            }
+            Section("设备播放能力（如实检测）") {
+                HStack {
+                    Text("HDR 状态")
+                    Spacer()
+                    HdrBadgeView(
+                        label: capability.eligibleForHDRPlayback ? "HDR 就绪" : "SDR 回退",
+                        isDolbyVision: false
+                    )
+                }
+                LabeledContent("Dolby Vision 模式", value: state.dolbyVisionMode.rawValue.uppercased())
+                Text(capability.note).font(.caption).foregroundStyle(.secondary)
+            }
+            if let report = state.lastImportReport {
+                Section("最近导入报告") {
+                    LabeledContent("识别格式", value: report.detectedFormat)
+                    LabeledContent("解析成功", value: "\(report.parsedChannels)")
+                    LabeledContent("跳过异常", value: "\(report.skippedInvalid)")
+                    LabeledContent("重复条目", value: "\(report.duplicateCount)")
+                }
+            }
+            Section("版本与更新") {
+                VersionAndUpdateCard(device: AppleDeviceDetector.detect(for: .ios))
+            }
+            Section("本地诊断日志（已脱敏）") {
+                if state.diagnosticLogs.isEmpty {
+                    Text("暂无异常日志").foregroundStyle(.secondary)
+                } else {
+                    ForEach(state.diagnosticLogs, id: \.self) { line in
+                        Text(line).font(.caption)
+                    }
+                }
+            }
+        }
+        .navigationTitle("高级与诊断")
     }
 }
 
@@ -310,7 +343,10 @@ private struct IOSImportSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("粘贴单个 M3U/M3U8 订阅链接（http/https）或完整列表文本：")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextEditor(text: $rawM3u)
                     .font(.caption.monospaced())
                     .padding(8)
@@ -321,10 +357,11 @@ private struct IOSImportSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity)
                 .disabled(rawM3u.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding()
-            .navigationTitle("导入 M3U 订阅")
+            .navigationTitle("导入直播订阅")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }

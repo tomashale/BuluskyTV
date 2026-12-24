@@ -4,7 +4,7 @@ import SwiftUI
 public enum MediaContentCategory: String, CaseIterable, Identifiable {
     case all = "全部"
     case series = "电视剧"
-    case movie = "movies"
+    case movie = "电影"
     case anime = "动漫"
     case variety = "综艺"
     case doc = "纪录片"
@@ -442,16 +442,36 @@ public struct MediaProfileSettingsView: View {
     public init() {}
     public var body: some View {
         List {
-            Section("播放与 AI 能力") {
+            Section("播放与高级") {
+                NavigationLink {
+                    MediaAdvancedDiagnosticsView()
+                } label: {
+                    Label("高级与诊断", systemImage: "wrench.and.screwdriver")
+                }
+            }
+            Section("关于") {
+                LabeledContent("应用名称", value: "Bulusky TV")
+                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0")
+            }
+        }
+        .navigationTitle("我的")
+    }
+}
+
+public struct MediaAdvancedDiagnosticsView: View {
+    public init() {}
+    public var body: some View {
+        List {
+            Section("播放引擎与策略") {
                 LabeledContent("解码引擎", value: "AVPlayer / VLCKit(FFmpeg)")
                 LabeledContent("自动切核/切源", value: "已启用策略模块")
                 LabeledContent("AI 实时字幕", value: "需配置本地 Whisper 地址")
             }
             Section("版本信息") {
-                LabeledContent("应用名称", value: "bulusky TV")
-                LabeledContent("版本号", value: "1.2.0")
+                LabeledContent("应用名称", value: "Bulusky TV")
+                LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0")
             }
         }
-        .navigationTitle("我的")
+        .navigationTitle("高级与诊断")
     }
 }

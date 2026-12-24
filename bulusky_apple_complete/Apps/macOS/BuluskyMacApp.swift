@@ -7,11 +7,13 @@ import UniformTypeIdentifiers
 @main
 struct BuluskyMacApp: App {
     @StateObject private var state = BuluskyAppState()
+    @StateObject private var vodStore = VodSourceStore()
 
     var body: some Scene {
-        WindowGroup("bulusky TV") {
+        WindowGroup("Bulusky TV") {
             MacWorkspaceView()
                 .environmentObject(state)
+                .environmentObject(vodStore)
                 .frame(minWidth: 1040, minHeight: 640)
                 .preferredColorScheme(.dark)
         }
@@ -37,37 +39,66 @@ struct BuluskyMacApp: App {
         Settings {
             MacSettingsView()
                 .environmentObject(state)
+                .environmentObject(vodStore)
         }
     }
 }
 
 struct MacWorkspaceView: View {
     @EnvironmentObject private var state: BuluskyAppState
-    @State private var showInspector = true
+    @EnvironmentObject private var vodStore: VodSourceStore
+    @State private var showInspector = false
+    @State private var showVodSheet = false
     @State private var isDropTargeted = false
     private let capability = AVPlayerAdapter.probeCapability(for: .macos)
 
     var body: some View {
         NavigationSplitView {
-            List(state.visibleCategories, id: \.self) { category in
-                Button {
-                    state.selectedCategory = category
-                } label: {
-                    HStack {
-                        Label(category.displayName, systemImage: category.systemImage)
-                        Spacer()
-                        if state.selectedCategory == category {
-                            Image(systemName: "checkmark").foregroundStyle(BuluskyTheme.accent)
+            List {
+                Section("频道分类") {
+                    Button {
+                        state.selectAllChannels()
+                    } label: {
+                        HStack {
+                            Label("全部频道", systemImage: "square.grid.2x2")
+                            Spacer()
+                            if state.showAllChannels {
+                                Image(systemName: "checkmark").foregroundStyle(BuluskyTheme.accent)
+                            }
                         }
                     }
+                    .buttonStyle(.plain)
+
+                    ForEach(state.visibleCategories, id: \.self) { category in
+                        Button {
+                            state.selectCategory(category)
+                        } label: {
+                            HStack {
+                                Label(category.displayName, systemImage: category.systemImage)
+                                Spacer()
+                                if !state.showAllChannels && state.selectedCategory == category {
+                                    Image(systemName: "checkmark").foregroundStyle(BuluskyTheme.accent)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
+
+                Section("点播") {
+                    Button {
+                        showVodSheet = true
+                    } label: {
+                        Label("点播片库", systemImage: "film.stack.fill")
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .navigationTitle("分类")
             .frame(minWidth: 190)
         } content: {
             Group {
-                if state.isCategoryLocked(state.selectedCategory) {
+                if !state.showAllChannels && state.isCategoryLocked(state.selectedCategory) {
                     ProtectionGateView(
                         category: state.selectedCategory,
                         hasExistingPassword: state.hasProtectionPassword(category: state.selectedCategory),
@@ -129,7 +160,7 @@ struct MacWorkspaceView: View {
                     }
                 }
             }
-            .navigationTitle(state.selectedCategory.displayName)
+            .navigationTitle(state.showAllChannels ? "全部频道" : state.selectedCategory.displayName)
             .searchable(text: $state.searchText, prompt: "Cmd+F 搜索频道")
             .frame(minWidth: 280)
         } detail: {
@@ -141,8 +172,6 @@ struct MacWorkspaceView: View {
                         RoundedRectangle(cornerRadius: 10)
                             .stroke(isDropTargeted ? BuluskyTheme.accent : .clear, lineWidth: 2)
                     )
-
-                PlayerTelemetryBar(adapter: state.playerAdapter)
 
                 HStack(spacing: 12) {
                     Text(state.selectedChannel?.name ?? "拖入 M3U / 字幕 / 媒体文件开始播放")
@@ -176,6 +205,9 @@ struct MacWorkspaceView: View {
             }
             .inspector(isPresented: $showInspector) {
                 Form {
+                    Section("实时播放遥测") {
+                        PlayerTelemetryBar(adapter: state.playerAdapter)
+                    }
                     Section("播放能力") {
                         Text(capability.note).font(.caption).foregroundStyle(.secondary)
                     }
@@ -189,8 +221,19 @@ struct MacWorkspaceView: View {
                         }
                     }
                 }
-                .inspectorColumnWidth(min: 220, ideal: 260)
+                .inspectorColumnWidth(min: 240, ideal: 280)
             }
+        }
+        .sheet(isPresented: $showVodSheet) {
+            NavigationStack {
+                VodHubView(store: vodStore)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showVodSheet = false }
+                        }
+                    }
+            }
+            .frame(minWidth: 760, minHeight: 540)
         }
     }
 
@@ -211,22 +254,29 @@ struct MacWorkspaceView: View {
 
 private struct MacSettingsView: View {
     @EnvironmentObject private var state: BuluskyAppState
+    @EnvironmentObject private var vodStore: VodSourceStore
 
     var body: some View {
-        Form {
-            Picker("默认画质", selection: $state.qualityPreset) {
-                ForEach(QualityPreset.allCases) { preset in
-                    Text(preset.rawValue).tag(preset)
+        TabView {
+            Form {
+                Picker("默认画质", selection: $state.qualityPreset) {
+                    ForEach(QualityPreset.allCases) { preset in
+                        Text(preset.rawValue).tag(preset)
+                    }
                 }
-            }
-            Picker("Dolby Vision", selection: $state.dolbyVisionMode) {
-                ForEach(DolbyVisionMode.allCases, id: \.self) { mode in
-                    Text(mode.rawValue.uppercased()).tag(mode)
+                Picker("Dolby Vision", selection: $state.dolbyVisionMode) {
+                    ForEach(DolbyVisionMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue.uppercased()).tag(mode)
+                    }
                 }
+                VersionAndUpdateCard(device: AppleDeviceDetector.detect(for: .macos))
             }
-            VersionAndUpdateCard(device: AppleDeviceDetector.detect(for: .macos))
+            .padding(20)
+            .tabItem { Label("通用", systemImage: "gearshape") }
+
+            VodSourceManagerView(store: vodStore)
+                .tabItem { Label("点播源", systemImage: "film.stack") }
         }
-        .padding(20)
-        .frame(width: 480)
+        .frame(width: 540, height: 420)
     }
 }
