@@ -29,7 +29,7 @@ jobs:
         STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
         KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-      run: |
+     run: |
         mkdir -p dist
         if [ -n "$KEYSTORE_BASE64" ]; then
           KS_PATH="$RUNNER_TEMP/bulusky-release.p12"
@@ -51,19 +51,6 @@ jobs:
             echo "✅ 已签名: $OUT"
           done
           rm -f "$KS_PATH"
-            BASE=$(basename "$APK")
-            BASE="${BASE/-unsigned.apk/.apk}"
-            BASE="${BASE%.apk}"
-            OUT="dist/BuluskyTV-${BASE}-${GITHUB_RUN_NUMBER:-0}-signed.apk"
-            "$APKSIGNER" sign \
-              --ks "$RUNNER_TEMP/bulusky-release.jks" \
-              --ks-key-alias "$KEY_ALIAS" \
-              --ks-pass "pass:$STORE_PASSWORD" \
-              --key-pass "pass:$KEY_PASSWORD" \
-              --out "$OUT" "$APK"
-            echo "✅ 已签名: $OUT"
-          done
-          rm -f "$RUNNER_TEMP/bulusky-release.jks"
         else
           echo "⚠️ 未配置 ANDROID_KEYSTORE_BASE64，保留未签名 APK 供归档"
           for APK in app-mobile/build/outputs/apk/release/*.apk app-tv/build/outputs/apk/release/*.apk; do
@@ -72,24 +59,3 @@ jobs:
             cp "$APK" "dist/$BASE"
           done
         fi
-    - name: Upload Release APKs
-      uses: actions/upload-artifact@v4
-      with:
-        name: bulusky-android-release-apks
-        path: |
-          bulusky_android/dist/*.apk
-          bulusky_android/app-mobile/build/outputs/apk/release/*.apk
-          bulusky_android/app-tv/build/outputs/apk/release/*.apk
-    - name: Publish to GitHub Releases
-      if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/')
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: ${{ github.ref_name }}
-        generate_release_notes: true
-        name: ${{ github.ref_name }}
-        make_latest: 'true'
-        overwrite_files: true
-        fail_on_unmatched_files: false
-        files: bulusky_android/dist/*.apk
-permissions:
-  contents: write
