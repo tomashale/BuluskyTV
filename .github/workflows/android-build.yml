@@ -1,24 +1,201 @@
-name: Android Mobile & TV Build
+name: Bulusky TV 6-Platform Release
 
 on:
   push:
-    paths:
-      - bulusky_android/**
-      - .github/workflows/android-build.yml
-  pull_request:
+    branches:
+      - main
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '指定版本号（留空自动递增）'
+        required: false
+        default: ''
+      publish_release:
+        description: '构建完成后自动发布到 GitHub Releases'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 jobs:
+  prepare-spec:
+    runs-on: ubuntu-latest
+    outputs:
+      ref_sha: ${{ steps.sync.outputs.ref_sha }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+      should_release: ${{ steps.sync.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync Unified Spec & Compute Release Tag
+        id: sync
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+
+          def write_json(rel, data):
+              p = root / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+          write_json("shared/spec/design_tokens.json", {
+              "brand": {"name": "Bulusky TV", "bundle_id": "com.bulusky.tv", "theme_mode": "cinema_dark_only"},
+              "colors": {
+                  "bg_canvas": "#0B0E14", "bg_surface": "#141923", "bg_elevated": "#1C2333",
+                  "border_subtle": "#232B3B", "accent_primary": "#3B82F6", "accent_focus": "#60A5FA",
+                  "text_primary": "#F3F6FA", "text_secondary": "#94A3B8",
+                  "status_live": "#22C55E", "status_warn": "#F59E0B", "status_error": "#EF4444"
+              },
+              "radius_dp": {"card": 12, "badge": 6, "dialog": 16, "focus_ring": 14},
+              "badges": {"max_per_card": 2, "priority": ["DV", "HDR10+", "HDR", "4K", "60FPS", "HD"]},
+              "tv_ergonomics": {
+                  "overscan_safe_margin_percent": 5, "focus_scale": 1.08, "focus_border_dp": 2.5,
+                  "android5_api21_safe_mode": {
+                      "disable_realtime_blur": True,
+                      "disable_edge_to_edge_systemui_flags": True,
+                      "use_flat_card_elevation": True
+                  }
+              }
+          })
+
+          write_json("shared/spec/navigation_and_controls.json", {
+              "modules": [
+                  {"id": "home", "label": "首页", "sections": ["continue_watching", "favorites", "recent_groups"]},
+                  {"id": "channels", "label": "频道", "features": ["group_tabs", "channel_dedup", "pin_locked_groups"]},
+                  {"id": "epg", "label": "节目单", "features": ["xmltv_async_parse", "timeshift_catchup"]},
+                  {"id": "sources", "label": "订阅源", "features": ["m3u", "xtream_codes", "local_import", "ttfb_probe"]},
+                  {"id": "settings", "label": "设置", "tv_entry": "remote_menu_key_only"}
+              ],
+              "privacy_lock": {
+                  "locked_keywords": ["海外", "成人", "18+", "Adult", "XXX", "Overseas"],
+                  "hidden_by_default": True,
+                  "pin_hash_algo": "sha256_salted"
+              },
+              "tv_remote_map": {
+                  "dpad_center_ok": "open_channel_drawer_or_select",
+                  "menu_key": "open_hidden_settings",
+                  "dpad_up_down": "switch_channel_or_move_focus",
+                  "dpad_left_right": "switch_group_or_source_line",
+                  "back_key_order": ["close_overlay", "exit_fullscreen", "double_press_exit"],
+                  "lan_qr_input_beside_keyboard": True
+              },
+              "mobile_gestures": {
+                  "left_vertical_drag": "brightness",
+                  "right_vertical_drag": "volume",
+                  "double_tap": "play_pause",
+                  "pip_enabled": True
+              },
+              "desktop_shortcuts": {
+                  "up_down": "channel_or_volume", "space": "play_pause",
+                  "f": "toggle_fullscreen", "escape": "exit_fullscreen", "cmd_or_ctrl_k": "quick_search"
+              }
+          })
+
+          write_json("shared/spec/playback_and_backup_contract.json", {
+              "schema_version": 2,
+              "playback": {
+                  "reuse_single_player_instance": True,
+                  "connect_timeout_ms": 6000,
+                  "read_timeout_ms": 8000,
+                  "max_auto_failover_attempts": 3,
+                  "custom_headers": ["User-Agent", "Referer", "Cookie", "Origin"],
+                  "ttfb_probe": {
+                      "max_concurrency": 6, "timeout_ms": 2500,
+                      "pause_while_playing_active_stream": True,
+                      "tiers_ms": {"fast": 400, "normal": 1200, "slow": 2500}
+                  },
+                  "platform_capabilities": {
+                      "android": ["Media3_ExoPlayer", "Widevine_L1_HDCP_Detect", "API21_TLS_Software_Fallback"],
+                      "apple": ["AVPlayer_Primary", "TS_MKV_AC3_Fallback_Adapter"],
+                      "windows": ["WinUI3_MediaPlayer", "DXGI_IDXGIOutput6_GetDesc1_HDR", "Software_Decode_Fallback"]
+                  }
+              },
+              "cross_platform_backup_format": {
+                  "format": "bulusky_backup_v2.json",
+                  "fields": ["sources", "favorites", "hidden_groups", "custom_headers", "pin_hash", "epg_urls"]
+              }
+          })
+
+          stage = ["shared/spec"]
+          for mod in ("app-mobile", "app-tv"):
+              src_main = root / "bulusky_android" / mod / "src" / "main"
+              if src_main.is_dir():
+                  dst = src_main / "assets" / "spec"
+                  dst.mkdir(parents=True, exist_ok=True)
+                  for fn in ("design_tokens.json", "navigation_and_controls.json", "playback_and_backup_contract.json"):
+                      shutil.copy2(root / "shared" / "spec" / fn, dst / fn)
+                  stage.append(dst.relative_to(root).as_posix())
+
+          ref_full = os.environ.get("GITHUB_REF_FULL", "")
+          ref_sha = os.environ.get("GITHUB_SHA_VAL", "")
+
+          if ref_full == "refs/heads/main":
+              subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
+              subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
+              subprocess.run(["git", "add"] + stage, check=True)
+              if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+                  subprocess.run(["git", "commit", "-m", "chore(spec): sync unified 6-platform commercial spec"], check=True)
+                  push_res = subprocess.run(["git", "push", "origin", "HEAD:main"])
+                  if push_res.returncode == 0:
+                      ref_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          if ref_full.startswith("refs/tags/"):
+              release_tag = ref_full[len("refs/tags/"):]
+          elif input_tag:
+              release_tag = input_tag
+          else:
+              tags_raw = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+              valid = [t.strip() for t in tags_raw if re.match(r"^v\d+(\.\d+)*$", t.strip())]
+              if not valid:
+                  release_tag = "v1.0.0"
+              else:
+                  latest = sorted(valid, key=lambda s: tuple(int(x) for x in s[1:].split(".")))[-1]
+                  parts = [int(x) for x in latest[1:].split(".")]
+                  parts[-1] += 1
+                  release_tag = "v" + ".".join(str(x) for x in parts)
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          input_pub = os.environ.get("INPUT_PUBLISH", "true").strip().lower()
+          should_release = "false" if (event_name == "workflow_dispatch" and input_pub == "false") else "true"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"ref_sha={ref_sha}\n")
+              f.write(f"release_tag={release_tag}\n")
+              f.write(f"should_release={should_release}\n")
+
+          print(f"ref_sha={ref_sha}, release_tag={release_tag}, should_release={should_release}")
+          PYEOF
+
   build-android:
+    needs: prepare-spec
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: bulusky_android
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-spec.outputs.ref_sha }}
 
       - uses: actions/setup-java@v4
         with:
@@ -30,6 +207,7 @@ jobs:
           gradle-version: '8.9'
 
       - name: Assemble Mobile & TV Release APKs
+        shell: bash
         run: |
           if [ -f ./gradlew ]; then
             chmod +x gradlew
@@ -38,60 +216,346 @@ jobs:
             gradle :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon
           fi
 
-      - name: Sign Release APKs
+      - name: Sign & Verify Release APKs
+        shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p dist
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            KS_PATH="$RUNNER_TEMP/bulusky-release.p12"
-            python3 -c 'import os, base64; open(os.environ["RUNNER_TEMP"] + "/bulusky-release.p12", "wb").write(base64.b64decode("".join(os.environ["KEYSTORE_BASE64"].split())))'
-            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-            for APK in app-mobile/build/outputs/apk/release/*.apk app-tv/build/outputs/apk/release/*.apk; do
-              [ -f "$APK" ] || continue
-              BASE=$(basename "$APK")
-              BASE="${BASE/-unsigned.apk/.apk}"
-              BASE="${BASE%.apk}"
-              OUT="dist/BuluskyTV-${BASE}-${GITHUB_RUN_NUMBER:-0}-signed.apk"
-              "$APKSIGNER" sign \
-                --ks-type PKCS12 \
-                --ks "$KS_PATH" \
-                --ks-key-alias "$KEY_ALIAS" \
-                --ks-pass "pass:$STORE_PASSWORD" \
-                --key-pass "pass:$KEY_PASSWORD" \
-                --out "$OUT" "$APK"
-              echo "✅ 已签名: $OUT"
-            done
-            rm -f "$KS_PATH"
-          else
-            echo "⚠️ 未配置 ANDROID_KEYSTORE_BASE64，保留未签名 APK 供归档"
-            for APK in app-mobile/build/outputs/apk/release/*.apk app-tv/build/outputs/apk/release/*.apk; do
-              [ -f "$APK" ] || continue
-              BASE=$(basename "$APK")
-              cp "$APK" "dist/$BASE"
-            done
-          fi
+          python3 - <<'PYEOF'
+          import base64
+          import os
+          import re
+          import shutil
+          import subprocess
+          from pathlib import Path
 
-      - name: Upload Release APKs
+          dist = Path("dist")
+          dist.mkdir(parents=True, exist_ok=True)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def log_summary(msg):
+              print(msg)
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write(msg + "\n")
+
+          apks = []
+          for rel_dir in ("app-mobile/build/outputs/apk/release", "app-tv/build/outputs/apk/release"):
+              d = Path(rel_dir)
+              if d.is_dir():
+                  apks.extend(sorted(d.glob("*.apk")))
+
+          if not apks:
+              raise SystemExit("未找到编译产出的 Release APK")
+
+          ks_b64 = os.environ.get("KEYSTORE_BASE64", "").strip()
+          run_num = os.environ.get("GITHUB_RUN_NUMBER", "0")
+
+          if not ks_b64:
+              log_summary("### Android 构建报告（未配置签名密钥，保留未签名包）")
+              for apk in apks:
+                  shutil.copy2(apk, dist / apk.name)
+              raise SystemExit(0)
+
+          bt_root = Path(os.environ["ANDROID_HOME"]) / "build-tools"
+          def ver_key(p):
+              return tuple(int(x) for x in re.findall(r"\d+", p.parent.name))
+
+          apksigner = str(sorted(bt_root.rglob("apksigner"), key=ver_key)[-1])
+          aapt2_list = sorted(bt_root.rglob("aapt2"), key=ver_key)
+          aapt2 = str(aapt2_list[-1]) if aapt2_list else ""
+
+          ks_path = Path(os.environ["RUNNER_TEMP"]) / "bulusky-release.p12"
+          ks_path.write_bytes(base64.b64decode("".join(ks_b64.split())))
+
+          log_summary("### Android 双端签名与系统兼容性核验")
+          try:
+              for apk in apks:
+                  base = apk.name.replace("-unsigned.apk", ".apk")
+                  if base.endswith(".apk"):
+                      base = base[:-4]
+                  out_apk = dist / f"BuluskyTV-{base}-{run_num}-signed.apk"
+                  subprocess.run([
+                      apksigner, "sign",
+                      "--ks-type", "PKCS12",
+                      "--ks", str(ks_path),
+                      "--ks-key-alias", os.environ["KEY_ALIAS"],
+                      "--ks-pass", "pass:" + os.environ["STORE_PASSWORD"],
+                      "--key-pass", "pass:" + os.environ["KEY_PASSWORD"],
+                      "--out", str(out_apk),
+                      str(apk),
+                  ], check=True)
+                  subprocess.run([apksigner, "verify", "--print-certs", str(out_apk)], check=True)
+                  info_parts = ["签名通过"]
+                  if aapt2:
+                      badging = subprocess.run([aapt2, "dump", "badging", str(out_apk)], capture_output=True, text=True).stdout
+                      for prefix in ("sdkVersion:", "targetSdkVersion:", "package:"):
+                          for line in badging.splitlines():
+                              if line.startswith(prefix):
+                                  info_parts.append(line.strip())
+                                  break
+                  log_summary(f"- `{out_apk.name}` — " + " / ".join(info_parts))
+          finally:
+              if ks_path.exists():
+                  ks_path.unlink()
+          PYEOF
+
+      - name: Upload Android Release APKs
         uses: actions/upload-artifact@v4
         with:
           name: bulusky-android-release-apks
-          path: |
-            bulusky_android/dist/*.apk
-            bulusky_android/app-mobile/build/outputs/apk/release/*.apk
-            bulusky_android/app-tv/build/outputs/apk/release/*.apk
+          path: bulusky_android/dist/*.apk
+
+  build-apple:
+    needs: prepare-spec
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-spec.outputs.ref_sha }}
+
+      - name: Build Unsigned Apple Packages (iOS / iPadOS / macOS / tvOS)
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import shutil
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          root = Path.cwd()
+          dist = root / "dist_apple"
+          dist.mkdir(parents=True, exist_ok=True)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          ignore_parts = {".git", "Pods", ".build", "DerivedData"}
+
+          def log_summary(msg):
+              print(msg)
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write(msg + "\n")
+
+          def zip_dir(src_dir, out_file, root_inside=""):
+              with zipfile.ZipFile(out_file, "w", zipfile.ZIP_DEFLATED) as zf:
+                  for item in src_dir.rglob("*"):
+                      if item.is_dir():
+                          continue
+                      rel = item.relative_to(src_dir)
+                      arc = Path(root_inside) / rel if root_inside else rel
+                      zf.write(item, arc.as_posix())
+
+          def package_ipa(app_path, out_ipa):
+              tmp = dist / f"_payload_{app_path.stem}"
+              if tmp.exists():
+                  shutil.rmtree(tmp)
+              dst = tmp / "Payload" / app_path.name
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copytree(app_path, dst, symlinks=True)
+              zip_dir(tmp, out_ipa)
+              shutil.rmtree(tmp, ignore_errors=True)
+
+          log_summary("### Apple 四端无签名构建报告 (适配 ESign / Feather)")
+
+          for pyml in root.rglob("project.yml"):
+              if any(p in ignore_parts for p in pyml.parts):
+                  continue
+              if not list(pyml.parent.glob("*.xcodeproj")):
+                  if shutil.which("xcodegen") is None:
+                      subprocess.run(["brew", "install", "xcodegen"])
+                  if shutil.which("xcodegen"):
+                      subprocess.run(["xcodegen", "generate"], cwd=pyml.parent)
+
+          workspaces = [p for p in root.rglob("*.xcworkspace") if "xcodeproj" not in p.as_posix() and not any(x in ignore_parts for x in p.parts)]
+          projects = [p for p in root.rglob("*.xcodeproj") if not any(x in ignore_parts for x in p.parts)]
+          targets = workspaces if workspaces else projects
+
+          if not targets:
+              swifts = [p.relative_to(root).as_posix() for p in root.rglob("*.swift") if ".git" not in p.parts]
+              log_summary("- 当前仓库未检测到 `.xcodeproj` / `.xcworkspace` / `project.yml`，暂跳过 Apple 打包。")
+              if swifts:
+                  log_summary(f"- 已发现 {len(swifts)} 个 Swift 源文件（示例：`{swifts[0]}`）。")
+              raise SystemExit(0)
+
+          built = []
+          errors = []
+          for proj in targets:
+              flag = "-workspace" if proj.suffix == ".xcworkspace" else "-project"
+              res = subprocess.run(["xcodebuild", flag, str(proj), "-list", "-json"], capture_output=True, text=True)
+              if res.returncode != 0:
+                  errors.append(f"{proj.name} 无法读取 scheme")
+                  continue
+              info = json.loads(res.stdout)
+              container = info.get("workspace") or info.get("project") or {}
+              schemes = [s for s in container.get("schemes", []) if "Test" not in s and "UITest" not in s]
+              for scheme in schemes:
+                  low = scheme.lower()
+                  if "tv" in low and "ios" not in low and "mobile" not in low:
+                      sdk, label, pkg = "appletvos", "tvOS", "ipa"
+                  elif "mac" in low:
+                      sdk, label, pkg = "macosx", "macOS", "zip"
+                  else:
+                      sdk, label, pkg = "iphoneos", "iOS", "ipa"
+                  dd = root / "build_apple" / f"{scheme}_{sdk}"
+                  r = subprocess.run([
+                      "xcodebuild", flag, str(proj),
+                      "-scheme", scheme, "-configuration", "Release",
+                      "-sdk", sdk, "-derivedDataPath", str(dd),
+                      "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
+                      "CODE_SIGN_IDENTITY=", "AD_HOC_CODE_SIGNING_ALLOWED=YES", "build"
+                  ])
+                  if r.returncode != 0:
+                      errors.append(f"{scheme} ({label}) 编译失败")
+                      continue
+                  apps = list((dd / "Build" / "Products").rglob("*.app"))
+                  if not apps:
+                      errors.append(f"{scheme} ({label}) 未产出 .app")
+                      continue
+                  safe = "".join(c if (c.isalnum() or c in "-_") else "-" for c in scheme)
+                  if pkg == "ipa":
+                      out = dist / f"BuluskyTV-{safe}-{label}-unsigned.ipa"
+                      package_ipa(apps[0], out)
+                  else:
+                      out = dist / f"BuluskyTV-{safe}-{label}.zip"
+                      zip_dir(apps[0], out, root_inside=apps[0].name)
+                  built.append(out.name)
+                  log_summary(f"- 已产出 `{out.name}`")
+
+          for err in errors:
+              log_summary(f"- 构建异常：{err}")
+          if errors and not built:
+              raise SystemExit(1)
+          PYEOF
+
+      - name: Upload Apple Packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulusky-apple-packages
+          path: dist_apple/*
+          if-no-files-found: ignore
+
+  build-windows:
+    needs: prepare-spec
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-spec.outputs.ref_sha }}
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build & Package Windows Release (x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Dist = Join-Path (Get-Location) "dist_windows"
+          [void](New-Item -ItemType Directory -Force -Path $Dist)
+
+          function Add-Summary([string]$Line) {
+            Write-Host $Line
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $Line
+            }
+          }
+
+          Add-Summary "### Windows 端 Release (x64) 构建报告"
+
+          $SlnFiles = @()
+          $CsprojFiles = @()
+          $VcxprojFiles = @()
+          $CppFiles = @()
+          foreach ($f in (Get-ChildItem -Recurse -File -ErrorAction SilentlyContinue)) {
+            if ($f.FullName -match '\\(\.git|bin|obj|packages)\\') { continue }
+            if ($f.Extension -eq '.sln') { $SlnFiles += $f }
+            elseif ($f.Extension -eq '.csproj') { $CsprojFiles += $f }
+            elseif ($f.Extension -eq '.vcxproj') { $VcxprojFiles += $f }
+            elseif ($f.Extension -eq '.cpp' -or $f.Extension -eq '.xaml') { $CppFiles += $f }
+          }
+
+          if ($SlnFiles.Count -eq 0 -and $CsprojFiles.Count -eq 0 -and $VcxprojFiles.Count -eq 0) {
+            Add-Summary "- 当前仓库未检测到 `.sln` / `.csproj` / `.vcxproj` 工程文件，暂跳过 Windows 打包。"
+            if ($CppFiles.Count -gt 0) {
+              Add-Summary "- 已发现 $($CppFiles.Count) 个 C++/XAML 源文件（示例：`"$($CppFiles[0].Name)`"）。"
+            }
+            exit 0
+          }
+
+          $OutDir = Join-Path (Get-Location) "build_windows_out"
+          [void](New-Item -ItemType Directory -Force -Path $OutDir)
+
+          if ($CsprojFiles.Count -gt 0 -and $SlnFiles.Count -eq 0) {
+            $Target = $CsprojFiles[0].FullName
+            Add-Summary "- 正在编译 .NET / WinUI 3 工程：`"$($CsprojFiles[0].Name)`""
+            dotnet publish $Target -c Release -r win-x64 -p:Platform=x64 -p:WindowsPackageType=None --self-contained false -o $OutDir
+          } else {
+            $Target = if ($SlnFiles.Count -gt 0) { $SlnFiles[0].FullName } else { $VcxprojFiles[0].FullName }
+            Add-Summary "- 正在编译 MSBuild 工程：`$(Split-Path $Target -Leaf)`"
+            msbuild $Target /restore /p:Configuration=Release /p:Platform=x64 /p:OutDir="$OutDir\" /m
+          }
+
+          $ZipPath = Join-Path $Dist "BuluskyTV-Windows-x64.zip"
+          if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+          Compress-Archive -Path (Join-Path $OutDir "*") -DestinationPath $ZipPath
+          Add-Summary "- 已产出 `BuluskyTV-Windows-x64.zip`"
+
+      - name: Upload Windows Packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulusky-windows-packages
+          path: dist_windows/*
+          if-no-files-found: ignore
+
+  publish-release:
+    needs: [prepare-spec, build-android, build-apple, build-windows]
+    if: always() && needs.prepare-spec.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect Built Packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Check Release Assets
+        id: check
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          from pathlib import Path
+
+          assets_dir = Path("release_assets")
+          files = sorted([p for p in assets_dir.rglob("*") if p.is_file()]) if assets_dir.exists() else []
+          has_files = "true" if files else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"has_files={has_files}\n")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("### 本次统一发布产物清单\n")
+                  if not files:
+                      f.write("- 未收集到可发布安装包。\n")
+                  for p in files:
+                      f.write(f"- `{p.name}` ({p.stat().st_size / 1024 / 1024:.2f} MB)\n")
+          PYEOF
 
       - name: Publish to GitHub Releases
-        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/')
+        if: steps.check.outputs.has_files == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ needs.prepare-spec.outputs.release_tag }}
+          target_commitish: ${{ needs.prepare-spec.outputs.ref_sha }}
+          name: Bulusky TV ${{ needs.prepare-spec.outputs.release_tag }}
           generate_release_notes: true
-          name: ${{ github.ref_name }}
           make_latest: 'true'
           overwrite_files: true
           fail_on_unmatched_files: false
-          files: bulusky_android/dist/*.apk
+          files: release_assets/*
