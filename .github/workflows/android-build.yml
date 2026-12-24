@@ -32,10 +32,25 @@ jobs:
       run: |
         mkdir -p dist
         if [ -n "$KEYSTORE_BASE64" ]; then
-          echo "$KEYSTORE_BASE64" \vert{} base64 --decode > "$RUNNER_TEMP/bulusky-release.jks"
+          KS_PATH="$RUNNER_TEMP/bulusky-release.p12"
+          echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           for APK in app-mobile/build/outputs/apk/release/*.apk app-tv/build/outputs/apk/release/*.apk; do
             [ -f "$APK" ] || continue
+            BASE=$(basename "$APK")
+            BASE="${BASE/-unsigned.apk/.apk}"
+            BASE="${BASE%.apk}"
+            OUT="dist/BuluskyTV-${BASE}-${GITHUB_RUN_NUMBER:-0}-signed.apk"
+            "$APKSIGNER" sign \
+              --ks-type PKCS12 \
+              --ks "$KS_PATH" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$STORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --out "$OUT" "$APK"
+            echo "✅ 已签名: $OUT"
+          done
+          rm -f "$KS_PATH"
             BASE=$(basename "$APK")
             BASE="${BASE/-unsigned.apk/.apk}"
             BASE="${BASE%.apk}"
