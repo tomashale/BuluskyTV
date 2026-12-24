@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     MobileAppShell(
                         adapterFactory = { onError ->
-                            Media3PlayerAdapter(this, Platform.ANDROID_MOBILE, onError)
+                            Media3PlayerAdapter(this@MainActivity, Platform.ANDROID_MOBILE, onError)
                         }
                     )
                 }

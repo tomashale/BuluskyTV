@@ -3,8 +3,8 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="bulusky TV">
-    <Grid Background="#121418" Padding="20" RowSpacing="12">
-        <Grid Background="{StaticResource BuluskyAmbientBackgroundBrush}".RowDefinitions>
+    <Grid Background="{StaticResource BuluskyAmbientBackgroundBrush}" Padding="20" RowSpacing="12">
+        <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />

@@ -4,7 +4,7 @@ import SwiftUI
 public enum MediaContentCategory: String, CaseIterable, Identifiable {
     case all = "全部"
     case series = "电视剧"
-    case movie = BuluskyL10n.t("movies")
+    case movie = "movies"
     case anime = "动漫"
     case variety = "综艺"
     case doc = "纪录片"
