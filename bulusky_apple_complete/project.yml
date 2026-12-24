@@ -13,7 +13,7 @@ packages:
 settings:
   base:
     SWIFT_VERSION: '5.9'
-    MARKETING_VERSION: 1.2.0
+    MARKETING_VERSION: '1.2.0'
     CURRENT_PROJECT_VERSION: '120'
     CODE_SIGNING_ALLOWED: false
     CODE_SIGNING_REQUIRED: false
@@ -28,9 +28,9 @@ targets:
     info:
       path: Apps/iOS/Info.plist
       properties:
-        CFBundleDisplayName: bulusky TV
-        CFBundleShortVersionString: 1.2.0
-        CFBundleVersion: '120'
+        CFBundleDisplayName: Bulusky TV
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -57,9 +57,9 @@ targets:
     info:
       path: Apps/iPadOS/Info.plist
       properties:
-        CFBundleDisplayName: bulusky TV iPad
-        CFBundleShortVersionString: 1.2.0
-        CFBundleVersion: '120'
+        CFBundleDisplayName: Bulusky TV iPad
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -86,9 +86,9 @@ targets:
     info:
       path: Apps/macOS/Info.plist
       properties:
-        CFBundleDisplayName: bulusky TV
-        CFBundleShortVersionString: 1.2.0
-        CFBundleVersion: '120'
+        CFBundleDisplayName: Bulusky TV
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSMinimumSystemVersion: '14.0'
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
