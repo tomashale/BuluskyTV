@@ -27,6 +27,7 @@ public struct PlaybackTelemetry: Equatable {
     }
 }
 
+@MainActor
 public final class AVPlayerAdapter: ObservableObject {
     public let player = AVPlayer()
 
@@ -55,20 +56,87 @@ public final class AVPlayerAdapter: ObservableObject {
     public init() {}
 
     deinit {
-        stopAndRelease()
+        reconnectTask?.cancel()
+        telemetryTimer?.cancel()
+        statusObserver?.invalidate()
+        bufferEmptyObserver?.invalidate()
+        keepUpObserver?.invalidate()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 
     public func play(channel: Channel) {
+        startPlayback(channel: channel, resetReconnectCount: true)
+    }
+
+    public func seekBy(seconds: Double) {
+        guard let item = player.currentItem else { return }
+        let current = player.currentTime()
+        let currentSec = current.isNumeric ? current.seconds : 0
+        let targetSec = max(0, currentSec + seconds)
+        let duration = item.duration
+        let clampedSec = (duration.isNumeric && duration.seconds > 0)
+            ? min(targetSec, duration.seconds)
+            : targetSec
+        let target = CMTime(seconds: clampedSec, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    public func selectAudioTrack(id: String) {
+        guard let item = player.currentItem,
+              let track = audioTracks.first(where: { $0.id == id }) else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
+                item.select(track.option, in: group)
+                self.selectedAudioTrackId = id
+            }
+        }
+    }
+
+    public func selectSubtitleTrack(id: String?) {
+        guard let item = player.currentItem else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
+            if let id, let track = self.subtitleTracks.first(where: { $0.id == id }) {
+                item.select(track.option, in: group)
+                self.selectedSubtitleTrackId = id
+            } else {
+                item.select(nil, in: group)
+                self.selectedSubtitleTrackId = nil
+            }
+        }
+    }
+
+    public func stopAndRelease() {
+        cancelReconnect()
+        telemetryTimer?.cancel()
+        telemetryTimer = nil
+        clearItemObservers()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        currentChannel = nil
+        reconnectAttempt = 0
+    }
+
+    private func startPlayback(channel: Channel, resetReconnectCount: Bool) {
         cancelReconnect()
         clearItemObservers()
         currentChannel = channel
-        reconnectAttempt = 0
-        telemetry = PlaybackTelemetry()
+
+        if resetReconnectCount {
+            reconnectAttempt = 0
+            lastError = nil
+        }
+
+        var nextTelemetry = PlaybackTelemetry()
+        nextTelemetry.reconnectAttempt = reconnectAttempt
+        telemetry = nextTelemetry
         audioTracks = []
         subtitleTracks = []
         selectedAudioTrackId = nil
         selectedSubtitleTrackId = nil
-        lastError = nil
 
         guard let url = URL(string: channel.streamUrl) else {
             emitSanitizedError("无效的播放地址：\(channel.streamUrl)")
@@ -91,65 +159,14 @@ public final class AVPlayerAdapter: ObservableObject {
         player.play()
         startTelemetryPolling()
 
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             await self?.loadMediaSelectionGroups(from: asset, item: item)
         }
     }
 
-    public func seekBy(seconds: Double) {
-        guard let item = player.currentItem else { return }
-        let current = player.currentTime()
-        let currentSec = current.isNumeric ? current.seconds : 0
-        let targetSec = max(0, currentSec + seconds)
-        let duration = item.duration
-        let clampedSec = (duration.isNumeric && duration.seconds > 0)
-            ? min(targetSec, duration.seconds)
-            : targetSec
-        let target = CMTime(seconds: clampedSec, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-    }
-
-    public func selectAudioTrack(id: String) {
-        guard let item = player.currentItem,
-              let track = audioTracks.first(where: { $0.id == id }) else { return }
-        Task {
-            if let group = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
-                await MainActor.run {
-                    item.select(track.option, in: group)
-                    self.selectedAudioTrackId = id
-                }
-            }
-        }
-    }
-
-    public func selectSubtitleTrack(id: String?) {
-        guard let item = player.currentItem else { return }
-        Task {
-            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
-            await MainActor.run {
-                if let id, let track = self.subtitleTracks.first(where: { $0.id == id }) {
-                    item.select(track.option, in: group)
-                    self.selectedSubtitleTrackId = id
-                } else {
-                    item.select(nil, in: group)
-                    self.selectedSubtitleTrackId = nil
-                }
-            }
-        }
-    }
-
-    public func stopAndRelease() {
-        cancelReconnect()
-        telemetryTimer?.cancel()
-        telemetryTimer = nil
-        clearItemObservers()
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        currentChannel = nil
-    }
-
     private func loadMediaSelectionGroups(from asset: AVURLAsset, item: AVPlayerItem) async {
         let locale = Locale.current
+
         if let audibleGroup = try? await asset.loadMediaSelectionGroup(for: .audible) {
             let options = audibleGroup.options.enumerated().map { idx, opt in
                 MediaTrackOption(
@@ -160,10 +177,8 @@ public final class AVPlayerAdapter: ObservableObject {
                 )
             }
             let currentOpt = item.currentMediaSelection.selectedMediaOption(in: audibleGroup)
-            await MainActor.run {
-                self.audioTracks = options
-                self.selectedAudioTrackId = options.first(where: { $0.option == currentOpt })?.id ?? options.first?.id
-            }
+            self.audioTracks = options
+            self.selectedAudioTrackId = options.first(where: { $0.option == currentOpt })?.id ?? options.first?.id
         }
 
         if let legibleGroup = try? await asset.loadMediaSelectionGroup(for: .legible) {
@@ -176,22 +191,20 @@ public final class AVPlayerAdapter: ObservableObject {
                 )
             }
             let currentOpt = item.currentMediaSelection.selectedMediaOption(in: legibleGroup)
-            await MainActor.run {
-                self.subtitleTracks = options
-                self.selectedSubtitleTrackId = options.first(where: { $0.option == currentOpt })?.id
-            }
+            self.subtitleTracks = options
+            self.selectedSubtitleTrackId = options.first(where: { $0.option == currentOpt })?.id
         }
     }
 
     private func observe(item: AVPlayerItem) {
         statusObserver = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
-            guard let self else { return }
-            if observed.status == .failed {
-                let rawMsg = observed.error?.localizedDescription ?? "未知播放错误"
-                self.emitSanitizedError("播放失败：\(rawMsg)")
-                self.scheduleExponentialReconnect()
-            } else if observed.status == .readyToPlay {
-                DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if observed.status == .failed {
+                    let rawMsg = observed.error?.localizedDescription ?? "未知播放错误"
+                    self.emitSanitizedError("播放失败：\(rawMsg)")
+                    self.scheduleExponentialReconnect()
+                } else if observed.status == .readyToPlay {
                     self.reconnectAttempt = 0
                     self.telemetry.reconnectAttempt = 0
                 }
@@ -199,14 +212,16 @@ public final class AVPlayerAdapter: ObservableObject {
         }
 
         bufferEmptyObserver = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observed, _ in
-            DispatchQueue.main.async {
-                self?.telemetry.isBuffering = observed.isPlaybackBufferEmpty
+            let isEmpty = observed.isPlaybackBufferEmpty
+            Task { @MainActor [weak self] in
+                self?.telemetry.isBuffering = isEmpty
             }
         }
 
         keepUpObserver = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] observed, _ in
-            DispatchQueue.main.async {
-                if observed.isPlaybackLikelyToKeepUp {
+            let likelyToKeepUp = observed.isPlaybackLikelyToKeepUp
+            Task { @MainActor [weak self] in
+                if likelyToKeepUp {
                     self?.telemetry.isBuffering = false
                 }
             }
@@ -218,7 +233,9 @@ public final class AVPlayerAdapter: ObservableObject {
         telemetryTimer = Timer.publish(every: 1.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
-                self?.updateTelemetrySnapshot()
+                Task { @MainActor [weak self] in
+                    self?.updateTelemetrySnapshot()
+                }
             }
     }
 
@@ -254,7 +271,9 @@ public final class AVPlayerAdapter: ObservableObject {
         }
 
         snap.reconnectAttempt = reconnectAttempt
-        telemetry = snap
+        if telemetry != snap {
+            telemetry = snap
+        }
     }
 
     private func scheduleExponentialReconnect() {
@@ -267,23 +286,16 @@ public final class AVPlayerAdapter: ObservableObject {
         reconnectAttempt += 1
         let attempt = reconnectAttempt
         let delay = min(maxBackoffSeconds, baseBackoffSeconds * pow(2.0, Double(attempt - 1)))
-        DispatchQueue.main.async {
-            self.telemetry.reconnectAttempt = attempt
-        }
+        telemetry.reconnectAttempt = attempt
         emitSanitizedError("网络中断，将在 \(String(format: "%.1f", delay)) 秒后执行第 \(attempt)/\(maxReconnectAttempts) 次重连。")
 
         cancelReconnect()
-        reconnectTask = Task { [weak self] in
+        reconnectTask = Task { @MainActor [weak self] in
             let ns = UInt64(delay * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, self.currentChannel?.id == channel.id else { return }
-                let savedAttempt = attempt
-                self.play(channel: channel)
-                self.reconnectAttempt = savedAttempt
-                self.telemetry.reconnectAttempt = savedAttempt
-            }
+            guard let self, self.currentChannel?.id == channel.id else { return }
+            self.startPlayback(channel: channel, resetReconnectCount: false)
         }
     }
 
@@ -303,14 +315,12 @@ public final class AVPlayerAdapter: ObservableObject {
 
     private func emitSanitizedError(_ raw: String) {
         let safe = SecurityStore.redactUrl(raw)
-        DispatchQueue.main.async {
-            self.lastError = safe
-            self.onSanitizedError?(safe)
-        }
+        lastError = safe
+        onSanitizedError?(safe)
     }
 
     /// Honest Apple capability query — Apple platforms restrict forced app-level Dolby Vision path selection.
-    public static func probeCapability(for platform: BuluskyPlatform) -> AppleMediaCapabilityReport {
+    public nonisolated static func probeCapability(for platform: BuluskyPlatform) -> AppleMediaCapabilityReport {
         let hdrEligible = AVPlayer.eligibleForHDRPlayback
         return AppleMediaCapabilityReport(
             platform: platform,
