@@ -20,19 +20,7 @@ jobs:
         java-version: '17'
     - uses: gradle/actions/setup-gradle@v4
       with:
-        gradle-version: 8.10.2
-    - name: Assemble Mobile & TV Release APKs
-      run: gradle :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon --stacktrace
-    - name: Sign Release APKs
-      env:
-        KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-        KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-     run: |
-        mkdir -p dist
-        if [ -n "$KEYSTORE_BASE64" ]; then
-          KS_PATH="$RUNNER_TEMP/bulusky-release.p12"
+        
           echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           for APK in app-mobile/build/outputs/apk/release/*.apk app-tv/build/outputs/apk/release/*.apk; do
