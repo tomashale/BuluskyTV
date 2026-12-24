@@ -1,4 +1,4 @@
-name: Bulusky TV 6-Platform Release
+name: Bulusky TV Multi-Platform CI & Release
 
 on:
   push:
@@ -9,36 +9,126 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '指定版本号（留空自动递增）'
+        description: '指定版本号（仅在勾选发布或打标签时生效，留空自动递增）'
         required: false
         default: ''
       publish_release:
-        description: '构建完成后自动发布到 GitHub Releases'
+        description: '构建与校验全部通过后发布到 GitHub Releases'
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
+  inspect-repo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Inspect Android & Repo Structure (Read-Only)
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          from pathlib import Path
+
+          root = Path.cwd()
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          ignore_dirs = {".git", ".gradle", ".idea", "build", "Pods", ".build", "DerivedData", "bin", "obj", "packages"}
+          secret_exts = {".p12", ".jks", ".keystore", ".pem", ".p8", ".cer", ".mobileprovision", ".env"}
+
+          lines = ["### Batch 0 仓库现状盘点报告（只读）", ""]
+          lines.append(f"- Ref: `{os.environ.get('GITHUB_REF', '')}`")
+          lines.append(f"- Commit: `{os.environ.get('GITHUB_SHA', '')[:12]}`")
+
+          wf_dir = root / ".github" / "workflows"
+          if wf_dir.is_dir():
+              wfs = sorted(p.name for p in wf_dir.glob("*.y*ml"))
+              lines.append("- Workflows: " + ", ".join(f"`{w}`" for w in wfs))
+
+          top_items = sorted(p.name + ("/" if p.is_dir() else "") for p in root.iterdir() if p.name != ".git")
+          lines.append("- Top-level: " + ", ".join(f"`{x}`" for x in top_items))
+          lines.append("")
+
+          android_dir = root / "bulusky_android"
+          if android_dir.is_dir():
+              files = []
+              for p in sorted(android_dir.rglob("*")):
+                  if any(part in ignore_dirs for part in p.parts):
+                      continue
+                  if p.is_file():
+                      if p.suffix.lower() in secret_exts or p.name == "local.properties":
+                          continue
+                      files.append(p.relative_to(root).as_posix())
+              lines.append(f"#### `bulusky_android/` 文件清单（共 {len(files)} 个）")
+              lines.append("```text")
+              lines.extend(files[:180])
+              if len(files) > 180:
+                  lines.append(f"... 省略其余 {len(files) - 180} 个文件")
+              lines.append("```")
+              lines.append("")
+
+              key_candidates = [
+                  "bulusky_android/settings.gradle.kts",
+                  "bulusky_android/settings.gradle",
+                  "bulusky_android/build.gradle.kts",
+                  "bulusky_android/build.gradle",
+                  "bulusky_android/app-tv/build.gradle.kts",
+                  "bulusky_android/app-tv/build.gradle",
+                  "bulusky_android/app-tv/src/main/AndroidManifest.xml",
+                  "bulusky_android/app-mobile/build.gradle.kts",
+                  "bulusky_android/app-mobile/build.gradle",
+              ]
+              for rel in key_candidates:
+                  p = root / rel
+                  if not p.is_file():
+                      continue
+                  text_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                  lines.append(f"#### `{rel}`")
+                  lines.append("```text")
+                  lines.extend(text_lines[:100])
+                  if len(text_lines) > 100:
+                      lines.append(f"... 截断，共 {len(text_lines)} 行")
+                  lines.append("```")
+                  lines.append("")
+          else:
+              lines.append("- 未找到 `bulusky_android/` 目录。")
+
+          report = "\n".join(lines) + "\n"
+          print(report)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(report)
+          PYEOF
+
   prepare-spec:
     runs-on: ubuntu-latest
     outputs:
       ref_sha: ${{ steps.sync.outputs.ref_sha }}
       release_tag: ${{ steps.sync.outputs.release_tag }}
+      version_name: ${{ steps.sync.outputs.version_name }}
+      version_code: ${{ steps.sync.outputs.version_code }}
       should_release: ${{ steps.sync.outputs.should_release }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Sync Unified Spec & Compute Release Tag
+      - name: Sync V4.1 Unified Spec & Compute Release Metadata
         id: sync
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
           GITHUB_SHA_VAL: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
@@ -58,90 +148,167 @@ jobs:
               p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
           write_json("shared/spec/design_tokens.json", {
-              "brand": {"name": "Bulusky TV", "bundle_id": "com.bulusky.tv", "theme_mode": "cinema_dark_only"},
+              "spec_version": "4.1",
+              "brand": {"name": "Bulusky TV", "theme_mode": "follow_system", "tv_default_theme": "dark"},
               "colors": {
-                  "bg_canvas": "#0B0E14", "bg_surface": "#141923", "bg_elevated": "#1C2333",
-                  "border_subtle": "#232B3B", "accent_primary": "#3B82F6", "accent_focus": "#60A5FA",
-                  "text_primary": "#F3F6FA", "text_secondary": "#94A3B8",
-                  "status_live": "#22C55E", "status_warn": "#F59E0B", "status_error": "#EF4444"
+                  "dark": {
+                      "bg_canvas": "#0B0E14", "bg_surface": "#141923", "bg_elevated": "#1C2333",
+                      "border_subtle": "#232B3B", "accent_primary": "#38BDF8", "accent_focus": "#67E8F9",
+                      "danger_focus": "#FB7185", "text_primary": "#F3F6FA", "text_secondary": "#94A3B8",
+                      "status_live": "#22C55E", "status_warn": "#F59E0B", "status_error": "#EF4444"
+                  },
+                  "light": {
+                      "bg_canvas": "#F4F6FA", "bg_surface": "#FFFFFF", "bg_elevated": "#E8EEF7",
+                      "border_subtle": "#CBD5E1", "accent_primary": "#0284C7", "accent_focus": "#0EA5E9",
+                      "danger_focus": "#E11D48", "text_primary": "#0F172A", "text_secondary": "#475569",
+                      "status_live": "#16A34A", "status_warn": "#D97706", "status_error": "#DC2626"
+                  }
               },
-              "radius_dp": {"card": 12, "badge": 6, "dialog": 16, "focus_ring": 14},
+              "liquid_glass": {
+                  "apple": "native_when_supported_else_material",
+                  "android_api31_plus": {"mode": "render_effect_blur", "inner_highlight_dp": 1},
+                  "android_api28_30": {"mode": "static_frosted_double_stroke"},
+                  "tv_glass_effect_toggle": True,
+                  "respect_reduce_transparency": True,
+                  "respect_reduce_motion": True
+              },
+              "radius_dp": {"card": 14, "badge": 6, "dialog": 18, "focus_ring": 16},
               "badges": {"max_per_card": 2, "priority": ["DV", "HDR10+", "HDR", "4K", "60FPS", "HD"]},
               "tv_ergonomics": {
-                  "overscan_safe_margin_percent": 5, "focus_scale": 1.08, "focus_border_dp": 2.5,
-                  "android5_api21_safe_mode": {
-                      "disable_realtime_blur": True,
-                      "disable_edge_to_edge_systemui_flags": True,
-                      "use_flat_card_elevation": True
-                  }
+                  "min_android_sdk": 28,
+                  "overscan_safe_margin_percent": 5,
+                  "focus_scale": 1.05,
+                  "focus_border_dp": 2.5,
+                  "font_scale_steps": [0.9, 1.0, 1.15]
               }
           })
 
           write_json("shared/spec/navigation_and_controls.json", {
+              "spec_version": "4.1",
               "modules": [
-                  {"id": "home", "label": "首页", "sections": ["continue_watching", "favorites", "recent_groups"]},
-                  {"id": "channels", "label": "频道", "features": ["group_tabs", "channel_dedup", "pin_locked_groups"]},
-                  {"id": "epg", "label": "节目单", "features": ["xmltv_async_parse", "timeshift_catchup"]},
-                  {"id": "sources", "label": "订阅源", "features": ["m3u", "xtream_codes", "local_import", "ttfb_probe"]},
-                  {"id": "settings", "label": "设置", "tv_entry": "remote_menu_key_only"}
+                  {"id": "home", "label": "首页", "sections": ["hero_banner", "continue_watching", "favorites", "recent_groups"]},
+                  {"id": "live", "label": "直播", "features": ["immersive_fullscreen", "group_tabs_zh_hans", "channel_dedup", "pin_locked_groups", "epg_progress"]},
+                  {"id": "sources", "label": "线路与直播", "features": ["url_fetch_expand", "m3u_text", "xtream_codes", "local_import", "lan_9979_qr"]},
+                  {"id": "mine", "label": "我的", "features": ["favorites", "history"]},
+                  {"id": "settings", "label": "设置", "sections": ["sources_account", "display_sound", "playback", "data", "device_diagnostics", "about"]}
               ],
               "privacy_lock": {
                   "locked_keywords": ["海外", "成人", "18+", "Adult", "XXX", "Overseas"],
                   "hidden_by_default": True,
-                  "pin_hash_algo": "sha256_salted"
+                  "pin_hash_primary": "argon2id_64mb_3iter_1p",
+                  "pin_hash_low_ram_fallback": "pbkdf2_hmac_sha256_600000",
+                  "cooldown_rules": {"after_5_fails_sec": 60, "after_10_fails_sec": 600}
               },
               "tv_remote_map": {
                   "dpad_center_ok": "open_channel_drawer_or_select",
-                  "menu_key": "open_hidden_settings",
-                  "dpad_up_down": "switch_channel_or_move_focus",
-                  "dpad_left_right": "switch_group_or_source_line",
-                  "back_key_order": ["close_overlay", "exit_fullscreen", "double_press_exit"],
-                  "lan_qr_input_beside_keyboard": True
+                  "dpad_up_down": "silent_channel_switch_or_move_focus",
+                  "dpad_left": "open_group_list",
+                  "dpad_right": "open_epg_and_line_switch_tab",
+                  "menu_or_long_ok": "open_quick_menu_and_qr_settings",
+                  "number_keys": "direct_channel_number",
+                  "back_key_order": ["close_overlay", "exit_drawer_or_subpage", "double_press_exit"]
               },
-              "mobile_gestures": {
-                  "left_vertical_drag": "brightness",
-                  "right_vertical_drag": "volume",
-                  "double_tap": "play_pause",
-                  "pip_enabled": True
-              },
-              "desktop_shortcuts": {
-                  "up_down": "channel_or_volume", "space": "play_pause",
-                  "f": "toggle_fullscreen", "escape": "exit_fullscreen", "cmd_or_ctrl_k": "quick_search"
+              "lan_console_9979": {
+                  "lan_only": True,
+                  "forbid_upnp_public_exposure": True,
+                  "pairing_code_digits": 6,
+                  "pairing_code_ttl_sec": 300,
+                  "max_pairing_attempts": 5,
+                  "lockout_sec": 600,
+                  "token_max_ttl_hours": 24,
+                  "require_tv_confirm": True
               }
           })
 
           write_json("shared/spec/playback_and_backup_contract.json", {
               "schema_version": 2,
+              "spec_version": "4.1",
+              "android_min_sdk": 28,
               "playback": {
                   "reuse_single_player_instance": True,
-                  "connect_timeout_ms": 6000,
-                  "read_timeout_ms": 8000,
-                  "max_auto_failover_attempts": 3,
-                  "custom_headers": ["User-Agent", "Referer", "Cookie", "Origin"],
-                  "ttfb_probe": {
-                      "max_concurrency": 6, "timeout_ms": 2500,
-                      "pause_while_playing_active_stream": True,
-                      "tiers_ms": {"fast": 400, "normal": 1200, "slow": 2500}
+                  "connect_timeout_ms": 10000,
+                  "read_timeout_ms": 30000,
+                  "max_redirects": 5,
+                  "two_stage_recovery": {
+                      "original_line_silent_retries": 2,
+                      "resume_position_when_possible": True,
+                      "failover_by_ttfb_after_retries": True,
+                      "remember_session_line": True
                   },
-                  "platform_capabilities": {
-                      "android": ["Media3_ExoPlayer", "Widevine_L1_HDCP_Detect", "API21_TLS_Software_Fallback"],
-                      "apple": ["AVPlayer_Primary", "TS_MKV_AC3_Fallback_Adapter"],
-                      "windows": ["WinUI3_MediaPlayer", "DXGI_IDXGIOutput6_GetDesc1_HDR", "Software_Decode_Fallback"]
+                  "per_channel_aspect_ratio": ["original", "crop_100_150", "stretch", "16:9", "4:3"],
+                  "custom_headers": ["User-Agent", "Referer", "Cookie", "Origin"],
+                  "fake_ip_compat_cidr": "198.18.0.0/15",
+                  "ttfb_probe": {
+                      "max_concurrency": 4,
+                      "timeout_ms": 2500,
+                      "pause_while_playing_active_stream": True
                   }
               },
               "cross_platform_backup_format": {
                   "format": "bulusky_backup_v2.json",
-                  "fields": ["sources", "favorites", "hidden_groups", "custom_headers", "pin_hash", "epg_urls"]
+                  "exclude_secrets_by_default": True,
+                  "fields": [
+                      "schemaVersion", "appVersion", "exportTime", "platform",
+                      "integrityHash", "subscriptions", "favorites", "history",
+                      "userSettings", "epgSettings", "devicePreferences"
+                  ]
               }
           })
 
+          write_json("shared/spec/error_codes.json", {
+              "spec_version": "4.1",
+              "categories": [
+                  "DNS_ERROR", "TLS_CERT_ERROR", "NETWORK_TIMEOUT", "HTTP_AUTH_ERROR",
+                  "HTTP_RATE_LIMIT", "HTTP_SERVER_ERROR", "SUBSCRIPTION_FORMAT_INVALID",
+                  "STREAM_UNSUPPORTED_FORMAT", "DECODER_INIT_ERROR", "DRM_UNSUPPORTED",
+                  "HDR_DV_FALLBACK", "STORAGE_MIGRATION_ERROR"
+              ]
+          })
+
+          write_json("shared/spec/subscription_format_contract.json", {
+              "spec_version": "4.1",
+              "entries": ["url_fetch_and_expand", "m3u_text_paste", "xtream_codes_login", "local_file_import"],
+              "limits": {
+                  "max_subscription_bytes": 104857600,
+                  "max_epg_bytes": 209715200,
+                  "max_epg_uncompressed_bytes": 524288000,
+                  "max_nesting_depth": 64,
+                  "max_logo_bytes": 2097152,
+                  "disable_xml_xxe": True
+              },
+              "rules": {
+                  "never_save_url_as_single_channel": True,
+                  "preserve_last_valid_data_on_failure": True,
+                  "reject_html_login_page_with_clear_reason": True
+              }
+          })
+
+          write_json("shared/spec/ota_manifest_schema.json", {
+              "manifestSchemaVersion": 1,
+              "required_fields": [
+                  "manifestSchemaVersion", "artifactId", "platform", "architecture",
+                  "minOSVersion", "packageId", "versionName", "versionCode",
+                  "artifactSize", "sha256", "publisherSignature", "signingIdentity",
+                  "channel", "mandatory", "releaseNotes", "publishedAt", "rollbackPolicy"
+              ],
+              "forbid_remote_code_execution": True
+          })
+
+          spec_files = [
+              "design_tokens.json",
+              "navigation_and_controls.json",
+              "playback_and_backup_contract.json",
+              "error_codes.json",
+              "subscription_format_contract.json",
+              "ota_manifest_schema.json",
+          ]
           stage = ["shared/spec"]
           for mod in ("app-mobile", "app-tv"):
               src_main = root / "bulusky_android" / mod / "src" / "main"
               if src_main.is_dir():
                   dst = src_main / "assets" / "spec"
                   dst.mkdir(parents=True, exist_ok=True)
-                  for fn in ("design_tokens.json", "navigation_and_controls.json", "playback_and_backup_contract.json"):
+                  for fn in spec_files:
                       shutil.copy2(root / "shared" / "spec" / fn, dst / fn)
                   stage.append(dst.relative_to(root).as_posix())
 
@@ -153,7 +320,7 @@ jobs:
               subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
               subprocess.run(["git", "add"] + stage, check=True)
               if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
-                  subprocess.run(["git", "commit", "-m", "chore(spec): sync unified 6-platform commercial spec"], check=True)
+                  subprocess.run(["git", "commit", "-m", "chore(spec): upgrade unified spec to V4.1"], check=True)
                   push_res = subprocess.run(["git", "push", "origin", "HEAD:main"])
                   if push_res.returncode == 0:
                       ref_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -175,15 +342,25 @@ jobs:
                   release_tag = "v" + ".".join(str(x) for x in parts)
 
           event_name = os.environ.get("EVENT_NAME", "")
-          input_pub = os.environ.get("INPUT_PUBLISH", "true").strip().lower()
-          should_release = "false" if (event_name == "workflow_dispatch" and input_pub == "false") else "true"
+          input_pub = os.environ.get("INPUT_PUBLISH", "false").strip().lower()
+          if ref_full.startswith("refs/tags/v"):
+              should_release = "true"
+          elif event_name == "workflow_dispatch" and input_pub == "true":
+              should_release = "true"
+          else:
+              should_release = "false"
+
+          version_name = release_tag.lstrip("v")
+          version_code = os.environ.get("RUN_NUMBER", "1")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"ref_sha={ref_sha}\n")
               f.write(f"release_tag={release_tag}\n")
+              f.write(f"version_name={version_name}\n")
+              f.write(f"version_code={version_code}\n")
               f.write(f"should_release={should_release}\n")
 
-          print(f"ref_sha={ref_sha}, release_tag={release_tag}, should_release={should_release}")
+          print(f"ref_sha={ref_sha}, release_tag={release_tag}, version_name={version_name}, version_code={version_code}, should_release={should_release}")
           PYEOF
 
   build-android:
@@ -206,15 +383,23 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Assemble Mobile & TV Release APKs
+      - name: Run Android Unit Tests & Assemble Release APKs
         shell: bash
+        env:
+          VER_NAME: ${{ needs.prepare-spec.outputs.version_name }}
+          VER_CODE: ${{ needs.prepare-spec.outputs.version_code }}
         run: |
+          GRADLE_CMD="gradle"
           if [ -f ./gradlew ]; then
             chmod +x gradlew
-            ./gradlew :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon
-          else
-            gradle :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon
+            GRADLE_CMD="./gradlew"
           fi
+          "$GRADLE_CMD" \
+            :app-mobile:testReleaseUnitTest :app-tv:testReleaseUnitTest \
+            :app-mobile:assembleRelease :app-tv:assembleRelease \
+            -PbuluskyVersionName="$VER_NAME" \
+            -PbuluskyVersionCode="$VER_CODE" \
+            --no-daemon
 
       - name: Sign & Verify Release APKs
         shell: bash
@@ -226,6 +411,7 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import base64
+          import hashlib
           import os
           import re
           import shutil
@@ -242,6 +428,13 @@ jobs:
                   with open(summary_path, "a", encoding="utf-8") as f:
                       f.write(msg + "\n")
 
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
           apks = []
           for rel_dir in ("app-mobile/build/outputs/apk/release", "app-tv/build/outputs/apk/release"):
               d = Path(rel_dir)
@@ -253,11 +446,15 @@ jobs:
 
           ks_b64 = os.environ.get("KEYSTORE_BASE64", "").strip()
           run_num = os.environ.get("GITHUB_RUN_NUMBER", "0")
+          checksum_lines = []
 
           if not ks_b64:
-              log_summary("### Android 构建报告（未配置签名密钥，保留未签名包）")
+              log_summary("### Android 构建报告（未配置签名密钥，仅产出未签名归档包）")
               for apk in apks:
-                  shutil.copy2(apk, dist / apk.name)
+                  out_apk = dist / apk.name
+                  shutil.copy2(apk, out_apk)
+                  checksum_lines.append(f"{sha256_file(out_apk)}  {out_apk.name}")
+              (dist / "SHA256SUMS-android.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
               raise SystemExit(0)
 
           bt_root = Path(os.environ["ANDROID_HOME"]) / "build-tools"
@@ -271,7 +468,7 @@ jobs:
           ks_path = Path(os.environ["RUNNER_TEMP"]) / "bulusky-release.p12"
           ks_path.write_bytes(base64.b64decode("".join(ks_b64.split())))
 
-          log_summary("### Android 双端签名与系统兼容性核验")
+          log_summary("### Android 双端签名、体积与系统兼容性核验")
           try:
               for apk in apks:
                   base = apk.name.replace("-unsigned.apk", ".apk")
@@ -289,25 +486,36 @@ jobs:
                       str(apk),
                   ], check=True)
                   subprocess.run([apksigner, "verify", "--print-certs", str(out_apk)], check=True)
-                  info_parts = ["签名通过"]
+                  size_mb = out_apk.stat().st_size / (1024 * 1024)
+                  info_parts = ["签名通过", f"体积 {size_mb:.2f} MB"]
+                  if "tv" in base.lower() and size_mb > 60.0:
+                      info_parts.append("超过 TV 60MB 预算")
                   if aapt2:
                       badging = subprocess.run([aapt2, "dump", "badging", str(out_apk)], capture_output=True, text=True).stdout
                       for prefix in ("sdkVersion:", "targetSdkVersion:", "package:"):
                           for line in badging.splitlines():
                               if line.startswith(prefix):
                                   info_parts.append(line.strip())
+                                  if prefix == "sdkVersion:" and "'28'" not in line:
+                                      info_parts.append("待 Batch 1 升至 minSdk 28")
                                   break
-                  log_summary(f"- `{out_apk.name}` — " + " / ".join(info_parts))
+                  digest = sha256_file(out_apk)
+                  checksum_lines.append(f"{digest}  {out_apk.name}")
+                  log_summary(f"- `{out_apk.name}` — " + " / ".join(info_parts) + f" / `sha256:{digest[:16]}...`")
           finally:
               if ks_path.exists():
                   ks_path.unlink()
+
+          (dist / "SHA256SUMS-android.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
           PYEOF
 
       - name: Upload Android Release APKs
         uses: actions/upload-artifact@v4
         with:
           name: bulusky-android-release-apks
-          path: bulusky_android/dist/*.apk
+          path: |
+            bulusky_android/dist/*.apk
+            bulusky_android/dist/SHA256SUMS-android.txt
 
   build-apple:
     needs: prepare-spec
@@ -317,7 +525,7 @@ jobs:
         with:
           ref: ${{ needs.prepare-spec.outputs.ref_sha }}
 
-      - name: Build Unsigned Apple Packages (iOS / iPadOS / macOS / tvOS)
+      - name: Build Unsigned Apple Archive Packages
         shell: bash
         run: |
           python3 - <<'PYEOF'
@@ -359,7 +567,7 @@ jobs:
               zip_dir(tmp, out_ipa)
               shutil.rmtree(tmp, ignore_errors=True)
 
-          log_summary("### Apple 四端无签名构建报告 (适配 ESign / Feather)")
+          log_summary("### Apple 平台构建报告（未签名归档产物 — 需自有证书/签名工具重签，不可视为通用可直装版本）")
 
           for pyml in root.rglob("project.yml"):
               if any(p in ignore_parts for p in pyml.parts):
@@ -417,13 +625,13 @@ jobs:
                       continue
                   safe = "".join(c if (c.isalnum() or c in "-_") else "-" for c in scheme)
                   if pkg == "ipa":
-                      out = dist / f"BuluskyTV-{safe}-{label}-unsigned.ipa"
+                      out = dist / f"BuluskyTV-{safe}-{label}-unsigned-archive.ipa"
                       package_ipa(apps[0], out)
                   else:
-                      out = dist / f"BuluskyTV-{safe}-{label}.zip"
+                      out = dist / f"BuluskyTV-{safe}-{label}-unsigned.zip"
                       zip_dir(apps[0], out, root_inside=apps[0].name)
                   built.append(out.name)
-                  log_summary(f"- 已产出 `{out.name}`")
+                  log_summary(f"- 已产出归档 `{out.name}`（未签名）")
 
           for err in errors:
               log_summary(f"- 构建异常：{err}")
@@ -452,7 +660,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Build & Package Windows Release (x64)
+      - name: Build & Package Windows Release (x64, Unsigned)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -466,7 +674,7 @@ jobs:
             }
           }
 
-          Add-Summary "### Windows 端 Release (x64) 构建报告"
+          Add-Summary "### Windows 端 Release (x64) 构建报告（未签名测试包）"
 
           $SlnFiles = @()
           $CsprojFiles = @()
@@ -501,10 +709,10 @@ jobs:
             msbuild $Target /restore /p:Configuration=Release /p:Platform=x64 /p:OutDir="$OutDir\" /m
           }
 
-          $ZipPath = Join-Path $Dist "BuluskyTV-Windows-x64.zip"
+          $ZipPath = Join-Path $Dist "BuluskyTV-Windows-x64-unsigned.zip"
           if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
           Compress-Archive -Path (Join-Path $OutDir "*") -DestinationPath $ZipPath
-          Add-Summary "- 已产出 `BuluskyTV-Windows-x64.zip`"
+          Add-Summary "- 已产出 `BuluskyTV-Windows-x64-unsigned.zip`（未签名）"
 
       - name: Upload Windows Packages
         uses: actions/upload-artifact@v4
@@ -515,7 +723,7 @@ jobs:
 
   publish-release:
     needs: [prepare-spec, build-android, build-apple, build-windows]
-    if: always() && needs.prepare-spec.outputs.should_release == 'true'
+    if: ${{ success() && needs.prepare-spec.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Collect Built Packages
@@ -524,27 +732,43 @@ jobs:
           path: release_assets
           merge-multiple: true
 
-      - name: Check Release Assets
+      - name: Generate SHA256SUMS.txt & Verify Release Assets
         id: check
         shell: bash
         run: |
           python3 - <<'PYEOF'
+          import hashlib
           import os
           from pathlib import Path
 
           assets_dir = Path("release_assets")
+          for old_sum in assets_dir.glob("SHA256SUMS*.txt"):
+              old_sum.unlink()
+
           files = sorted([p for p in assets_dir.rglob("*") if p.is_file()]) if assets_dir.exists() else []
           has_files = "true" if files else "false"
+          checksum_lines = []
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          summary_lines = ["### 本次统一发布产物与 SHA-256 校验清单"]
+          if not files:
+              summary_lines.append("- 未收集到可发布产物。")
+          else:
+              for p in files:
+                  h = hashlib.sha256()
+                  with open(p, "rb") as f:
+                      for chunk in iter(lambda: f.read(65536), b""):
+                          h.update(chunk)
+                  digest = h.hexdigest()
+                  checksum_lines.append(f"{digest}  {p.name}")
+                  summary_lines.append(f"- `{p.name}` ({p.stat().st_size / 1024 / 1024:.2f} MB) — `sha256:{digest}`")
+              (assets_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"has_files={has_files}\n")
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as f:
-                  f.write("### 本次统一发布产物清单\n")
-                  if not files:
-                      f.write("- 未收集到可发布安装包。\n")
-                  for p in files:
-                      f.write(f"- `{p.name}` ({p.stat().st_size / 1024 / 1024:.2f} MB)\n")
+                  f.write("\n".join(summary_lines) + "\n")
           PYEOF
 
       - name: Publish to GitHub Releases
