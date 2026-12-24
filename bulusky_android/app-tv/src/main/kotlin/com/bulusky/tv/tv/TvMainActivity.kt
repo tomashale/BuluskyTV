@@ -3,6 +3,8 @@ package com.bulusky.tv.tv
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -51,6 +53,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,10 +110,11 @@ class TvMainActivity : ComponentActivity() {
     private var onPushSubscription: ((String, String) -> Unit)? = null
 
     private val remoteControlHelper = TvRemoteControlHelper()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var qrServerUrlState by mutableStateOf("http://127.0.0.1:8899")
 
     private val qrSubscriptionServer = QrSubscriptionServer { name, url ->
-        runOnUiThread {
+        mainHandler.post {
             getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
                 .edit()
                 .putString("latest_name", name)
@@ -133,7 +137,7 @@ class TvMainActivity : ComponentActivity() {
             Thread({
                 val startedUrl = qrSubscriptionServer.start()
                 if (!startedUrl.isNullOrBlank()) {
-                    runOnUiThread { qrServerUrlState = startedUrl }
+                    mainHandler.post { qrServerUrlState = startedUrl }
                 }
             }, "BuluskyQrBoot").start()
         }, 1200L)
@@ -182,6 +186,7 @@ class TvMainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         qrSubscriptionServer.stop()
         super.onDestroy()
     }
@@ -204,10 +209,7 @@ class TvMainActivity : ComponentActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (!remoteControlHelper.shouldExitOnBack()) {
-                Toast.make
-
-
-Text(this, "再按一次返回键退出 Bulusky TV", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "再按一次返回键退出 Bulusky TV", Toast.LENGTH_SHORT).show()
                 return true
             }
         }
@@ -245,6 +247,7 @@ private fun TvLiveExperienceScreen(
     ) -> Unit
 ) {
     val context = LocalContext.current
+    val uiHandler = remember { Handler(Looper.getMainLooper()) }
     val prefs = remember { context.getSharedPreferences("bulusky_tv_state", Context.MODE_PRIVATE) }
     val playerAdapter = remember { adapterFactory {} }
     val capability = remember { playerAdapter.probeVideoCapability() }
@@ -361,7 +364,7 @@ private fun TvLiveExperienceScreen(
                     collected.addAll(parseM3uPlaylist(raw, sub.id))
                 }
             }
-            context.mainExecutor.execute {
+            uiHandler.post {
                 allChannels.clear()
                 allChannels.addAll(collected)
                 currentChannelIndex = 0
@@ -446,7 +449,10 @@ private fun TvLiveExperienceScreen(
                 addOrPushSubscription(name, url)
             }
         )
-        onDispose { playerAdapter.release() }
+        onDispose {
+            uiHandler.removeCallbacksAndMessages(null)
+            playerAdapter.release()
+        }
     }
 
     Box(
