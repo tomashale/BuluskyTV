@@ -25,14 +25,14 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  inspect-repo:
+  inspect-tv-sources:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Inspect Android & Repo Structure (Read-Only)
+      - name: Inspect TV & Core Sources for Batch 2 (Read-Only)
         shell: bash
         run: |
           python3 - <<'PYEOF'
@@ -41,71 +41,39 @@ jobs:
 
           root = Path.cwd()
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
-          ignore_dirs = {".git", ".gradle", ".idea", "build", "Pods", ".build", "DerivedData", "bin", "obj", "packages"}
-          secret_exts = {".p12", ".jks", ".keystore", ".pem", ".p8", ".cer", ".mobileprovision", ".env"}
 
-          lines = ["### Batch 0 仓库现状盘点报告（只读）", ""]
-          lines.append(f"- Ref: `{os.environ.get('GITHUB_REF', '')}`")
-          lines.append(f"- Commit: `{os.environ.get('GITHUB_SHA', '')[:12]}`")
+          targets = [
+              ("bulusky_android/app-tv/src/main/kotlin/com/bulusky/tv/tv/BuluskyApp.kt", 120),
+              ("bulusky_android/app-tv/src/main/res/values/startup_themes.xml", 80),
+              ("bulusky_android/app-tv/src/main/res/values/startup_colors.xml", 80),
+              ("bulusky_android/app-tv/src/main/kotlin/com/bulusky/tv/tv/TvMainActivity.kt", 220),
+              ("bulusky_android/app-tv/src/main/kotlin/com/bulusky/tv/tv/TvMediaCenterScreen.kt", 320),
+              ("bulusky_android/app-tv/src/main/kotlin/com/bulusky/tv/tv/QrSubscriptionServer.kt", 180),
+              ("bulusky_android/app-tv/src/main/kotlin/com/bulusky/tv/tv/TvRemoteControlHelper.kt", 150),
+              ("bulusky_android/core-player/src/main/kotlin/com/bulusky/tv/player/Media3PlayerAdapter.kt", 180),
+              ("bulusky_android/core-domain/src/main/kotlin/com/bulusky/tv/core/Models.kt", 160),
+          ]
 
-          wf_dir = root / ".github" / "workflows"
-          if wf_dir.is_dir():
-              wfs = sorted(p.name for p in wf_dir.glob("*.y*ml"))
-              lines.append("- Workflows: " + ", ".join(f"`{w}`" for w in wfs))
-
-          top_items = sorted(p.name + ("/" if p.is_dir() else "") for p in root.iterdir() if p.name != ".git")
-          lines.append("- Top-level: " + ", ".join(f"`{x}`" for x in top_items))
-          lines.append("")
-
-          android_dir = root / "bulusky_android"
-          if android_dir.is_dir():
-              files = []
-              for p in sorted(android_dir.rglob("*")):
-                  if any(part in ignore_dirs for part in p.parts):
-                      continue
-                  if p.is_file():
-                      if p.suffix.lower() in secret_exts or p.name == "local.properties":
-                          continue
-                      files.append(p.relative_to(root).as_posix())
-              lines.append(f"#### `bulusky_android/` 文件清单（共 {len(files)} 个）")
-              lines.append("```text")
-              lines.extend(files[:180])
-              if len(files) > 180:
-                  lines.append(f"... 省略其余 {len(files) - 180} 个文件")
+          lines = ["### Batch 2 所需 Android TV 核心源码盘点（只读）", ""]
+          for rel, max_lines in targets:
+              p = root / rel
+              if not p.is_file():
+                  lines.append(f"- 未找到 `{rel}`")
+                  continue
+              raw = p.read_text(encoding="utf-8", errors="replace").splitlines()
+              lines.append(f"#### `{rel}`（共 {len(raw)} 行）")
+              lines.append("```kotlin")
+              lines.extend(raw[:max_lines])
+              if len(raw) > max_lines:
+                  lines.append(f"// ... 截断，剩余 {len(raw) - max_lines} 行")
               lines.append("```")
               lines.append("")
 
-              key_candidates = [
-                  "bulusky_android/settings.gradle.kts",
-                  "bulusky_android/settings.gradle",
-                  "bulusky_android/build.gradle.kts",
-                  "bulusky_android/build.gradle",
-                  "bulusky_android/app-tv/build.gradle.kts",
-                  "bulusky_android/app-tv/build.gradle",
-                  "bulusky_android/app-tv/src/main/AndroidManifest.xml",
-                  "bulusky_android/app-mobile/build.gradle.kts",
-                  "bulusky_android/app-mobile/build.gradle",
-              ]
-              for rel in key_candidates:
-                  p = root / rel
-                  if not p.is_file():
-                      continue
-                  text_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-                  lines.append(f"#### `{rel}`")
-                  lines.append("```text")
-                  lines.extend(text_lines[:100])
-                  if len(text_lines) > 100:
-                      lines.append(f"... 截断，共 {len(text_lines)} 行")
-                  lines.append("```")
-                  lines.append("")
-          else:
-              lines.append("- 未找到 `bulusky_android/` 目录。")
-
           report = "\n".join(lines) + "\n"
-          print(report)
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as f:
                   f.write(report)
+          print(f"Inspected {len(targets)} files, total chars={len(report)}")
           PYEOF
 
   prepare-spec:
@@ -121,7 +89,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Sync V4.1 Unified Spec & Compute Release Metadata
+      - name: Install SVG Rasterizer for Crisp 640x360 TV Banner
+        shell: bash
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq librsvg2-bin fonts-dejavu-core || true
+
+      - name: Sync V4.1 Spec & Apply Batch 1 (Android TV Branding + minSdk 28)
         id: sync
         shell: bash
         env:
@@ -141,12 +115,18 @@ jobs:
           from pathlib import Path
 
           root = Path.cwd()
+          stage = []
 
-          def write_json(rel, data):
+          def write_text(rel, content):
               p = root / rel
               p.parent.mkdir(parents=True, exist_ok=True)
-              p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+              p.write_text(content, encoding="utf-8")
+              stage.append(rel)
 
+          def write_json(rel, data):
+              write_text(rel, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+          # 1. V4.1 统一规范文件
           write_json("shared/spec/design_tokens.json", {
               "spec_version": "4.1",
               "brand": {"name": "Bulusky TV", "theme_mode": "follow_system", "tv_default_theme": "dark"},
@@ -302,7 +282,6 @@ jobs:
               "subscription_format_contract.json",
               "ota_manifest_schema.json",
           ]
-          stage = ["shared/spec"]
           for mod in ("app-mobile", "app-tv"):
               src_main = root / "bulusky_android" / mod / "src" / "main"
               if src_main.is_dir():
@@ -312,15 +291,181 @@ jobs:
                       shutil.copy2(root / "shared" / "spec" / fn, dst / fn)
                   stage.append(dst.relative_to(root).as_posix())
 
+          # 2. Batch 1: 升级 app-tv 与 app-mobile 的 minSdk = 28、buildConfig 与动态版本号
+          for mod in ("app-tv", "app-mobile"):
+              gradle_rel = f"bulusky_android/{mod}/build.gradle.kts"
+              gp = root / gradle_rel
+              if gp.is_file():
+                  txt = gp.read_text(encoding="utf-8")
+                  txt = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 28", txt)
+                  if "buluskyVersionCode" not in txt:
+                      txt = txt.replace(
+                          'versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1',
+                          'versionCode = (project.findProperty("buluskyVersionCode") as? String)?.toIntOrNull() ?: System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1'
+                      )
+                  if "buluskyVersionName" not in txt:
+                      txt = txt.replace(
+                          'versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"',
+                          'versionName = (project.findProperty("buluskyVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"'
+                      )
+                  if "buildConfig = true" not in txt:
+                      txt = txt.replace(
+                          "buildFeatures { compose = true }",
+                          "buildFeatures {\n        compose = true\n        buildConfig = true\n    }"
+                      )
+                  gp.write_text(txt, encoding="utf-8")
+                  stage.append(gradle_rel)
+
+          # 3. Batch 1: 生成 Android TV 矢量自适应图标（API 28+ 清晰无锯齿）
+          ic_bg = '''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#0B0F1A"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#132238"
+                  android:pathData="M0,0 L108,0 L108,58 C78,44 36,48 0,68 Z" />
+              <path
+                  android:fillColor="#0F172A"
+                  android:fillAlpha="0.65"
+                  android:pathData="M0,74 C32,58 76,62 108,82 L108,108 L0,108 Z" />
+          </vector>
+          '''
+
+          ic_fg = '''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#111C30"
+                  android:strokeColor="#38BDF8"
+                  android:strokeWidth="2.8"
+                  android:pathData="M34,26 L74,26 C78.4,26 82,29.6 82,34 L82,74 C82,78.4 78.4,82 74,82 L34,82 C29.6,82 26,78.4 26,74 L26,34 C26,29.6 29.6,26 34,26 Z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:fillAlpha="0.09"
+                  android:pathData="M34,28 L74,28 C77.3,28 80,30.7 80,34 L80,47 C64,53 44,53 28,47 L28,34 C28,30.7 30.7,28 34,28 Z" />
+              <path
+                  android:fillColor="#38BDF8"
+                  android:pathData="M45,39.5 L45,68.5 L70,54 Z" />
+              <path
+                  android:fillColor="#E0F2FE"
+                  android:fillAlpha="0.7"
+                  android:pathData="M45,39.5 L70,54 L45,51.5 Z" />
+          </vector>
+          '''
+
+          adaptive_icon_xml = '''<?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          '''
+
+          def dedent_xml(s):
+              return "\n".join(line[10:] if line.startswith("          ") else line for line in s.splitlines()).strip() + "\n"
+
+          write_text("bulusky_android/app-tv/src/main/res/drawable/ic_launcher_background.xml", dedent_xml(ic_bg))
+          write_text("bulusky_android/app-tv/src/main/res/drawable/ic_launcher_foreground.xml", dedent_xml(ic_fg))
+          write_text("bulusky_android/app-tv/src/main/res/mipmap-anydpi-v26/ic_launcher.xml", dedent_xml(adaptive_icon_xml))
+          write_text("bulusky_android/app-tv/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml", dedent_xml(adaptive_icon_xml))
+
+          # 4. Batch 1: 生成高清无锯齿、文字无遮挡的 640x360 TV Banner (drawable-xhdpi/tv_banner.png)
+          banner_svg = '''<?xml version="1.0" encoding="UTF-8"?>
+          <svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+            <defs>
+              <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#080C14"/>
+                <stop offset="55%" stop-color="#111C30"/>
+                <stop offset="100%" stop-color="#0B1120"/>
+              </linearGradient>
+              <radialGradient id="glow" cx="24%" cy="50%" r="48%">
+                <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+                <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+              </radialGradient>
+              <linearGradient id="play" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#7DD3FC"/>
+                <stop offset="100%" stop-color="#0EA5E9"/>
+              </linearGradient>
+            </defs>
+            <rect width="640" height="360" fill="url(#bg)"/>
+            <rect width="640" height="360" fill="url(#glow)"/>
+            <rect x="64" y="108" width="144" height="144" rx="34" fill="#101B2E" stroke="#38BDF8" stroke-width="4.5"/>
+            <path d="M98,113 L174,113 C191,113 203,125 203,142 L203,168 C164,182 108,182 69,168 L69,142 C69,125 81,113 98,113 Z" fill="#FFFFFF" fill-opacity="0.08"/>
+            <polygon points="118,144 118,216 178,180" fill="url(#play)"/>
+            <text x="242" y="186" font-family="DejaVu Sans, sans-serif" font-size="52" font-weight="700" fill="#F8FAFC">Bulusky</text>
+            <rect x="486" y="142" width="76" height="48" rx="13" fill="#38BDF8"/>
+            <text x="524" y="175" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="27" font-weight="700" fill="#08101C">TV</text>
+            <text x="244" y="232" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="600" letter-spacing="4" fill="#94A3B8">CINEMA · 4K · LIVE</text>
+          </svg>
+          '''
+          banner_png_rel = "bulusky_android/app-tv/src/main/res/drawable-xhdpi/tv_banner.png"
+          if shutil.which("rsvg-convert"):
+              tmp_svg = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "bulusky_tv_banner.svg"
+              tmp_svg.write_text(dedent_xml(banner_svg), encoding="utf-8")
+              out_png = root / banner_png_rel
+              out_png.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run(["rsvg-convert", "-w", "640", "-h", "360", str(tmp_svg), "-o", str(out_png)], check=True)
+              stage.append(banner_png_rel)
+              print("Generated crisp 640x360 tv_banner.png via rsvg-convert")
+          else:
+              print("WARNING: rsvg-convert unavailable, kept existing tv_banner.png")
+
+          # 5. Batch 1: 修复 app-tv AndroidManifest.xml（图标、Banner、大写品牌名、标准语音搜索入口）
+          tv_manifest = '''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <uses-feature android:name="android.software.leanback" android:required="true" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+              <application
+                  android:allowBackup="true"
+                  android:banner="@drawable/tv_banner"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="Bulusky TV"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".TvMainActivity"
+                      android:exported="true"
+                      android:screenOrientation="landscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEARCH" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          '''
+          write_text("bulusky_android/app-tv/src/main/AndroidManifest.xml", dedent_xml(tv_manifest))
+
+          # 6. 提交 Batch 1 改动到 main
           ref_full = os.environ.get("GITHUB_REF_FULL", "")
           ref_sha = os.environ.get("GITHUB_SHA_VAL", "")
 
           if ref_full == "refs/heads/main":
               subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
               subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
-              subprocess.run(["git", "add"] + stage, check=True)
+              subprocess.run(["git", "add"] + sorted(set(stage)), check=True)
               if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
-                  subprocess.run(["git", "commit", "-m", "chore(spec): upgrade unified spec to V4.1"], check=True)
+                  subprocess.run(["git", "commit", "-m", "feat(tv-batch1): upgrade minSdk 28, vector icon, 640x360 banner and manifest"], check=True)
                   push_res = subprocess.run(["git", "push", "origin", "HEAD:main"])
                   if push_res.returncode == 0:
                       ref_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -468,7 +613,7 @@ jobs:
           ks_path = Path(os.environ["RUNNER_TEMP"]) / "bulusky-release.p12"
           ks_path.write_bytes(base64.b64decode("".join(ks_b64.split())))
 
-          log_summary("### Android 双端签名、体积与系统兼容性核验")
+          log_summary("### Android 双端签名、体积与系统兼容性核验（Batch 1）")
           try:
               for apk in apks:
                   base = apk.name.replace("-unsigned.apk", ".apk")
@@ -492,12 +637,10 @@ jobs:
                       info_parts.append("超过 TV 60MB 预算")
                   if aapt2:
                       badging = subprocess.run([aapt2, "dump", "badging", str(out_apk)], capture_output=True, text=True).stdout
-                      for prefix in ("sdkVersion:", "targetSdkVersion:", "package:"):
+                      for prefix in ("sdkVersion:", "targetSdkVersion:", "package:", "application-label:"):
                           for line in badging.splitlines():
                               if line.startswith(prefix):
                                   info_parts.append(line.strip())
-                                  if prefix == "sdkVersion:" and "'28'" not in line:
-                                      info_parts.append("待 Batch 1 升至 minSdk 28")
                                   break
                   digest = sha256_file(out_apk)
                   checksum_lines.append(f"{digest}  {out_apk.name}")
