@@ -26,11 +26,17 @@ jobs:
           java-version: '17'
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
       - name: Assemble Mobile & TV Release APKs
         run: |
-          chmod +x gradlew
-          ./gradlew :app-mobile:assembleRelease :app-tv:assembleRelease
+          if [ -f ./gradlew ]; then
+            chmod +x gradlew
+            ./gradlew :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon
+          else
+            gradle :app-mobile:assembleRelease :app-tv:assembleRelease --no-daemon
+          fi
 
       - name: Sign Release APKs
         env:
@@ -42,7 +48,7 @@ jobs:
           mkdir -p dist
           if [ -n "$KEYSTORE_BASE64" ]; then
             KS_PATH="$RUNNER_TEMP/bulusky-release.p12"
-            echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
+            echo "$KEYSTORE_BASE64" \vert{} tr -d '[:space:]' \vert{} base64 -d > "$KS_PATH"
             APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
             for APK in app-mobile/build/outputs/apk/release/*.apk app-tv/build/outputs/apk/release/*.apk; do
               [ -f "$APK" ] || continue
@@ -51,41 +57,4 @@ jobs:
               BASE="${BASE%.apk}"
               OUT="dist/BuluskyTV-${BASE}-${GITHUB_RUN_NUMBER:-0}-signed.apk"
               "$APKSIGNER" sign \
-                --ks-type PKCS12 \
-                --ks "$KS_PATH" \
-                --ks-key-alias "$KEY_ALIAS" \
-                --ks-pass "pass:$STORE_PASSWORD" \
-                --key-pass "pass:$KEY_PASSWORD" \
-                --out "$OUT" "$APK"
-              echo "✅ 已签名: $OUT"
-            done
-            rm -f "$KS_PATH"
-          else
-            echo "⚠️ 未配置 ANDROID_KEYSTORE_BASE64，保留未签名 APK 供归档"
-            for APK in app-mobile/build/outputs/apk/release/*.apk app-tv/build/outputs/apk/release/*.apk; do
-              [ -f "$APK" ] || continue
-              BASE=$(basename "$APK")
-              cp "$APK" "dist/$BASE"
-            done
-          fi
-
-      - name: Upload Release APKs
-        uses: actions/upload-artifact@v4
-        with:
-          name: bulusky-android-release-apks
-          path: |
-            bulusky_android/dist/*.apk
-            bulusky_android/app-mobile/build/outputs/apk/release/*.apk
-            bulusky_android/app-tv/build/outputs/apk/release/*.apk
-
-      - name: Publish to GitHub Releases
-        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          generate_release_notes: true
-          name: ${{ github.ref_name }}
-          make_latest: 'true'
-          overwrite_files: true
-          fail_on_unmatched_files: false
-          files: bulusky_android/dist/*.apk
+                --ks-type PKCS
