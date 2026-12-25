@@ -68,6 +68,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import com.bulusky.tv.core.BuluskyDesignTokens
+import com.bulusky.tv.core.HomeCacheStore
 import com.bulusky.tv.core.Platform
 import com.bulusky.tv.core.SmartPreloader
 import com.bulusky.tv.core.StartupOptimizer
@@ -594,13 +595,57 @@ private fun TvLiveExperienceScreen(
         return parsed to detectedEpgUrl
     }
 
-    fun reloadAllSubscriptions() {
+    val homeCache = remember(context) { HomeCacheStore(context) }
+
+    fun saveChannelsSnapshot(list: List<TvChannelItem>) {
+        runCatching {
+            val arr = JSONArray()
+            list.forEach { ch ->
+                arr.put(
+                    JSONObject()
+                        .put("id", ch.id)
+                        .put("name", ch.name)
+                        .put("group", ch.group)
+                        .put("url", ch.url)
+                        .put("tvgId", ch.tvgId)
+                )
+            }
+            homeCache.saveHomeMenuSnapshot(arr.toString())
+        }
+    }
+
+    fun restoreChannelsSnapshot(): List<TvChannelItem> {
+        val snapshot = homeCache.getHomeMenuSnapshot() ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(snapshot)
+            val restored = mutableListOf<TvChannelItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val url = obj.optString("url", "")
+                if (url.isNotBlank()) {
+                    restored.add(
+                        TvChannelItem(
+                            id = obj.optString("id", UUID.randomUUID().toString().take(8)),
+                            name = obj.optString("name", "未命名频道"),
+                            group = obj.optString("group", "全部频道"),
+                            url = url,
+                            tvgId = obj.optString("tvgId", "")
+                        )
+                    )
+                }
+            }
+            restored
+        }.getOrDefault(emptyList())
+    }
+
+    fun reloadAllSubscriptions(silent: Boolean = false) {
         val activeSubs = subscriptions.filter { it.enabled }
         if (activeSubs.isEmpty()) {
             allChannels.clear()
             currentChannelIndex = 0
             return
         }
+        val playingUrlBeforeRefresh = activeChannel?.url
         Thread({
             val collected = mutableListOf<TvChannelItem>()
             var foundEpg: String? = null
@@ -623,21 +668,40 @@ private fun TvLiveExperienceScreen(
                 }
             }
 
-            collected.forEach { ch ->
-                failoverAggregator.register(ch.tvgId.ifBlank { null }, ch.name, FailoverSource(url = ch.url))
+            if (collected.isNotEmpty()) {
+                saveChannelsSnapshot(collected)
+                collected.forEach { ch ->
+                    failoverAggregator.register(ch.tvgId.ifBlank { null }, ch.name, FailoverSource(url = ch.url))
+                }
             }
 
             uiHandler.post {
+                if (collected.isEmpty()) {
+                    if (allChannels.isNotEmpty()) {
+                        statusNotice = "网络异常，已保留本地缓存（${allChannels.size} 个频道）"
+                    } else {
+                        statusNotice = "未解析到可用频道，请检查网络或订阅源"
+                    }
+                    return@post
+                }
                 allChannels.clear()
                 allChannels.addAll(collected)
-                currentChannelIndex = 0
-                selectedCategory = "全部频道"
-                statusNotice = if (collected.isEmpty()) "未解析到可用频道" else "已加载 ${collected.size} 个频道"
+                val targetUrl = playingUrlBeforeRefresh ?: homeCache.getLastChannel()?.third
+                val matchedIdx = if (!targetUrl.isNullOrBlank()) {
+                    collected.indexOfFirst { it.url == targetUrl }
+                } else -1
+                if (!silent) {
+                    selectedCategory = "全部频道"
+                    currentChannelIndex = if (matchedIdx >= 0) matchedIdx else 0
+                } else if (matchedIdx >= 0) {
+                    currentChannelIndex = matchedIdx
+                }
+                statusNotice = if (silent) "已静默更新 ${collected.size} 个频道" else "已加载 ${collected.size} 个频道"
                 if (!foundEpg.isNullOrBlank() && foundEpg != epgUrl) {
                     epgUrl = foundEpg!!
                     prefs.edit().putString("pref_epg_url", epgUrl).apply()
                 }
-                if (collected.isNotEmpty() && epgProgramCount == 0) {
+                if (epgProgramCount == 0) {
                     refreshEpg(epgUrl, forceRefresh = false)
                 }
             }
@@ -736,14 +800,35 @@ private fun TvLiveExperienceScreen(
                 persistSubscriptions()
                 prefs.edit().putBoolean("default_sub_seeded_v1", true).apply()
             }
+            val cachedList = restoreChannelsSnapshot()
+            if (cachedList.isNotEmpty() && allChannels.isEmpty()) {
+                allChannels.addAll(cachedList)
+                cachedList.forEach { ch ->
+                    failoverAggregator.register(ch.tvgId.ifBlank { null }, ch.name, FailoverSource(url = ch.url))
+                }
+                val lastUrl = homeCache.getLastChannel()?.third
+                val lastIdx = if (!lastUrl.isNullOrBlank()) cachedList.indexOfFirst { it.url == lastUrl } else -1
+                currentChannelIndex = if (lastIdx >= 0) lastIdx else 0
+                statusNotice = "已秒开本地缓存（${cachedList.size} 个频道）"
+            }
             if (subscriptions.isNotEmpty()) {
-                reloadAllSubscriptions()
+                reloadAllSubscriptions(silent = cachedList.isNotEmpty())
+            }
+        }
+    }
+
+    LaunchedEffect(subscriptions.size) {
+        while (true) {
+            delay(30 * 60 * 1000L)
+            if (subscriptions.any { it.enabled } && homeCache.isHomeCacheExpired(30 * 60 * 1000L)) {
+                reloadAllSubscriptions(silent = true)
             }
         }
     }
 
     LaunchedEffect(activeChannel?.id, activeChannel?.url) {
         val ch = activeChannel ?: return@LaunchedEffect
+        homeCache.saveLastChannel(ch.id, ch.name, ch.url)
         recordWatchHistory(ch)
         playStreamDirect(ch.url, ch.name, ch.group, ch.tvgId)
     }

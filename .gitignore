@@ -1,1 +1,14 @@
-__pycache__/
+*.p12
+*.jks
+*.keystore
+local.properties
+.gradle/
+build/
+*/build/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+_*.ps1
+*.zip
+pending_patches/
