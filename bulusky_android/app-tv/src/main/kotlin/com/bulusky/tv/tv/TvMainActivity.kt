@@ -206,8 +206,12 @@ class TvMainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private var onHandleBackNavigation: (() -> Boolean)? = null
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (showSplashIntro) { showSplashIntro = false; return true }
+            if (onHandleBackNavigation?.invoke() == true) { return true }
             if (!remoteControlHelper.shouldExitOnBack()) {
                 Toast.makeText(this, "再按一次返回键退出 Bulusky TV", Toast.LENGTH_SHORT).show()
                 return true
@@ -261,6 +265,13 @@ private fun TvLiveExperienceScreen(
     var isFullscreenPreview by remember { mutableStateOf(false) }
     var currentChannelIndex by remember { mutableIntStateOf(0) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
+    var autoSkipIntroOutro by remember { mutableStateOf(prefs.getBoolean("pref_auto_skip_intro_outro", false)) }
+    var defaultResolution by remember { mutableStateOf(prefs.getString("pref_default_resolution", "自动") ?: "自动") }
+    var defaultPlaybackSpeed by remember { mutableFloatStateOf(prefs.getFloat("pref_default_speed", 1.0f)) }
+    var cacheSizeBytes by remember { mutableLongStateOf(CacheCleaner.getCacheSizeBytes(context)) }
+    var activeSettingsCategory by remember { mutableStateOf("PLAYBACK") }
+    var activeSettingsSubDetail by remember { mutableStateOf<String?>(null) }
+    var showSplashIntro by remember { mutableStateOf(true) }
 
     val subscriptions = remember { mutableStateListOf<TvSubscriptionItem>() }
     val allChannels = remember { mutableStateListOf<TvChannelItem>() }
@@ -433,6 +444,9 @@ private fun TvLiveExperienceScreen(
                 }
             },
             {
+            if (showSplashIntro) {
+                TvSplashIntroOverlay(onFinished = { showSplashIntro = false })
+            }
                 if (showQrSplitScreen) {
                     showQrSplitScreen = false
                 } else {
@@ -449,6 +463,19 @@ private fun TvLiveExperienceScreen(
                 addOrPushSubscription(name, url)
             }
         )
+        onHandleBackNavigation = {
+            when {
+                activeSettingsSubDetail != null -> { activeSettingsSubDetail = null; true }
+                showQrSplitScreen -> { showQrSplitScreen = false; true }
+                showAdvancedDiagnostics -> { showAdvancedDiagnostics = false; true }
+                isFullscreenPreview -> { isFullscreenPreview = false; true }
+                activeTab != TvTopTab.LIVE -> { activeTab = TvTopTab.LIVE; showOverlayBar = true; true }
+                showOverlayBar -> { showOverlayBar = false; true }
+                else -> false
+            }
+        }
+        }
+        playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
         onDispose {
             uiHandler.removeCallbacksAndMessages(null)
             playerAdapter.release()
@@ -565,6 +592,80 @@ private fun TvLiveExperienceScreen(
                         TvTopTab.SETTINGS -> {
                             TvCleanSettingsPanel(
                                 qrAccessUrl = qrAccessUrl,
+                                channelCount = allChannels.size,
+                                subscriptionCount = subscriptions.size,
+                                cacheSizeBytes = cacheSizeBytes,
+                                autoSkipIntroOutro = autoSkipIntroOutro,
+                                defaultResolution = defaultResolution,
+                                defaultPlaybackSpeed = defaultPlaybackSpeed,
+                                selectedCategory = activeSettingsCategory,
+                                activeSubDetail = activeSettingsSubDetail,
+                                onSelectCategory = {
+                                    activeSettingsCategory = it
+                                    activeSettingsSubDetail = null
+                                },
+                                onOpenSubDetail = { activeSettingsSubDetail = it },
+                                onCloseSubDetail = { activeSettingsSubDetail = null },
+                                onToggleAutoSkip = {
+                                    autoSkipIntroOutro = !autoSkipIntroOutro
+                                    prefs.edit().putBoolean("pref_auto_skip_intro_outro", autoSkipIntroOutro).apply()
+                                    playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                                    statusNotice = if (autoSkipIntroOutro) "已开启自动跳过片头片尾" else "已关闭自动跳过片头片尾"
+                                },
+                                onCycleResolution = {
+                                    val order = listOf("自动", "720P", "1080P", "4K")
+                                    val next = order[(order.indexOf(defaultResolution) + 1) % order.size]
+                                    defaultResolution = next
+                                    prefs.edit().putString("pref_default_resolution", next).apply()
+                                    playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                                    statusNotice = "默认清晰度已设为："
+                                },
+                                onCycleSpeed = {
+                                    val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                                    val idx = speeds.indexOfFirst { kotlin.math.abs(it - defaultPlaybackSpeed) < 0.05f }
+                                    val next = speeds[((if (idx >= 0) idx else 1) + 1) % speeds.size]
+                                    defaultPlaybackSpeed = next
+                                    prefs.edit().putFloat("pref_default_speed", next).apply()
+                                    playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                                    statusNotice = "默认倍速已设为：x"
+                                },
+                                onClearCacheAndHistory = {
+                                    Thread({
+                                        val res = CacheCleaner.clearAll(context)
+                                        val afterBytes = CacheCleaner.getCacheSizeBytes(context)
+                                        mainHandler.post {
+                                            prefs.edit().remove("latest_url").remove("latest_name").apply()
+                                            cacheSizeBytes = afterBytes
+                                            val freedMb = String.format(java.util.Locale.US, "%.1f", res.freedBytes / (1024.0 * 1024.0))
+                                            statusNotice = "已清理  个缓存文件（释放  MB）"
+                                            Toast.makeText(context, statusNotice, Toast.LENGTH_SHORT).show()
+                                        }
+                                    }, "BuluskyClearCache").start()
+                                },
+                                onReloadSubscriptions = {
+                                    reloadAllSubscriptions()
+                                    statusNotice = "正在刷新订阅列表..."
+                                },
+                                onRestartLanServer = {
+                                    Thread({
+                                        qrSubscriptionServer.stop()
+                                        val restartedUrl = qrSubscriptionServer.start()
+                                        if (!restartedUrl.isNullOrBlank()) {
+                                            mainHandler.post {
+                                                qrServerUrlState = restartedUrl
+                                                statusNotice = "推源服务已重启："
+                                                Toast.makeText(context, "推源服务已重启：", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }, "BuluskyQrRestart").start()
+                                },
+                                onOpenQrSplit = { showQrSplitScreen = true },
+                                onOpenDiagnostics = { showAdvancedDiagnostics = true }
+                            )
+                        }
+                                        }
+                                    }, "BuluskyQrRestart").start()
+                                },
                                 onOpenQrSplit = { showQrSplitScreen = true },
                                 onOpenDiagnostics = { showAdvancedDiagnostics = true }
                             )
@@ -952,33 +1053,200 @@ private fun TvQrSplitPushScreen(
 @Composable
 private fun TvCleanSettingsPanel(
     qrAccessUrl: String,
+    channelCount: Int,
+    subscriptionCount: Int,
+    cacheSizeBytes: Long,
+    autoSkipIntroOutro: Boolean,
+    defaultResolution: String,
+    defaultPlaybackSpeed: Float,
+    selectedCategory: String,
+    activeSubDetail: String?,
+    onSelectCategory: (String) -> Unit,
+    onOpenSubDetail: (String) -> Unit,
+    onCloseSubDetail: () -> Unit,
+    onToggleAutoSkip: () -> Unit,
+    onCycleResolution: () -> Unit,
+    onCycleSpeed: () -> Unit,
+    onClearCacheAndHistory: () -> Unit,
+    onReloadSubscriptions: () -> Unit,
+    onRestartLanServer: () -> Unit,
     onOpenQrSplit: () -> Unit,
     onOpenDiagnostics: () -> Unit
 ) {
+    val cacheMbText = String.format(java.util.Locale.US, "%.1f MB", cacheSizeBytes / (1024.0 * 1024.0))
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = TvBgSurface.copy(alpha = 0.95f),
+        color = TvBgSurface.copy(alpha = 0.96f),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier.padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+        Row(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp)
         ) {
+            Column(
+                modifier = Modifier.weight(0.32f),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("设置分类", color = TvTextPrimary, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                TvFocusChip(label = "播放与画质", selected = selectedCategory == "PLAYBACK", onClick = { onSelectCategory("PLAYBACK") })
+                TvFocusChip(label = "订阅与推源", selected = selectedCategory == "SOURCE", onClick = { onSelectCategory("SOURCE") })
+                TvFocusChip(label = "存储与诊断", selected = selectedCategory == "STORAGE", onClick = { onSelectCategory("STORAGE") })
+                TvFocusChip(label = "关于与说明", selected = selectedCategory == "ABOUT", onClick = { onSelectCategory("ABOUT") })
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = TvBgElevated.copy(alpha = 0.95f),
+                modifier = Modifier.weight(0.68f).fillMaxHeight()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (activeSubDetail != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(activeSubDetail, color = TvAccentCyan, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            TvFocusChip(label = "返回上一级", selected = true, onClick = onCloseSubDetail)
+                        }
+                        when (activeSubDetail) {
+                            "第三方片源说明" -> Text(
+                                "Bulusky TV 为跨平台音视频播放器框架，外部订阅与片源均由用户或第三方提供；请勿轻信片源中的广告、弹窗或外部链接。",
+                                color = TvTextSecondary,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            "开源许可证" -> Text(
+                                "MIT License - 本项目与相关组件按原样（AS IS）提供，不对可用性与稳定性作明示或暗示担保。",
+                                color = TvTextSecondary,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            else -> Text(
+                                "当前版本 v1.0.68。请通过 GitHub Actions / Releases 获取最新安装包并签名安装。",
+                                color = TvTextSecondary,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    } else {
+                        when (selectedCategory) {
+                            "SOURCE" -> {
+                                Text("订阅与局域网推源", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text("推源地址：（已导入  个订阅， 个频道）", color = TvTextSecondary)
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    TvFocusChip(label = "扫码推源分栏", selected = true, onClick = onOpenQrSplit)
+                                    TvFocusChip(label = "刷新订阅列表", selected = false, onClick = onReloadSubscriptions)
+                                    TvFocusChip(label = "重启推源服务", selected = false, onClick = onRestartLanServer)
+                                }
+                            }
+                            "STORAGE" -> {
+                                Text("存储与设备诊断", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text("当前缓存占用：", color = TvTextSecondary)
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    TvFocusChip(label = "清理缓存与历史状态", selected = true, onClick = onClearCacheAndHistory)
+                                    TvFocusChip(label = "高级与诊断", selected = false, onClick = onOpenDiagnostics)
+                                }
+                            }
+                            "ABOUT" -> {
+                                Text("关于 Bulusky TV（v1.0.68）", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    TvFocusChip(label = "在线更新说明", selected = true, onClick = { onOpenSubDetail("在线更新说明") })
+                                    TvFocusChip(label = "第三方片源说明", selected = false, onClick = { onOpenSubDetail("第三方片源说明") })
+                                    TvFocusChip(label = "开源许可证", selected = false, onClick = { onOpenSubDetail("开源许可证") })
+                                }
+                            }
+                            else -> {
+                                Text("播放与画质偏好", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "默认清晰度：  |  默认倍速：x  |  自动跳过片头片尾：",
+                                    color = TvTextSecondary
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    TvFocusChip(
+                                        label = "自动跳过片头片尾：",
+                                        selected = autoSkipIntroOutro,
+                                        onClick = onToggleAutoSkip
+                                    )
+                                    TvFocusChip(
+                                        label = "默认清晰度：",
+                                        selected = false,
+                                        onClick = onCycleResolution
+                                    )
+                                    TvFocusChip(
+                                        label = "默认倍速：x",
+                                        selected = false,
+                                        onClick = onCycleSpeed
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvSplashIntroOverlay(onFinished: () -> Unit) {
+    var badgeVisible by remember { mutableStateOf(false) }
+    var titleVisible by remember { mutableStateOf(false) }
+    var fadingOut by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        badgeVisible = true
+        kotlinx.coroutines.delay(350L)
+        titleVisible = true
+        kotlinx.coroutines.delay(950L)
+        fadingOut = true
+        kotlinx.coroutines.delay(300L)
+        onFinished()
+    }
+    val rootAlpha by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (fadingOut) 0f else 1f,
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 300),
+        label = "splashRootAlpha"
+    )
+    val titleAlpha by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (titleVisible) 1f else 0f,
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 550),
+        label = "splashTitleAlpha"
+    )
+    val badgeScale by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (badgeVisible) 1f else 0.85f,
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 350),
+        label = "splashBadgeScale"
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .alpha(rootAlpha)
+            .background(TvBgDark),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Surface(
+                shape = androidx.compose.foundation.shape.CircleShape,
+                color = TvAccentCyan.copy(alpha = 0.16f),
+                modifier = Modifier.size(84.dp).scale(badgeScale)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "TV",
+                        color = TvAccentCyan,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
             Text(
-                text = "电视设置",
-                color = TvTextPrimary,
-                style = MaterialTheme.typography.titleLarge,
+                text = "Bulusky TV",
+                color = TvTextPrimary.copy(alpha = titleAlpha.coerceIn(0f, 1f)),
+                style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold
             )
-            Text(
-                text = "局域网推源地址：$qrAccessUrl",
-                color = TvTextSecondary,
-                style = MaterialTheme.typography.bodyMedium
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                TvFocusChip(label = "扫码推源分栏", selected = true, onClick = onOpenQrSplit)
-                TvFocusChip(label = "高级与诊断", selected = false, onClick = onOpenDiagnostics)
-            }
         }
     }
 }

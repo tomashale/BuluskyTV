@@ -86,6 +86,9 @@ class Media3PlayerAdapter(
         .build()
 
     private var exoPlayer: ExoPlayer? = null
+    private var autoSkipIntroOutroEnabled: Boolean = false
+    private var preferredMaxResolution: String = "自动"
+    private var preferredPlaybackSpeed: Float = 1.0f
     var dolbyVisionMode: DolbyVisionMode = DolbyVisionMode.AUTO
 
     fun getOrCreatePlayer(): ExoPlayer {
@@ -255,5 +258,22 @@ class Media3PlayerAdapter(
         exoPlayer?.stop()
         exoPlayer?.release()
         exoPlayer = null
+    }
+
+    fun applyPlaybackPreferences(playbackSpeed: Float, maxResolution: String, autoSkipIntroOutro: Boolean) {
+        preferredPlaybackSpeed = playbackSpeed.coerceIn(0.5f, 2.5f)
+        preferredMaxResolution = maxResolution.ifBlank { "自动" }
+        autoSkipIntroOutroEnabled = autoSkipIntroOutro
+        exoPlayer?.let { player ->
+            player.setPlaybackSpeed(preferredPlaybackSpeed)
+            val builder = player.trackSelectionParameters.buildUpon()
+            when (preferredMaxResolution) {
+                "720P" -> builder.setMaxVideoSize(1280, 720)
+                "1080P" -> builder.setMaxVideoSize(1920, 1080)
+                "4K" -> builder.setMaxVideoSize(3840, 2160)
+                else -> builder.clearVideoSizeConstraints()
+            }
+            player.trackSelectionParameters = builder.build()
+        }
     }
 }
