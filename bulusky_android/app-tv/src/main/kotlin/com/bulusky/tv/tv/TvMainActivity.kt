@@ -42,6 +42,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.alpha
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -210,7 +214,6 @@ class TvMainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (showSplashIntro) { showSplashIntro = false; return true }
             if (onHandleBackNavigation?.invoke() == true) { return true }
             if (!remoteControlHelper.shouldExitOnBack()) {
                 Toast.makeText(this, "再按一次返回键退出 Bulusky TV", Toast.LENGTH_SHORT).show()
@@ -444,9 +447,6 @@ private fun TvLiveExperienceScreen(
                 }
             },
             {
-            if (showSplashIntro) {
-                TvSplashIntroOverlay(onFinished = { showSplashIntro = false })
-            }
                 if (showQrSplitScreen) {
                     showQrSplitScreen = false
                 } else {
@@ -473,7 +473,6 @@ private fun TvLiveExperienceScreen(
                 showOverlayBar -> { showOverlayBar = false; true }
                 else -> false
             }
-        }
         }
         playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
         onDispose {
@@ -657,14 +656,6 @@ private fun TvLiveExperienceScreen(
                                                 Toast.makeText(context, "推源服务已重启：", Toast.LENGTH_SHORT).show()
                                             }
                                         }
-                                    }, "BuluskyQrRestart").start()
-                                },
-                                onOpenQrSplit = { showQrSplitScreen = true },
-                                onOpenDiagnostics = { showAdvancedDiagnostics = true }
-                            )
-                        }
-                                        }
-                                    }, "BuluskyQrRestart").start()
                                 },
                                 onOpenQrSplit = { showQrSplitScreen = true },
                                 onOpenDiagnostics = { showAdvancedDiagnostics = true }
@@ -1220,7 +1211,7 @@ private fun TvSplashIntroOverlay(onFinished: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .alpha(rootAlpha)
-            .background(TvBgDark),
+            .background(TvBgPrimary),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -1337,4 +1328,5 @@ private fun buildQrMatrixBitmap(payload: String): Bitmap {
         }
     }
     return bmp
+}
 }
