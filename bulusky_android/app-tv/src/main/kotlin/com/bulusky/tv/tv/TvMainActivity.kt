@@ -181,6 +181,21 @@ class TvMainActivity : ComponentActivity() {
                                 onToggleChannelBar = barCb
                                 onOpenQrOrSettings = menuCb
                                 onPushSubscription = pushCb
+                            },
+                            registerBackHandler = { handler ->
+                                onHandleBackNavigation = handler
+                            },
+                            onRestartQrServer = { onResult ->
+                                Thread({
+                                    qrSubscriptionServer.stop()
+                                    val restartedUrl = qrSubscriptionServer.start()
+                                    if (!restartedUrl.isNullOrBlank()) {
+                                        mainHandler.post {
+                                            qrServerUrlState = restartedUrl
+                                            onResult(restartedUrl)
+                                        }
+                                    }
+                                }, "BuluskyQrRestart").start()
                             }
                         )
                     }
@@ -251,7 +266,9 @@ private fun TvLiveExperienceScreen(
         (() -> Unit),
         (() -> Unit),
         ((String, String) -> Unit)
-    ) -> Unit
+    ) -> Unit,
+    registerBackHandler: (() -> Boolean) -> Unit,
+    onRestartQrServer: ((String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val uiHandler = remember { Handler(Looper.getMainLooper()) }
@@ -463,7 +480,7 @@ private fun TvLiveExperienceScreen(
                 addOrPushSubscription(name, url)
             }
         )
-        onHandleBackNavigation = {
+        registerBackHandler {
             when {
                 activeSettingsSubDetail != null -> { activeSettingsSubDetail = null; true }
                 showQrSplitScreen -> { showQrSplitScreen = false; true }
@@ -617,7 +634,7 @@ private fun TvLiveExperienceScreen(
                                     defaultResolution = next
                                     prefs.edit().putString("pref_default_resolution", next).apply()
                                     playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
-                                    statusNotice = "默认清晰度已设为："
+                                    statusNotice = "默认清晰度已设为：$next"
                                 },
                                 onCycleSpeed = {
                                     val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -626,17 +643,17 @@ private fun TvLiveExperienceScreen(
                                     defaultPlaybackSpeed = next
                                     prefs.edit().putFloat("pref_default_speed", next).apply()
                                     playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
-                                    statusNotice = "默认倍速已设为：x"
+                                    statusNotice = "默认倍速已设为：${next}x"
                                 },
                                 onClearCacheAndHistory = {
                                     Thread({
                                         val res = CacheCleaner.clearAll(context)
                                         val afterBytes = CacheCleaner.getCacheSizeBytes(context)
-                                        mainHandler.post {
+                                        uiHandler.post {
                                             prefs.edit().remove("latest_url").remove("latest_name").apply()
                                             cacheSizeBytes = afterBytes
                                             val freedMb = String.format(java.util.Locale.US, "%.1f", res.freedBytes / (1024.0 * 1024.0))
-                                            statusNotice = "已清理  个缓存文件（释放  MB）"
+                                            statusNotice = "已清理缓存（释放 $freedMb MB）"
                                             Toast.makeText(context, statusNotice, Toast.LENGTH_SHORT).show()
                                         }
                                     }, "BuluskyClearCache").start()
@@ -646,16 +663,10 @@ private fun TvLiveExperienceScreen(
                                     statusNotice = "正在刷新订阅列表..."
                                 },
                                 onRestartLanServer = {
-                                    Thread({
-                                        qrSubscriptionServer.stop()
-                                        val restartedUrl = qrSubscriptionServer.start()
-                                        if (!restartedUrl.isNullOrBlank()) {
-                                            mainHandler.post {
-                                                qrServerUrlState = restartedUrl
-                                                statusNotice = "推源服务已重启："
-                                                Toast.makeText(context, "推源服务已重启：", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
+                                    onRestartQrServer { restartedUrl ->
+                                        statusNotice = "推源服务已重启：$restartedUrl"
+                                        Toast.makeText(context, "推源服务已重启：$restartedUrl", Toast.LENGTH_SHORT).show()
+                                    }
                                 },
                                 onOpenQrSplit = { showQrSplitScreen = true },
                                 onOpenDiagnostics = { showAdvancedDiagnostics = true }
@@ -1328,5 +1339,4 @@ private fun buildQrMatrixBitmap(payload: String): Bitmap {
         }
     }
     return bmp
-}
 }
