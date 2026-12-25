@@ -483,14 +483,19 @@ private fun TvLiveExperienceScreen(
             playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro, hdrPassthrough)
             playerAdapter.playChannel(
                 com.bulusky.tv.core.Channel(
-                    id = channelName.hashCode().toString()                     channelKey = "${subscriptionId.ifBlank { "default" }}_${channelName.hashCode()}"                     subscriptionId = "default"                     name = channelName                     streamUrl = clean                     tvgId = tvgId.ifBlank { null }
+                    id = channelName.hashCode().toString(),
+                    channelKey = "default_${channelName.hashCode()}",
+                    subscriptionId = "default",
+                    name = channelName,
+                    streamUrl = clean,
+                    tvgId = tvgId.ifBlank { null }
+                )
             )
             statusNotice = "正在播放：$channelName"
         }.onFailure { err ->
             statusNotice = "播放启动失败：${err.message ?: "未知错误"}"
         }
     }
-
     fun refreshEpg(targetUrl: String = epgUrl, forceRefresh: Boolean = true) {
         if (epgRefreshing || targetUrl.isBlank()) return
         epgRefreshing = true
@@ -1558,4 +1563,4 @@ private fun TvAdvancedDiagnosticsScreen(
         }
     }
 }
-))
+)
