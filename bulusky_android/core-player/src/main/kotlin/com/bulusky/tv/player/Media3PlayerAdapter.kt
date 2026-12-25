@@ -268,6 +268,7 @@ class Media3PlayerAdapter(
             player.setPlaybackSpeed(preferredPlaybackSpeed)
             val builder = player.trackSelectionParameters.buildUpon()
             when (preferredMaxResolution) {
+                "480P" -> builder.setMaxVideoSize(854, 480)
                 "720P" -> builder.setMaxVideoSize(1280, 720)
                 "1080P" -> builder.setMaxVideoSize(1920, 1080)
                 "4K" -> builder.setMaxVideoSize(3840, 2160)

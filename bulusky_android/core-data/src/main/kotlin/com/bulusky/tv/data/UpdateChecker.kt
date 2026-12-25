@@ -1,8 +1,12 @@
 package com.bulusky.tv.data
 
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class UpdateCheckResult(
     val hasUpdate: Boolean,
@@ -10,57 +14,84 @@ data class UpdateCheckResult(
     val latestVersion: String,
     val releaseNotes: String,
     val downloadUrl: String,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val expectedSha256: String? = null
 )
 
 object UpdateChecker {
+    private val mirrorPrefixes = listOf(
+        "https://ghfast.top/",
+        "https://gh-proxy.com/"
+    )
+
     fun checkLatestRelease(
         owner: String = "tomashale",
         repo: String = "BuluskyTV",
-        currentVersion: String
+        currentVersion: String,
+        preferredAbi: String = "",
+        preferTvApk: Boolean = true
     ): UpdateCheckResult {
         return try {
-            val apiUrl = "https://api.github.com/repos///releases/latest"
-            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "BuluskyTV-UpdateChecker")
+            val latestUrl = "https://api.github.com/repos/$owner/$repo/releases/latest"
+            val (code, body) = fetchJson(latestUrl)
+            val json: JSONObject? = when {
+                code in 200..299 && !body.isNullOrBlank() -> JSONObject(body)
+                else -> {
+                    val listUrl = "https://api.github.com/repos/$owner/$repo/releases?per_page=1"
+                    val (listCode, listBody) = fetchJson(listUrl)
+                    if (listCode in 200..299 && !listBody.isNullOrBlank()) {
+                        JSONArray(listBody).optJSONObject(0)
+                    } else {
+                        return UpdateCheckResult(
+                            hasUpdate = false,
+                            currentVersion = currentVersion,
+                            latestVersion = currentVersion,
+                            releaseNotes = "",
+                            downloadUrl = "",
+                            errorMessage = "检查更新失败（HTTP $code）"
+                        )
+                    }
+                }
             }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                conn.disconnect()
+
+            if (json == null) {
                 return UpdateCheckResult(
                     hasUpdate = false,
                     currentVersion = currentVersion,
                     latestVersion = currentVersion,
                     releaseNotes = "",
                     downloadUrl = "",
-                    errorMessage = "检查更新失败（HTTP ）"
+                    errorMessage = "未找到已发布的版本"
                 )
             }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            conn.disconnect()
 
-            val json = JSONObject(body)
             val latestTag = json.optString("tag_name", "").trim()
             val htmlUrl = json.optString("html_url", "").trim()
             val releaseNotes = json.optString("body", "").trim()
+            val shaMatch = Regex("(?i)sha256[:\\s]+([0-9a-f]{64})").find(releaseNotes)
+            val expectedSha = shaMatch?.groupValues?.getOrNull(1)?.lowercase()
 
-            var assetUrl = htmlUrl
+            val apkCandidates = mutableListOf<Pair<String, String>>()
             val assets = json.optJSONArray("assets")
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val item = assets.optJSONObject(i) ?: continue
                     val name = item.optString("name", "").lowercase()
                     val dl = item.optString("browser_download_url", "").trim()
-                    if (dl.isNotEmpty() && (name.endsWith(".apk") || name.endsWith(".ipa"))) {
-                        assetUrl = dl
-                        break
+                    if (dl.isNotEmpty() && name.endsWith(".apk")) {
+                        apkCandidates.add(name to dl)
                     }
                 }
             }
+
+            val abiLower = preferredAbi.lowercase()
+            val pickedUrl = apkCandidates.firstOrNull { (n, _) ->
+                (!preferTvApk || n.contains("tv")) && (abiLower.isNotEmpty() && n.contains(abiLower))
+            }?.second
+                ?: apkCandidates.firstOrNull { (n, _) -> !preferTvApk || n.contains("tv") }?.second
+                ?: apkCandidates.firstOrNull { (n, _) -> abiLower.isNotEmpty() && n.contains(abiLower) }?.second
+                ?: apkCandidates.firstOrNull()?.second
+                ?: htmlUrl
 
             val cleanCurrent = normalizeVersion(currentVersion)
             val cleanLatest = normalizeVersion(latestTag)
@@ -71,7 +102,8 @@ object UpdateChecker {
                 currentVersion = currentVersion,
                 latestVersion = if (latestTag.isNotEmpty()) latestTag else currentVersion,
                 releaseNotes = releaseNotes,
-                downloadUrl = assetUrl
+                downloadUrl = pickedUrl,
+                expectedSha256 = expectedSha
             )
         } catch (e: Exception) {
             UpdateCheckResult(
@@ -80,9 +112,124 @@ object UpdateChecker {
                 latestVersion = currentVersion,
                 releaseNotes = "",
                 downloadUrl = "",
-                errorMessage = e.message ?: "网络异常"
+                errorMessage = e.message ?: "网络异常，请检查网络连接"
             )
         }
+    }
+
+    fun downloadApk(
+        downloadUrl: String,
+        targetFile: File,
+        useMirror: Boolean = true,
+        expectedSha256: String? = null,
+        onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _, _ -> }
+    ): Result<File> {
+        if (downloadUrl.isBlank()) return Result.failure(IllegalArgumentException("下载地址为空"))
+        val urlsToTry = mutableListOf<String>()
+        if (useMirror && downloadUrl.startsWith("https://github.com/")) {
+            mirrorPrefixes.forEach { prefix -> urlsToTry.add(prefix + downloadUrl) }
+        }
+        urlsToTry.add(downloadUrl)
+
+        var lastError: Exception? = null
+        for (candidate in urlsToTry) {
+            try {
+                targetFile.parentFile?.mkdirs()
+                val tmpFile = File(targetFile.parentFile, targetFile.name + ".part")
+                if (tmpFile.exists()) tmpFile.delete()
+
+                val conn = openWithRedirects(candidate, connectMs = 12_000, readMs = 30_000)
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    lastError = IllegalStateException("HTTP $code")
+                    continue
+                }
+                val total = conn.contentLengthLong
+                val digest = MessageDigest.getInstance("SHA-256")
+                var downloaded = 0L
+                var lastReportedPct = -1
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                            downloaded += n
+                            val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
+                            if (pct != lastReportedPct) {
+                                lastReportedPct = pct
+                                onProgress(pct, downloaded, total)
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+
+                if (downloaded < 100 * 1024L) {
+                    tmpFile.delete()
+                    lastError = IllegalStateException("下载的安装包不完整")
+                    continue
+                }
+
+                if (!expectedSha256.isNullOrBlank()) {
+                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (!actual.equals(expectedSha256.trim(), ignoreCase = true)) {
+                        tmpFile.delete()
+                        lastError = IllegalStateException("SHA-256 校验失败")
+                        continue
+                    }
+                }
+
+                if (targetFile.exists()) targetFile.delete()
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                onProgress(100, downloaded, if (total > 0L) total else downloaded)
+                return Result.success(targetFile)
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        return Result.failure(lastError ?: IllegalStateException("下载更新失败"))
+    }
+
+    private fun fetchJson(apiUrl: String): Pair<Int, String?> {
+        val conn = openWithRedirects(apiUrl, connectMs = 10_000, readMs = 12_000)
+        val code = conn.responseCode
+        val body = if (code in 200..299) {
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } else null
+        conn.disconnect()
+        return code to body
+    }
+
+    private fun openWithRedirects(url: String, connectMs: Int, readMs: Int): HttpURLConnection {
+        var current = url
+        repeat(5) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = connectMs
+                readTimeout = readMs
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "BuluskyTV-UpdateChecker")
+            }
+            val code = conn.responseCode
+            if (code in 301..308) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IllegalStateException("重定向地址为空")
+                current = URL(URL(current), loc).toString()
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("重定向次数过多")
     }
 
     private fun normalizeVersion(raw: String): String =

@@ -1,4 +1,4 @@
-﻿package com.bulusky.tv.tv
+package com.bulusky.tv.tv
 
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
@@ -9,28 +9,31 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-/**
- * 轻量级局域网 HTTP 接收服务（零第三方依赖），用于手机扫码/浏览器向 Android TV 推送 M3U / Xtream 订阅链接。
- */
 class QrSubscriptionServer(
     private val port: Int = 8899,
-    private val onSubscriptionReceived: (name: String, url: String) -> Unit
+    private val onSubscriptionReceived: (name: String, url: String, replaceAll: Boolean) -> Unit
 ) {
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    @Volatile
+    private var clientExecutor: ExecutorService? = null
     private val running = AtomicBoolean(false)
-    private val clientExecutor = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "BuluskyQrClient").apply { isDaemon = true }
-    }
 
+    @Synchronized
     fun start(): String? {
         if (running.get() && serverSocket?.isClosed == false) {
             return currentUrl()
         }
         return runCatching {
+            val exec = Executors.newCachedThreadPool { runnable ->
+                Thread(runnable, "BuluskyQrClient").apply { isDaemon = true }
+            }
+            clientExecutor = exec
             val socket = ServerSocket().apply {
                 reuseAddress = true
                 bind(InetSocketAddress("0.0.0.0", port), 32)
@@ -42,8 +45,11 @@ class QrSubscriptionServer(
                     try {
                         val client = socket.accept()
                         client.soTimeout = 10_000
-                        clientExecutor.execute {
-                            handleClient(client)
+                        val activeExec = clientExecutor
+                        if (activeExec != null && !activeExec.isShutdown) {
+                            activeExec.execute { handleClient(client) }
+                        } else {
+                            runCatching { client.close() }
                         }
                     } catch (_: Exception) {
                         if (!running.get() || socket.isClosed) break
@@ -54,16 +60,18 @@ class QrSubscriptionServer(
         }.getOrNull()
     }
 
+    @Synchronized
     fun stop() {
         running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
-        clientExecutor.shutdownNow()
+        runCatching { clientExecutor?.shutdownNow() }
+        clientExecutor = null
     }
 
     fun currentUrl(): String {
         val ip = getLocalIpAddress() ?: "127.0.0.1"
-        return "http://$ip:$port"
+        return "http://$ip:$port/"
     }
 
     private fun handleClient(client: Socket) {
@@ -116,11 +124,13 @@ class QrSubscriptionServer(
                 val params = parseFormUrlEncoded(body)
                 val name = params["name"].orEmpty().trim().ifEmpty { "扫码订阅" }
                 val url = params["url"].orEmpty().trim()
+                val replaceAll = params["replace"] == "1" || params["replace"].equals("true", ignoreCase = true)
                 val html = if (url.isNotEmpty()) {
-                    onSubscriptionReceived(name, url)
-                    successHtml(name, url)
+                    onSubscriptionReceived(name, url, replaceAll)
+                    val actionLabel = if (replaceAll) "已替换并推送" else "推送成功"
+                    indexHtml("$actionLabel：$name，电视端正在刷新频道列表")
                 } else {
-                    indexHtml("订阅链接不能为空，请重新输入")
+                    indexHtml("请输入有效的 M3U / M3U8 / 订阅链接")
                 }
                 sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                 return
@@ -129,20 +139,6 @@ class QrSubscriptionServer(
             val html = indexHtml(null)
             sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
         }
-    }
-
-    private fun parseFormUrlEncoded(body: String): Map<String, String> {
-        if (body.isBlank()) return emptyMap()
-        val map = mutableMapOf<String, String>()
-        body.split("&").forEach { pair ->
-            val idx = pair.indexOf('=')
-            if (idx > 0) {
-                val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-                map[k] = v
-            }
-        }
-        return map
     }
 
     private fun sendRawResponse(
@@ -158,100 +154,90 @@ class QrSubscriptionServer(
             append("HTTP/1.1 $statusCode $statusText\r\n")
             append("Content-Type: $contentType\r\n")
             append("Content-Length: $declaredLength\r\n")
-            append("Cache-Control: no-store, no-cache, must-revalidate\r\n")
-            append("X-Content-Type-Options: nosniff\r\n")
-            append("Connection: close\r\n")
-            append("\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
         }
-        out.write(headers.toByteArray(Charsets.ISO_8859_1))
-        if (body.isNotEmpty()) {
-            out.write(body)
-        }
+        out.write(headers.toByteArray(Charsets.UTF_8))
+        if (body.isNotEmpty()) out.write(body)
         out.flush()
     }
 
+    private fun parseFormUrlEncoded(raw: String): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        if (raw.isBlank()) return map
+        raw.split("&").forEach { pair ->
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val k = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrDefault("")
+                val v = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrDefault("")
+                if (k.isNotEmpty()) map[k] = v
+            }
+        }
+        return map
+    }
+
+    private fun indexHtml(notice: String?): String {
+        val noticeHtml = if (!notice.isNullOrBlank()) {
+            """<div class="msg">${escapeHtml(notice)}</div>"""
+        } else ""
+        return """
+            <!doctype html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1" />
+              <title>Bulusky TV 手机管理</title>
+              <style>
+                body{margin:0;padding:24px;background:#141820;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+                .card{max-width:520px;margin:0 auto;background:#232833;border-radius:16px;padding:22px;border:1px solid rgba(255,255,255,.12)}
+                h1{margin:0 0 8px;font-size:20px;color:#6ee7b7}
+                p{margin:0 0 18px;font-size:14px;color:#cbd5e1}
+                label{display:block;font-size:13px;margin:12px 0 6px;color:#94a3b8}
+                input,textarea{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #3b4456;background:#151922;color:#fff;font-size:15px}
+                button{margin-top:16px;width:100%;padding:13px;border:0;border-radius:999px;background:#6ee7b7;color:#0f172a;font-weight:700;font-size:16px}
+                .msg{margin-bottom:14px;padding:12px;border-radius:10px;background:rgba(110,231,183,.15);border:1px solid #6ee7b7;color:#a7f3d0;font-size:14px}
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <h1>Bulusky TV 手机推送订阅</h1>
+                <p>输入直播源 M3U / M3U8 / Xtream 地址，提交后将立即同步到电视端。</p>
+                $noticeHtml
+                <form method="POST" action="/submit">
+                  <label>线路名称</label>
+                  <input name="name" placeholder="例如：央视频道 / 家庭直播源" />
+                  <label>订阅链接（URL）</label>
+                  <textarea name="url" rows="3" required placeholder="https://example.com/playlist.m3u"></textarea>
+                  <label style="display:flex;align-items:center;gap:8px;margin-top:12px;color:#e2e8f0;font-size:14px"><input type="checkbox" name="replace" value="1" style="width:18px;height:18px;margin:0" />替换现有全部订阅源（不勾选则为新增）</label>
+                  <button type="submit">立即推送到电视</button>
+                </form>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
+    private fun escapeHtml(text: String): String =
+        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
     private fun getLocalIpAddress(): String? {
         return runCatching {
-            val candidates = mutableListOf<String>()
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
-            while (interfaces.hasMoreElements()) {
-                val iface = interfaces.nextElement()
-                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        val ip = addr.hostAddress ?: continue
-                        if (!ip.startsWith("169.254.") && !ip.startsWith("127.")) {
-                            candidates.add(ip)
-                        }
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            var fallback: String? = null
+            for (nif in interfaces) {
+                if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+                val n = nif.name.lowercase()
+                if (n.startsWith("tun") || n.startsWith("tap") || n.startsWith("docker") || n.startsWith("dummy")) continue
+                val addrs = nif.inetAddresses?.toList().orEmpty()
+                for (addr in addrs) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val host = addr.hostAddress ?: continue
+                        if (addr.isSiteLocalAddress) return@runCatching host
+                        if (fallback == null) fallback = host
                     }
                 }
             }
-            candidates.firstOrNull { it.startsWith("192.168.") }
-                ?: candidates.firstOrNull { it.startsWith("10.") }
-                ?: candidates.firstOrNull { isPrivate172(it) }
-                ?: candidates.firstOrNull()
+            fallback
         }.getOrNull()
     }
-
-    private fun isPrivate172(ip: String): Boolean {
-        val parts = ip.split(".")
-        if (parts.size != 4 || parts[0] != "172") return false
-        val second = parts[1].toIntOrNull() ?: return false
-        return second in 16..31
-    }
-
-    private fun escapeHtml(text: String): String = text
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-
-    private fun indexHtml(error: String?): String {
-        val errBlock = if (error != null) {
-            "<p style='color:#f87171;font-size:14px;margin:10px 0 0;'>${escapeHtml(error)}</p>"
-        } else {
-            ""
-        }
-        return """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bulusky TV 扫码推送订阅</title>
-<style>
-  body { background:#0f172a; color:#f8fafc; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; padding:24px; margin:0; }
-  .card { background:#1e293b; border-radius:14px; padding:20px; max-width:460px; margin:0 auto; box-shadow:0 12px 30px rgba(0,0,0,.35); }
-  h2 { margin-top:0; font-size:20px; color:#38bdf8; }
-  label { display:block; margin-top:14px; font-size:14px; color:#cbd5e1; }
-  input, textarea { width:100%; box-sizing:border-box; margin-top:6px; padding:12px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:#fff; font-size:15px; }
-  button { width:100%; margin-top:20px; padding:14px; border:none; border-radius:10px; background:#0ea5e9; color:#fff; font-size:16px; font-weight:600; cursor:pointer; }
-</style>
-</head>
-<body>
-  <div class="card">
-    <h2>Bulusky TV 推送订阅</h2>
-    $errBlock
-    <form method="POST" action="/submit">
-      <label>订阅名称（可选）</label>
-      <input name="name" placeholder="例如：家庭直播源" />
-      <label>M3U / Xtream / WebDAV 链接</label>
-      <textarea name="url" rows="4" placeholder="粘贴 http:// 或 https:// 订阅地址" required></textarea>
-      <button type="submit">推送到电视</button>
-    </form>
-  </div>
-</body>
-</html>"""
-    }
-
-    private fun successHtml(name: String, url: String): String = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>推送成功</title></head>
-<body style="background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;padding:40px;text-align:center;">
-  <h2 style="color:#4ade80;">已推送到 Bulusky TV</h2>
-  <p style="color:#cbd5e1;word-break:break-all;">名称：${escapeHtml(name)}<br/>地址：${escapeHtml(url)}</p>
-  <a href="/" style="color:#38bdf8;display:inline-block;margin-top:20px;">继续推送其他订阅</a>
-</body>
-</html>"""
 }

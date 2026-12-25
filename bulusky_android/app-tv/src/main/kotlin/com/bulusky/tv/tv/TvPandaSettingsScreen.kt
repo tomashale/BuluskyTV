@@ -1,0 +1,1091 @@
+package com.bulusky.tv.tv
+
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import com.bulusky.tv.data.UpdateCheckResult
+import com.bulusky.tv.data.UpdateChecker
+
+private val PandaBgTop = Color(0xFF151922)
+private val PandaBgBottom = Color(0xFF1E2430)
+private val PandaRowBg = Color(0xFF2B313D)
+private val PandaRowBgFocused = Color(0xFF363E4D)
+private val PandaMint = Color(0xFF6EE7B7)
+private val PandaMintBorder = Color(0xFF7CF5C7)
+private val PandaDanger = Color(0xFFF28B82)
+private val PandaTextMain = Color(0xFFF3F6FA)
+private val PandaTextSub = Color(0xFFAEB7C6)
+private val PandaDivider = Color(0x26FFFFFF)
+
+data class PandaSourceEntry(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean,
+    val isVod: Boolean = false
+)
+
+data class PandaSettingsState(
+    val appVersion: String,
+    val fontScaleIndex: Int,
+    val startupSound: Boolean,
+    val autoPlayNext: Boolean,
+    val autoSkipIntroOutro: Boolean,
+    val defaultResolution: String,
+    val defaultPlaybackSpeed: Float,
+    val hdrPassthrough: Boolean,
+    val autoFailover: Boolean,
+    val pinLockEnabled: Boolean,
+    val useUpdateMirror: Boolean,
+    val epgSummary: String,
+    val watchHistoryCount: Int,
+    val searchHistoryCount: Int,
+    val cacheSizeBytes: Long,
+    val subscriptionCount: Int,
+    val channelCount: Int
+)
+
+private enum class PandaSubPage {
+    MAIN,
+    SOURCES_SPLIT,
+    OPEN_SOURCE_LICENSE,
+    THIRD_PARTY_NOTICE
+}
+
+private enum class PandaUpdatePhase {
+    IDLE,
+    CHECKING,
+    UP_TO_DATE,
+    FOUND,
+    DOWNLOADING,
+    ERROR
+}
+
+@Composable
+fun TvPandaSettingsScreen(
+    state: PandaSettingsState,
+    qrAccessUrl: String,
+    sources: List<PandaSourceEntry>,
+    onBack: () -> Unit,
+    onToggleSource: (String) -> Unit,
+    onDeleteSource: (String) -> Unit,
+    onRestartLanServer: () -> Unit,
+    onChangeFontScale: (Int) -> Unit,
+    onToggleStartupSound: () -> Unit,
+    onToggleAutoPlayNext: () -> Unit,
+    onToggleAutoSkipIntroOutro: () -> Unit,
+    onCycleResolution: (Int) -> Unit,
+    onCyclePlaybackSpeed: (Int) -> Unit,
+    onToggleHdrPassthrough: () -> Unit,
+    onToggleAutoFailover: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
+    onRequestTogglePinLock: () -> Unit,
+    onRequestChangePin: () -> Unit,
+    onRefreshEpg: () -> Unit,
+    onClearWatchHistory: () -> Unit,
+    onClearSearchHistory: () -> Unit,
+    onClearCache: () -> Unit,
+    onToggleUpdateMirror: () -> Unit
+) {
+    val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    var subPage by remember { mutableStateOf(PandaSubPage.MAIN) }
+    var updatePhase by remember { mutableStateOf(PandaUpdatePhase.IDLE) }
+    var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
+    var downloadProgress by remember { mutableIntStateOf(0) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+
+    fun triggerCheckUpdate() {
+        if (updatePhase == PandaUpdatePhase.CHECKING || updatePhase == PandaUpdatePhase.DOWNLOADING) return
+        updatePhase = PandaUpdatePhase.CHECKING
+        Thread({
+            val res = UpdateChecker.checkLatestRelease(
+                owner = "tomashale",
+                repo = "BuluskyTV",
+                currentVersion = state.appVersion,
+                preferredAbi = TvOtaInstaller.getPreferredAbi(),
+                preferTvApk = true
+            )
+            mainHandler.post {
+                updateResult = res
+                when {
+                    !res.errorMessage.isNullOrBlank() -> {
+                        updatePhase = PandaUpdatePhase.ERROR
+                        Toast.makeText(context, res.errorMessage, Toast.LENGTH_LONG).show()
+                    }
+                    res.hasUpdate -> {
+                        updatePhase = PandaUpdatePhase.FOUND
+                        showUpdateDialog = true
+                    }
+                    else -> {
+                        updatePhase = PandaUpdatePhase.UP_TO_DATE
+                        Toast.makeText(context, "当前已是最新版本 (${state.appVersion})", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }, "BuluskyCheckUpdate").start()
+    }
+
+    fun triggerDownloadAndInstall(res: UpdateCheckResult) {
+        showUpdateDialog = false
+        if (res.downloadUrl.isBlank()) {
+            Toast.makeText(context, "当前版本未附带可下载的 APK 文件", Toast.LENGTH_LONG).show()
+            return
+        }
+        updatePhase = PandaUpdatePhase.DOWNLOADING
+        downloadProgress = 0
+        Thread({
+            val target = TvOtaInstaller.getOtaTargetFile(context, res.latestVersion)
+            val result = UpdateChecker.downloadApk(
+                downloadUrl = res.downloadUrl,
+                targetFile = target,
+                useMirror = state.useUpdateMirror,
+                expectedSha256 = res.expectedSha256,
+                onProgress = { pct, _, _ ->
+                    mainHandler.post { downloadProgress = pct }
+                }
+            )
+            mainHandler.post {
+                result.onSuccess { file ->
+                    updatePhase = PandaUpdatePhase.FOUND
+                    val installRes = TvOtaInstaller.installApk(context, file)
+                    installRes.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "无法拉起系统安装器", Toast.LENGTH_LONG).show()
+                    }
+                }.onFailure { err ->
+                    updatePhase = PandaUpdatePhase.ERROR
+                    Toast.makeText(context, "下载失败：${err.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "BuluskyDownloadApk").start()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(PandaBgTop, PandaBgBottom)))
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.key == Key.Back) {
+                    if (showUpdateDialog) {
+                        showUpdateDialog = false
+                        true
+                    } else if (subPage != PandaSubPage.MAIN) {
+                        subPage = PandaSubPage.MAIN
+                        true
+                    } else {
+                        onBack()
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+    ) {
+        when (subPage) {
+            PandaSubPage.SOURCES_SPLIT -> {
+                TvPandaSourcesSplitScreen(
+                    qrAccessUrl = qrAccessUrl,
+                    sources = sources,
+                    onToggleSource = onToggleSource,
+                    onDeleteSource = onDeleteSource,
+                    onRestartLanServer = onRestartLanServer,
+                    onBack = { subPage = PandaSubPage.MAIN }
+                )
+            }
+            PandaSubPage.OPEN_SOURCE_LICENSE -> {
+                TvPandaLongTextScreen(
+                    title = "开源许可证",
+                    content = OPEN_SOURCE_LICENSE_TEXT,
+                    onBack = { subPage = PandaSubPage.MAIN }
+                )
+            }
+            PandaSubPage.THIRD_PARTY_NOTICE -> {
+                TvPandaLongTextScreen(
+                    title = "第三方片源说明",
+                    content = THIRD_PARTY_NOTICE_TEXT,
+                    onBack = { subPage = PandaSubPage.MAIN }
+                )
+            }
+            PandaSubPage.MAIN -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 48.dp, vertical = 28.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "设置",
+                            color = PandaTextMain,
+                            fontSize = 30.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        PandaPillButton(
+                            label = "← 返回",
+                            highlighted = false,
+                            onClick = onBack
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 36.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        item { PandaSectionHeader("线路与账号") }
+                        item {
+                            PandaActionRow(
+                                title = "线路与直播",
+                                rightText = "管理（${state.subscriptionCount}源 / ${state.channelCount}台）",
+                                onClick = { subPage = PandaSubPage.SOURCES_SPLIT }
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "EPG 电子节目单",
+                                rightText = state.epgSummary,
+                                onClick = onRefreshEpg
+                            )
+                        }
+
+                        item { PandaSectionHeader("显示与声音") }
+                        item {
+                            PandaFontSizeRow(
+                                selectedIndex = state.fontScaleIndex,
+                                onChange = onChangeFontScale
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "启动音效",
+                                checked = state.startupSound,
+                                onToggle = onToggleStartupSound
+                            )
+                        }
+
+                        item { PandaSectionHeader("播放") }
+                        item {
+                            PandaToggleRow(
+                                title = "自动播放下一集",
+                                checked = state.autoPlayNext,
+                                onToggle = onToggleAutoPlayNext
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "自动跳过片头片尾",
+                                checked = state.autoSkipIntroOutro,
+                                onToggle = onToggleAutoSkipIntroOutro
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "默认清晰度",
+                                rightText = state.defaultResolution,
+                                onClick = { onCycleResolution(1) },
+                                onLeft = { onCycleResolution(-1) },
+                                onRight = { onCycleResolution(1) }
+                            )
+                        }
+                        item {
+                            val speedLabel = "${String.format(java.util.Locale.US, "%.2f", state.defaultPlaybackSpeed).trimEnd('0').trimEnd('.').let { if (!it.contains(".")) "$it.0" else it }}×"
+                            PandaActionRow(
+                                title = "默认倍速",
+                                rightText = speedLabel,
+                                onClick = { onCyclePlaybackSpeed(1) },
+                                onLeft = { onCyclePlaybackSpeed(-1) },
+                                onRight = { onCyclePlaybackSpeed(1) }
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "HDR / 杜比视界直通",
+                                checked = state.hdrPassthrough,
+                                onToggle = onToggleHdrPassthrough
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "多源失效自动切换",
+                                checked = state.autoFailover,
+                                onToggle = onToggleAutoFailover
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "AI 播放与解码诊断",
+                                rightText = "查看",
+                                onClick = onOpenDiagnostics
+                            )
+                        }
+
+                        item { PandaSectionHeader("安全与隐私") }
+                        item {
+                            PandaToggleRow(
+                                title = "分类密码锁（海外 / 成人频道保护）",
+                                checked = state.pinLockEnabled,
+                                onToggle = onRequestTogglePinLock
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "设置 / 修改访问密码",
+                                rightText = if (state.pinLockEnabled) "已设密码" else "未设置",
+                                onClick = onRequestChangePin
+                            )
+                        }
+
+                        item { PandaSectionHeader("数据") }
+                        item {
+                            PandaActionRow(
+                                title = "清空观看历史",
+                                rightText = if (state.watchHistoryCount > 0) "清空（${state.watchHistoryCount}）" else "清空",
+                                isDanger = true,
+                                onClick = onClearWatchHistory
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "清空搜索记录",
+                                rightText = if (state.searchHistoryCount > 0) "清空（${state.searchHistoryCount}）" else "清空",
+                                isDanger = true,
+                                onClick = onClearSearchHistory
+                            )
+                        }
+                        item {
+                            val cacheMb = String.format(java.util.Locale.US, "%.1f MB", state.cacheSizeBytes / (1024.0 * 1024.0))
+                            PandaActionRow(
+                                title = "清理应用缓存（$cacheMb）",
+                                rightText = "清空",
+                                isDanger = true,
+                                onClick = onClearCache
+                            )
+                        }
+
+                        item { PandaSectionHeader("关于") }
+                        item {
+                            val updateRight = when (updatePhase) {
+                                PandaUpdatePhase.IDLE -> "检查更新"
+                                PandaUpdatePhase.CHECKING -> "正在检查更新…"
+                                PandaUpdatePhase.UP_TO_DATE -> "已是最新版本"
+                                PandaUpdatePhase.FOUND -> "发现新版本 ${updateResult?.latestVersion.orEmpty()}"
+                                PandaUpdatePhase.DOWNLOADING -> if (downloadProgress > 0) "正在下载更新… $downloadProgress%" else "正在下载更新…"
+                                PandaUpdatePhase.ERROR -> "检查失败，点击重试"
+                            }
+                            PandaActionRow(
+                                title = "版本 ${state.appVersion}",
+                                rightText = updateRight,
+                                rightHighlightMint = updatePhase == PandaUpdatePhase.FOUND || updatePhase == PandaUpdatePhase.DOWNLOADING,
+                                onClick = {
+                                    if (updatePhase == PandaUpdatePhase.FOUND && updateResult != null) {
+                                        showUpdateDialog = true
+                                    } else {
+                                        triggerCheckUpdate()
+                                    }
+                                }
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "更新下载镜像加速",
+                                checked = state.useUpdateMirror,
+                                onToggle = onToggleUpdateMirror
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "开源许可证",
+                                rightText = "查看",
+                                onClick = { subPage = PandaSubPage.OPEN_SOURCE_LICENSE }
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "第三方片源说明",
+                                rightText = "查看",
+                                onClick = { subPage = PandaSubPage.THIRD_PARTY_NOTICE }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showUpdateDialog && updateResult != null) {
+        val res = updateResult!!
+        PandaUpdateConfirmDialog(
+            latestVersion = res.latestVersion,
+            releaseNotes = res.releaseNotes,
+            onCancel = { showUpdateDialog = false },
+            onDownload = { triggerDownloadAndInstall(res) }
+        )
+    }
+}
+
+@Composable
+fun TvPandaSourcesSplitScreen(
+    qrAccessUrl: String,
+    sources: List<PandaSourceEntry>,
+    onToggleSource: (String) -> Unit,
+    onDeleteSource: (String) -> Unit,
+    onRestartLanServer: () -> Unit,
+    onBack: () -> Unit
+) {
+    val qrBitmap = remember(qrAccessUrl) { generateRealQrBitmap(qrAccessUrl, 512) }
+    val vodSources = sources.filter { it.isVod }
+    val liveSources = sources.filter { !it.isVod }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(PandaBgTop, PandaBgBottom)))
+            .padding(horizontal = 48.dp, vertical = 28.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "线路与直播",
+                color = PandaTextMain,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold
+            )
+            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(PandaDivider))
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(28.dp)
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.58f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                item {
+                    Text(
+                        text = "点播线路",
+                        color = PandaTextMain,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(PandaDivider))
+                }
+                if (vodSources.isEmpty()) {
+                    item {
+                        SourceSplitRow(
+                            name = "默认聚合点播线路",
+                            enabled = true,
+                            onToggle = {},
+                            onDelete = null
+                        )
+                    }
+                } else {
+                    items(vodSources, key = { "vod_${it.id}" }) { item ->
+                        SourceSplitRow(
+                            name = item.name,
+                            enabled = item.enabled,
+                            onToggle = { onToggleSource(item.id) },
+                            onDelete = { onDeleteSource(item.id) }
+                        )
+                    }
+                }
+
+                item {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "直播源",
+                        color = PandaTextMain,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(PandaDivider))
+                }
+                if (liveSources.isEmpty()) {
+                    item {
+                        Text(
+                            text = "暂无直播源，请使用右侧手机扫码推送 M3U 链接",
+                            color = PandaTextSub,
+                            fontSize = 15.sp,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    }
+                } else {
+                    items(liveSources, key = { "live_${it.id}" }) { item ->
+                        SourceSplitRow(
+                            name = item.name,
+                            enabled = item.enabled,
+                            onToggle = { onToggleSource(item.id) },
+                            onDelete = { onDeleteSource(item.id) }
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight()
+                    .background(PandaDivider)
+            )
+
+            Column(
+                modifier = Modifier
+                    .weight(0.42f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Top
+            ) {
+                Text(
+                    text = "手机管理",
+                    color = PandaTextMain,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(20.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.White,
+                    modifier = Modifier.size(240.dp)
+                ) {
+                    Image(
+                        bitmap = qrBitmap.asImageBitmap(),
+                        contentDescription = "扫码推送订阅二维码",
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(14.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = qrAccessUrl,
+                    color = PandaMint,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "同一网络下扫码添加、推送或管理线路与直播源。配对后可直接打开此地址。",
+                    color = PandaTextSub,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 20.sp
+                )
+                Spacer(modifier = Modifier.height(18.dp))
+                PandaPillButton(
+                    label = "重新配对",
+                    highlighted = false,
+                    onClick = onRestartLanServer
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceSplitRow(
+    name: String,
+    enabled: Boolean,
+    onToggle: () -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = name,
+            color = PandaTextMain,
+            fontSize = 17.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            PandaPillButton(
+                label = if (enabled) "使用中" else "停用",
+                highlighted = enabled,
+                onClick = onToggle
+            )
+            if (onDelete != null) {
+                PandaPillButton(
+                    label = "删除",
+                    highlighted = false,
+                    isDanger = true,
+                    onClick = onDelete
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvPandaLongTextScreen(
+    title: String,
+    content: String,
+    onBack: () -> Unit
+) {
+    val scrollState = rememberScrollState()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 48.dp, vertical = 28.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = PandaTextMain,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold
+            )
+            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+        }
+        Spacer(modifier = Modifier.height(18.dp))
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = PandaRowBg.copy(alpha = 0.86f),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(28.dp)
+            ) {
+                Text(
+                    text = content,
+                    color = PandaTextMain.copy(alpha = 0.92f),
+                    fontSize = 16.sp,
+                    lineHeight = 26.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PandaSectionHeader(title: String) {
+    Text(
+        text = title,
+        color = PandaMint,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 12.dp, bottom = 2.dp, start = 4.dp)
+    )
+}
+
+@Composable
+private fun PandaActionRow(
+    title: String,
+    rightText: String,
+    isDanger: Boolean = false,
+    rightHighlightMint: Boolean = false,
+    onClick: () -> Unit,
+    onLeft: (() -> Unit)? = null,
+    onRight: (() -> Unit)? = null
+) {
+    var focused by remember { mutableStateOf(false) }
+    val borderColor = when {
+        focused && isDanger -> PandaDanger
+        focused -> PandaMintBorder
+        else -> Color.White.copy(alpha = 0.06f)
+    }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (focused) PandaRowBgFocused else PandaRowBg.copy(alpha = 0.86f),
+        border = BorderStroke(if (focused) 2.5.dp else 1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(62.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                        Key.DirectionLeft -> if (onLeft != null) { onLeft(); true } else false
+                        Key.DirectionRight -> if (onRight != null) { onRight(); true } else false
+                        else -> false
+                    }
+                } else false
+            }
+            .focusable()
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = PandaTextMain,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(16.dp))
+            Text(
+                text = rightText,
+                color = when {
+                    isDanger -> PandaDanger
+                    rightHighlightMint -> PandaMint
+                    else -> PandaTextMain.copy(alpha = 0.88f)
+                },
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
+private fun PandaToggleRow(
+    title: String,
+    checked: Boolean,
+    onToggle: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (focused) PandaRowBgFocused else PandaRowBg.copy(alpha = 0.86f),
+        border = BorderStroke(
+            width = if (focused) 2.5.dp else 1.dp,
+            color = if (focused) PandaMintBorder else Color.White.copy(alpha = 0.06f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(62.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable(onClick = onToggle)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = PandaTextMain,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            PandaToggleSwitch(checked = checked)
+        }
+    }
+}
+
+@Composable
+private fun PandaFontSizeRow(
+    selectedIndex: Int,
+    onChange: (Int) -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val labels = listOf("标准 100%", "大号 115%", "超大 130%")
+    val safeIdx = selectedIndex.coerceIn(0, labels.lastIndex)
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (focused) PandaRowBgFocused else PandaRowBg.copy(alpha = 0.86f),
+        border = BorderStroke(
+            width = if (focused) 2.5.dp else 1.dp,
+            color = if (focused) PandaMintBorder else Color.White.copy(alpha = 0.06f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(66.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                        Key.DirectionLeft -> {
+                            onChange((safeIdx + labels.size - 1) % labels.size)
+                            true
+                        }
+                        Key.DirectionRight -> {
+                            onChange((safeIdx + 1) % labels.size)
+                            true
+                        }
+                        else -> false
+                    }
+                } else false
+            }
+            .focusable()
+            .clickable { onChange((safeIdx + 1) % labels.size) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "字体大小",
+                color = PandaTextMain,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(text = "‹", color = PandaTextSub, fontSize = 20.sp)
+                    Text(
+                        text = labels[safeIdx],
+                        color = PandaTextMain,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(text = "›", color = PandaTextSub, fontSize = 20.sp)
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    labels.indices.forEach { i ->
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (i == safeIdx) PandaMint else Color.White.copy(alpha = 0.35f))
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PandaToggleSwitch(checked: Boolean) {
+    Box(
+        modifier = Modifier
+            .width(54.dp)
+            .height(30.dp)
+            .clip(RoundedCornerShape(50))
+            .background(if (checked) PandaMint else Color(0xFF535B6B))
+            .padding(3.dp),
+        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(CircleShape)
+                .background(if (checked) Color(0xFF1A202B) else Color(0xFFE5EAF2))
+        )
+    }
+}
+
+@Composable
+fun PandaPillButton(
+    label: String,
+    highlighted: Boolean,
+    isDanger: Boolean = false,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val borderColor = when {
+        focused && isDanger -> PandaDanger
+        focused -> PandaMintBorder
+        highlighted -> PandaMint.copy(alpha = 0.55f)
+        else -> Color.White.copy(alpha = 0.16f)
+    }
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = when {
+            focused && highlighted -> Color(0xFFE6FFF4)
+            focused -> Color(0xFF454E60)
+            highlighted -> Color(0xFF394452)
+            else -> Color(0xFF2D3340)
+        },
+        border = BorderStroke(if (focused) 2.dp else 1.dp, borderColor),
+        modifier = Modifier
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = when {
+                focused && highlighted -> Color(0xFF101820)
+                isDanger -> PandaDanger
+                else -> PandaTextMain
+            },
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp)
+        )
+    }
+}
+
+@Composable
+private fun PandaUpdateConfirmDialog(
+    latestVersion: String,
+    releaseNotes: String,
+    onCancel: () -> Unit,
+    onDownload: () -> Unit
+) {
+    Dialog(onDismissRequest = onCancel) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = Color(0xFF2B313E),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+            modifier = Modifier.width(460.dp)
+        ) {
+            Column(modifier = Modifier.padding(28.dp)) {
+                Text(
+                    text = "发现新版本 $latestVersion",
+                    color = PandaTextMain,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (releaseNotes.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = releaseNotes.take(260),
+                        color = PandaTextSub,
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp,
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.height(26.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    PandaPillButton(label = "取消", highlighted = false, onClick = onCancel)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    PandaPillButton(label = "下载更新", highlighted = true, onClick = onDownload)
+                }
+            }
+        }
+    }
+}
+
+private const val OPEN_SOURCE_LICENSE_TEXT = """
+Bulusky TV 开源软件许可与第三方组件声明
+
+本应用基于开源生态构建，包含并遵循以下开源组件及其对应许可证：
+
+1. AndroidX Media3 (ExoPlayer)
+   Copyright (C) The Android Open Source Project
+   Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+2. Jetpack Compose & Material 3
+   Copyright (C) The Android Open Source Project
+   Licensed under the Apache License, Version 2.0
+
+3. ZXing Core (Zebra Crossing QR Code Generator)
+   Copyright (C) ZXing authors
+   Licensed under the Apache License, Version 2.0
+
+4. Kotlin Standard Library & Coroutines
+   Copyright (C) JetBrains s.r.o.
+   Licensed under the Apache License, Version 2.0
+
+5. OkHttp
+   Copyright (C) Square, Inc.
+   Licensed under the Apache License, Version 2.0
+
+除非适用法律要求或书面同意，按 Apache 2.0 许可证分发的软件均按“原样”提供，不附带任何明示或暗示的担保。
+"""
+
+private const val THIRD_PARTY_NOTICE_TEXT = """
+Bulusky TV 是一款跨平台本地与网络媒体播放器，本身不内置、不托管、不分发任何受版权保护的影视内容或直播流。
+
+所有频道列表、EPG 电子节目单及播放链接均由用户通过局域网扫码推送、本地文件或自行配置的第三方订阅地址导入，仅用于测试播放器框架的兼容性与播放能力。
+
+相关内容均由对应第三方服务方提供与运营，与本软件及其开发者无任何合作、维护或利益关联。开发者无法保证第三方片源的可用性、稳定性、清晰度或无广告。在适用法律允许的范围内，本软件及开发者不对第三方片源的内容、广告、外部跳转或由此产生的任何问题与损失承担责任。
+
+请勿轻信任何第三方片源中插播的广告信息，切勿随意点击广告链接、扫码、付款或填写个人敏感信息。
+"""

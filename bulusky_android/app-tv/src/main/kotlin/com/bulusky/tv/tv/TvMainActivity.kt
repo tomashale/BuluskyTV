@@ -1,7 +1,8 @@
 package com.bulusky.tv.tv
 
 import android.content.Context
-import android.graphics.Bitmap
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -10,7 +11,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -25,9 +25,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -38,51 +36,61 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.alpha
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import com.bulusky.tv.core.BuluskyDesignTokens
-import com.bulusky.tv.core.LocalCrashReporter
 import com.bulusky.tv.core.Platform
 import com.bulusky.tv.core.SmartPreloader
 import com.bulusky.tv.core.StartupOptimizer
 import com.bulusky.tv.data.CacheCleaner
+import com.bulusky.tv.data.EnhancedEpgEngine
+import com.bulusky.tv.data.FailoverSource
+import com.bulusky.tv.data.GithubMirrorFetcher
+import com.bulusky.tv.data.MultiSourceChannelAggregator
 import com.bulusky.tv.player.AndroidDeviceDetector
 import com.bulusky.tv.player.Media3PlayerAdapter
 import com.bulusky.tv.tv.ui.BuluskyAmbientBackground
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 private val TvBgPrimary = Color(BuluskyDesignTokens.BG_PRIMARY)
 private val TvBgSurface = Color(BuluskyDesignTokens.BG_SURFACE)
 private val TvBgElevated = Color(BuluskyDesignTokens.BG_SURFACE_ELEVATED)
 private val TvAccentBlue = Color(BuluskyDesignTokens.FOCUS_RING_COLOR)
-private val TvAccentCyan = Color(0xFF38BDF8)
+private val TvAccentCyan = Color(0xFF6EE7B7)
 private val TvTextPrimary = Color(BuluskyDesignTokens.TEXT_PRIMARY)
 private val TvTextSecondary = Color(BuluskyDesignTokens.TEXT_SECONDARY)
 
@@ -97,27 +105,46 @@ private data class TvChannelItem(
     val id: String,
     val name: String,
     val group: String,
-    val url: String
+    val url: String,
+    val tvgId: String = ""
 )
 
 private data class TvSubscriptionItem(
     val id: String,
     val name: String,
     val url: String,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val isVod: Boolean = false
+)
+
+private enum class PinPromptPurpose {
+    UNLOCK_GROUP,
+    ENABLE_LOCK_SET_PIN,
+    DISABLE_LOCK_VERIFY,
+    CHANGE_PIN_VERIFY_OLD,
+    CHANGE_PIN_SET_NEW
+}
+
+private data class ActivePinPrompt(
+    val purpose: PinPromptPurpose,
+    val title: String,
+    val subtitle: String,
+    val targetGroup: String? = null
 )
 
 class TvMainActivity : ComponentActivity() {
     private var onStepChannel: ((Int) -> Unit)? = null
     private var onToggleChannelBar: (() -> Unit)? = null
     private var onOpenQrOrSettings: (() -> Unit)? = null
-    private var onPushSubscription: ((String, String) -> Unit)? = null
+    private var onPushSubscription: ((String, String, Boolean) -> Unit)? = null
+    private var onHandleBackNavigation: (() -> Boolean)? = null
+    private var isFullscreenLiveMode: (() -> Boolean)? = null
 
     private val remoteControlHelper = TvRemoteControlHelper()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var qrServerUrlState by mutableStateOf("http://127.0.0.1:8899")
+    private var qrServerUrlState by mutableStateOf("http://127.0.0.1:8899/")
 
-    private val qrSubscriptionServer = QrSubscriptionServer { name, url ->
+    private val qrSubscriptionServer = QrSubscriptionServer { name, url, replaceAll ->
         mainHandler.post {
             getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
                 .edit()
@@ -125,8 +152,9 @@ class TvMainActivity : ComponentActivity() {
                 .putString("latest_url", url)
                 .putLong("latest_time", System.currentTimeMillis())
                 .apply()
-            onPushSubscription?.invoke(name, url)
-            Toast.makeText(this, "已收到推送订阅：$name", Toast.LENGTH_LONG).show()
+            onPushSubscription?.invoke(name, url, replaceAll)
+            val tip = if (replaceAll) "已替换为新订阅：$name" else "已收到推送订阅：$name"
+            Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -135,18 +163,16 @@ class TvMainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Thread { CacheCleaner.autoClean(applicationContext, isTv = true) }.start()
 
-        val initialUrl = qrSubscriptionServer.currentUrl()
-        qrServerUrlState = initialUrl
+        qrServerUrlState = qrSubscriptionServer.currentUrl()
         window.decorView.postDelayed({
             Thread({
                 val startedUrl = qrSubscriptionServer.start()
                 if (!startedUrl.isNullOrBlank()) {
                     mainHandler.post { qrServerUrlState = startedUrl }
                 }
-            }, "BuluskyQrBoot").start()
-        }, 1200L)
+            }, "BuluskyQrStart").start()
+        }, 300L)
 
-        LocalCrashReporter.install(filesDir)
         SmartPreloader.warmUpAfterFirstFrame(
             context = this,
             onCacheReady = { _, _ -> },
@@ -185,6 +211,9 @@ class TvMainActivity : ComponentActivity() {
                             registerBackHandler = { handler ->
                                 onHandleBackNavigation = handler
                             },
+                            registerFullscreenCheck = { checker ->
+                                isFullscreenLiveMode = checker
+                            },
                             onRestartQrServer = { onResult ->
                                 Thread({
                                     qrSubscriptionServer.stop()
@@ -210,47 +239,45 @@ class TvMainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_DOWN,
-                KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_RIGHT,
-                KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER,
-                KeyEvent.KEYCODE_MENU -> return super.dispatchKeyEvent(event)
-            }
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private var onHandleBackNavigation: (() -> Boolean)? = null
-
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (onHandleBackNavigation?.invoke() == true) { return true }
+            if (onHandleBackNavigation?.invoke() == true) return true
             if (!remoteControlHelper.shouldExitOnBack()) {
                 Toast.makeText(this, "再按一次返回键退出 Bulusky TV", Toast.LENGTH_SHORT).show()
                 return true
             }
         }
+        if (keyCode == KeyEvent.KEYCODE_MENU) {
+            onOpenQrOrSettings?.invoke()
+            return true
+        }
+        val inFullscreen = isFullscreenLiveMode?.invoke() == true
         return when (keyCode) {
-            KeyEvent.KEYCODE_MENU -> {
-                onOpenQrOrSettings?.invoke()
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+            KeyEvent.KEYCODE_CHANNEL_DOWN -> {
                 onStepChannel?.invoke(-1)
                 true
             }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_UP -> {
+            KeyEvent.KEYCODE_CHANNEL_UP -> {
                 onStepChannel?.invoke(1)
                 true
             }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                if (inFullscreen) {
+                    onStepChannel?.invoke(-1)
+                    true
+                } else super.onKeyDown(keyCode, event)
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (inFullscreen) {
+                    onStepChannel?.invoke(1)
+                    true
+                } else super.onKeyDown(keyCode, event)
+            }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                onToggleChannelBar?.invoke()
-                true
+                if (inFullscreen) {
+                    onToggleChannelBar?.invoke()
+                    true
+                } else super.onKeyDown(keyCode, event)
             }
             else -> super.onKeyDown(keyCode, event)
         }
@@ -265,17 +292,18 @@ private fun TvLiveExperienceScreen(
         ((Int) -> Unit),
         (() -> Unit),
         (() -> Unit),
-        ((String, String) -> Unit)
+        ((String, String, Boolean) -> Unit)
     ) -> Unit,
     registerBackHandler: (() -> Boolean) -> Unit,
+    registerFullscreenCheck: (() -> Boolean) -> Unit,
     onRestartQrServer: ((String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val uiHandler = remember { Handler(Looper.getMainLooper()) }
     val prefs = remember { context.getSharedPreferences("bulusky_tv_state", Context.MODE_PRIVATE) }
-    val playerAdapter = remember { adapterFactory {} }
-    val capability = remember { playerAdapter.probeVideoCapability() }
-    val deviceInfo = remember { AndroidDeviceDetector.detect(Platform.ANDROID_TV, "1.0.68", 68) }
+    val appVersion = remember { TvOtaInstaller.getAppVersionName(context) }
+    val epgEngine = remember { EnhancedEpgEngine(File(context.cacheDir, "epg")) }
+    val failoverAggregator = remember { MultiSourceChannelAggregator() }
 
     var activeTab by remember { mutableStateOf(TvTopTab.LIVE) }
     var selectedCategory by remember { mutableStateOf("全部频道") }
@@ -285,35 +313,73 @@ private fun TvLiveExperienceScreen(
     var isFullscreenPreview by remember { mutableStateOf(false) }
     var currentChannelIndex by remember { mutableIntStateOf(0) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
+    var activeStreamUrl by remember { mutableStateOf<String?>(null) }
+    var showSplashIntro by remember { mutableStateOf(true) }
+
+    var fontScaleIndex by remember { mutableIntStateOf(prefs.getInt("pref_font_scale_index", 0)) }
+    var startupSound by remember { mutableStateOf(prefs.getBoolean("pref_startup_sound", true)) }
+    var autoPlayNext by remember { mutableStateOf(prefs.getBoolean("pref_auto_play_next", true)) }
     var autoSkipIntroOutro by remember { mutableStateOf(prefs.getBoolean("pref_auto_skip_intro_outro", false)) }
     var defaultResolution by remember { mutableStateOf(prefs.getString("pref_default_resolution", "自动") ?: "自动") }
     var defaultPlaybackSpeed by remember { mutableFloatStateOf(prefs.getFloat("pref_default_speed", 1.0f)) }
+    var hdrPassthrough by remember { mutableStateOf(prefs.getBoolean("pref_hdr_passthrough", true)) }
+    var autoFailover by remember { mutableStateOf(prefs.getBoolean("pref_auto_failover", true)) }
+    var useUpdateMirror by remember { mutableStateOf(prefs.getBoolean("pref_update_mirror", true)) }
+    var pinLockEnabled by remember { mutableStateOf(TvPinLockManager.isEnabled(context)) }
     var cacheSizeBytes by remember { mutableLongStateOf(CacheCleaner.getCacheSizeBytes(context)) }
-    var activeSettingsCategory by remember { mutableStateOf("PLAYBACK") }
-    var activeSettingsSubDetail by remember { mutableStateOf<String?>(null) }
-    var showSplashIntro by remember { mutableStateOf(true) }
+    var epgUrl by remember { mutableStateOf(prefs.getString("pref_epg_url", "https://epg.112114.xyz/pp.xml.gz") ?: "https://epg.112114.xyz/pp.xml.gz") }
+    var epgProgramCount by remember { mutableIntStateOf(0) }
+    var epgRefreshing by remember { mutableStateOf(false) }
+    var epgRefreshTick by remember { mutableIntStateOf(0) }
+
+    var activePinPrompt by remember { mutableStateOf<ActivePinPrompt?>(null) }
+    val unlockedGroups = remember { mutableStateListOf<String>() }
 
     val subscriptions = remember { mutableStateListOf<TvSubscriptionItem>() }
     val allChannels = remember { mutableStateListOf<TvChannelItem>() }
     val favoriteIds = remember { mutableStateListOf<String>() }
+    val watchHistory = remember { mutableStateListOf<String>() }
+    val searchHistory = remember { mutableStateListOf<String>() }
+
+    val playerAdapter = remember {
+        adapterFactory { errMsg ->
+            uiHandler.post { statusNotice = "播放提示：$errMsg" }
+        }
+    }
+    val capability = remember { playerAdapter.probeVideoCapability() }
+    val deviceInfo = remember { AndroidDeviceDetector.detect(Platform.ANDROID_TV, appVersion, 1) }
 
     val categories = remember(allChannels.size) {
         val dynamicGroups = allChannels.map { it.group.trim() }.filter { it.isNotEmpty() && it != "全部频道" }.distinct()
         listOf("全部频道") + dynamicGroups
     }
 
-    val displayedChannels = remember(activeTab, selectedCategory, allChannels.size, favoriteIds.size) {
+    val displayedChannels = remember(activeTab, selectedCategory, allChannels.size, favoriteIds.size, pinLockEnabled, unlockedGroups.size) {
+        fun isAllowed(ch: TvChannelItem): Boolean {
+            return !pinLockEnabled ||
+                !TvPinLockManager.isGroupProtected(context, ch.group) ||
+                unlockedGroups.contains(ch.group.trim())
+        }
         when (activeTab) {
-            TvTopTab.FAVORITES -> allChannels.filter { favoriteIds.contains(it.id) }
+            TvTopTab.FAVORITES -> allChannels.filter { favoriteIds.contains(it.id) && isAllowed(it) }
             else -> if (selectedCategory == "全部频道") {
-                allChannels.toList()
+                allChannels.filter { isAllowed(it) }
             } else {
-                allChannels.filter { it.group.trim() == selectedCategory }
+                allChannels.filter { it.group.trim() == selectedCategory && isAllowed(it) }
             }
         }
     }
 
-    val activeChannel = displayedChannels.getOrNull(currentChannelIndex) ?: allChannels.getOrNull(currentChannelIndex)
+    val activeChannel = displayedChannels.getOrNull(currentChannelIndex) ?: displayedChannels.firstOrNull()
+
+    val currentEpgTitle = remember(activeChannel?.id, epgRefreshTick) {
+        if (activeChannel == null || epgProgramCount <= 0) {
+            null
+        } else {
+            val progs = epgEngine.lookup(activeChannel.tvgId.ifBlank { null }, activeChannel.name)
+            progs.firstOrNull()?.title
+        }
+    }
 
     fun persistSubscriptions() {
         val arr = JSONArray()
@@ -324,6 +390,7 @@ private fun TvLiveExperienceScreen(
                     .put("name", sub.name)
                     .put("url", sub.url)
                     .put("enabled", sub.enabled)
+                    .put("isVod", sub.isVod)
             )
         }
         prefs.edit().putString("subscriptions_json", arr.toString()).apply()
@@ -333,40 +400,132 @@ private fun TvLiveExperienceScreen(
         prefs.edit().putStringSet("favorite_ids", favoriteIds.toSet()).apply()
     }
 
-    fun parseM3uPlaylist(raw: String, sourceLabel: String): List<TvChannelItem> {
+    fun persistStringList(key: String, list: List<String>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it) }
+        prefs.edit().putString(key, arr.toString()).apply()
+    }
+
+    fun recordWatchHistory(channel: TvChannelItem) {
+        val entry = "${channel.name}|${channel.url}"
+        watchHistory.remove(entry)
+        watchHistory.add(0, entry)
+        while (watchHistory.size > 50) watchHistory.removeAt(watchHistory.lastIndex)
+        persistStringList("watch_history_json", watchHistory)
+    }
+
+    fun playStreamDirect(url: String, channelName: String) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        activeStreamUrl = clean
+        runCatching {
+            val player = playerAdapter.getOrCreatePlayer()
+            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+            player.setMediaItem(MediaItem.fromUri(clean))
+            player.prepare()
+            player.playWhenReady = true
+            statusNotice = "正在播放：$channelName"
+        }.onFailure { err ->
+            statusNotice = "播放启动失败：${err.message ?: "未知错误"}"
+        }
+    }
+
+    fun refreshEpg(targetUrl: String = epgUrl, forceRefresh: Boolean = true) {
+        if (epgRefreshing || targetUrl.isBlank()) return
+        epgRefreshing = true
+        statusNotice = "正在更新 EPG 节目单…"
+        Thread({
+            val count = runCatching { epgEngine.loadUrl(targetUrl, forceRefresh = forceRefresh) }.getOrElse { -1 }
+            uiHandler.post {
+                epgRefreshing = false
+                if (count >= 0) {
+                    epgProgramCount = count
+                    epgRefreshTick++
+                    statusNotice = "EPG 已更新（共 $count 条节目）"
+                } else {
+                    statusNotice = "EPG 加载失败，请稍后重试"
+                }
+            }
+        }, "BuluskyEpgLoad").start()
+    }
+
+    fun normalizeXtreamUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.contains("username=", ignoreCase = true) &&
+            trimmed.contains("password=", ignoreCase = true) &&
+            !trimmed.contains("get.php", ignoreCase = true)
+        ) {
+            val basePart = trimmed.substringBefore("?").trimEnd('/')
+            val queryPart = trimmed.substringAfter("?", "")
+            return "$basePart/get.php?$queryPart&type=m3u_plus&output=ts"
+        }
+        return trimmed
+    }
+
+    fun parsePlaylistContent(raw: String, sourceLabel: String): Pair<List<TvChannelItem>, String?> {
         val parsed = mutableListOf<TvChannelItem>()
+        var detectedEpgUrl: String? = null
         var pendingName = ""
         var pendingGroup = "默认分组"
+        var pendingTvgId = ""
+        var txtGenre = "默认分组"
+
         raw.replace("\r\n", "\n").replace("\r", "\n").lines().forEachIndexed { idx, rawLine ->
             val line = rawLine.trim()
             if (line.isEmpty()) return@forEachIndexed
-            if (line.startsWith("#EXTINF:")) {
+            if (line.startsWith("#EXTM3U", ignoreCase = true)) {
+                val epgMatch = Regex("""(?:x-tvg-url|url-tvg)=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(line)
+                val firstUrl = epgMatch?.groupValues?.getOrNull(1)?.split(",")?.firstOrNull()?.trim()
+                if (!firstUrl.isNullOrBlank()) detectedEpgUrl = firstUrl
+            } else if (line.startsWith("#EXTINF:")) {
                 val grpMatch = Regex("""group-title=["']([^"']+)["']""").find(line)
+                val idMatch = Regex("""tvg-id=["']([^"']+)["']""").find(line)
                 pendingGroup = grpMatch?.groupValues?.getOrNull(1)?.trim().orEmpty().ifEmpty { "默认分组" }
+                pendingTvgId = idMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
                 val commaIdx = line.lastIndexOf(',')
                 pendingName = if (commaIdx >= 0 && commaIdx + 1 < line.length) {
                     line.substring(commaIdx + 1).trim()
                 } else {
                     "频道 ${parsed.size + 1}"
                 }
+            } else if (line.contains(",#genre#")) {
+                txtGenre = line.substringBefore(",#genre#").trim().ifEmpty { "默认分组" }
             } else if (!line.startsWith("#")) {
-                val streamUrl = line.substringBefore("|").trim()
-                if (streamUrl.startsWith("http://") || streamUrl.startsWith("https://") || streamUrl.startsWith("rtsp://")) {
-                    val chName = pendingName.ifEmpty { "频道 ${parsed.size + 1}" }
-                    parsed.add(
-                        TvChannelItem(
-                            id = "${sourceLabel}_${idx}_${chName.hashCode()}",
-                            name = chName,
-                            group = pendingGroup,
-                            url = streamUrl
+                if (line.contains(",http://") || line.contains(",https://") || line.contains(",rtsp://")) {
+                    val splitIdx = line.indexOf(',')
+                    val chName = line.substring(0, splitIdx).trim().ifEmpty { "频道 ${parsed.size + 1}" }
+                    val streamUrl = line.substring(splitIdx + 1).substringBefore("#").substringBefore("|").trim()
+                    if (streamUrl.startsWith("http://") || streamUrl.startsWith("https://") || streamUrl.startsWith("rtsp://")) {
+                        parsed.add(
+                            TvChannelItem(
+                                id = "${sourceLabel}_${idx}_${chName.hashCode()}",
+                                name = chName,
+                                group = txtGenre,
+                                url = streamUrl
+                            )
                         )
-                    )
+                    }
+                } else {
+                    val streamUrl = line.substringBefore("|").trim()
+                    if (streamUrl.startsWith("http://") || streamUrl.startsWith("https://") || streamUrl.startsWith("rtsp://")) {
+                        val chName = pendingName.ifEmpty { "频道 ${parsed.size + 1}" }
+                        parsed.add(
+                            TvChannelItem(
+                                id = "${sourceLabel}_${idx}_${chName.hashCode()}",
+                                name = chName,
+                                group = pendingGroup,
+                                url = streamUrl,
+                                tvgId = pendingTvgId
+                            )
+                        )
+                    }
+                    pendingName = ""
+                    pendingGroup = "默认分组"
+                    pendingTvgId = ""
                 }
-                pendingName = ""
-                pendingGroup = "默认分组"
             }
         }
-        return parsed
+        return parsed to detectedEpgUrl
     }
 
     fun reloadAllSubscriptions() {
@@ -378,47 +537,69 @@ private fun TvLiveExperienceScreen(
         }
         Thread({
             val collected = mutableListOf<TvChannelItem>()
+            var foundEpg: String? = null
+            val mirrors = if (useUpdateMirror) listOf("https://ghfast.top/", "https://gh-proxy.com/") else emptyList()
+
             for (sub in activeSubs) {
-                val raw = sub.url.trim()
-                if (raw.startsWith("http://") || raw.startsWith("https://")) {
+                val normalized = normalizeXtreamUrl(sub.url)
+                if (normalized.startsWith("http://") || normalized.startsWith("https://")) {
                     runCatching {
-                        val conn = (URL(raw).openConnection() as HttpURLConnection).apply {
-                            connectTimeout = 10_000
-                            readTimeout = 15_000
-                            setRequestProperty("User-Agent", "BuluskyTV/1.0 (Android TV)")
-                        }
-                        conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        GithubMirrorFetcher.fetchTextWithMirrors(normalized, mirrors).first
                     }.getOrNull()?.let { body ->
-                        collected.addAll(parseM3uPlaylist(body, sub.id))
+                        val (items, parsedEpg) = parsePlaylistContent(body, sub.id)
+                        collected.addAll(items)
+                        if (foundEpg == null && !parsedEpg.isNullOrBlank()) foundEpg = parsedEpg
                     }
-                } else if (raw.contains("#EXTINF") || raw.contains("://")) {
-                    collected.addAll(parseM3uPlaylist(raw, sub.id))
+                } else if (normalized.contains("#EXTINF") || normalized.contains("://")) {
+                    val (items, parsedEpg) = parsePlaylistContent(normalized, sub.id)
+                    collected.addAll(items)
+                    if (foundEpg == null && !parsedEpg.isNullOrBlank()) foundEpg = parsedEpg
                 }
             }
+
+            collected.forEach { ch ->
+                failoverAggregator.register(ch.tvgId.ifBlank { null }, ch.name, FailoverSource(url = ch.url))
+            }
+
             uiHandler.post {
                 allChannels.clear()
                 allChannels.addAll(collected)
                 currentChannelIndex = 0
                 selectedCategory = "全部频道"
                 statusNotice = if (collected.isEmpty()) "未解析到可用频道" else "已加载 ${collected.size} 个频道"
+                if (!foundEpg.isNullOrBlank() && foundEpg != epgUrl) {
+                    epgUrl = foundEpg!!
+                    prefs.edit().putString("pref_epg_url", epgUrl).apply()
+                }
+                if (collected.isNotEmpty() && epgProgramCount == 0) {
+                    refreshEpg(epgUrl, forceRefresh = false)
+                }
             }
         }, "BuluskyTvSubLoad").start()
     }
 
-    fun addOrPushSubscription(name: String, url: String) {
+    fun addOrPushSubscription(name: String, url: String, replaceAll: Boolean = false) {
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return
-        val cleanName = name.trim().ifEmpty { "订阅源 ${subscriptions.size + 1}" }
+        val cleanName = name.trim().ifEmpty { "直播源 ${subscriptions.size + 1}" }
+        val isVodGuess = cleanName.contains("点播") || cleanUrl.contains("vod", ignoreCase = true)
+        if (replaceAll) {
+            subscriptions.clear()
+        } else {
+            subscriptions.removeAll { it.url.equals(cleanUrl, ignoreCase = true) }
+        }
         subscriptions.add(
             0,
             TvSubscriptionItem(
                 id = UUID.randomUUID().toString().take(8),
                 name = cleanName,
                 url = cleanUrl,
-                enabled = true
+                enabled = true,
+                isVod = isVodGuess
             )
         )
         persistSubscriptions()
+        prefs.edit().putBoolean("default_sub_seeded_v1", true).apply()
         activeTab = TvTopTab.LIVE
         selectedCategory = "全部频道"
         showQrSplitScreen = false
@@ -426,7 +607,32 @@ private fun TvLiveExperienceScreen(
     }
 
     LaunchedEffect(Unit) {
+        if (startupSound) {
+            runCatching {
+                val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 42)
+                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 85)
+                uiHandler.postDelayed({ runCatching { tone.release() } }, 220L)
+            }
+        }
         prefs.getStringSet("favorite_ids", null)?.let { favoriteIds.addAll(it) }
+        prefs.getString("watch_history_json", null)?.let { raw ->
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i)
+                    if (v.isNotBlank()) watchHistory.add(v)
+                }
+            }
+        }
+        prefs.getString("search_history_json", null)?.let { raw ->
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i)
+                    if (v.isNotBlank()) searchHistory.add(v)
+                }
+            }
+        }
         prefs.getString("subscriptions_json", null)?.let { rawJson ->
             runCatching {
                 val arr = JSONArray(rawJson)
@@ -435,57 +641,126 @@ private fun TvLiveExperienceScreen(
                     subscriptions.add(
                         TvSubscriptionItem(
                             id = obj.optString("id", UUID.randomUUID().toString().take(8)),
-                            name = obj.optString("name", "订阅源"),
+                            name = obj.optString("name", "直播源"),
                             url = obj.optString("url", ""),
-                            enabled = obj.optBoolean("enabled", true)
+                            enabled = obj.optBoolean("enabled", true),
+                            isVod = obj.optBoolean("isVod", false)
                         )
                     )
                 }
             }
         }
-        val latestUrl = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
-            .getString("latest_url", null)
-        val latestName = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
-            .getString("latest_name", "扫码推送源")
+        val qrPrefs = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
+        val latestUrl = qrPrefs.getString("latest_url", null)
+        val latestName = qrPrefs.getString("latest_name", "扫码推送源")
         if (!latestUrl.isNullOrBlank() && subscriptions.none { it.url == latestUrl }) {
-            addOrPushSubscription(latestName ?: "扫码推送源", latestUrl)
-        } else if (subscriptions.isNotEmpty()) {
-            reloadAllSubscriptions()
+            addOrPushSubscription(latestName ?: "扫码推送源", latestUrl, false)
+        } else {
+            val defaultSeeded = prefs.getBoolean("default_sub_seeded_v1", false)
+            if (!defaultSeeded && subscriptions.isEmpty()) {
+                subscriptions.add(
+                    TvSubscriptionItem(
+                        id = "default_aptv",
+                        name = "APTV 综合直播源",
+                        url = "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u",
+                        enabled = true,
+                        isVod = false
+                    )
+                )
+                persistSubscriptions()
+                prefs.edit().putBoolean("default_sub_seeded_v1", true).apply()
+            }
+            if (subscriptions.isNotEmpty()) {
+                reloadAllSubscriptions()
+            }
+        }
+    }
+
+    LaunchedEffect(activeChannel?.id, activeChannel?.url) {
+        val ch = activeChannel ?: return@LaunchedEffect
+        recordWatchHistory(ch)
+        playStreamDirect(ch.url, ch.name)
+    }
+
+    DisposableEffect(playerAdapter) {
+        val player = playerAdapter.getOrCreatePlayer()
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                val ch = activeChannel
+                val currentUrl = activeStreamUrl ?: ch?.url
+                if (autoFailover && ch != null && !currentUrl.isNullOrBlank()) {
+                    failoverAggregator.markFailed(ch.tvgId.ifBlank { null }, ch.name, currentUrl)
+                    val backup = failoverAggregator.nextBackup(ch.tvgId.ifBlank { null }, ch.name, currentUrl)
+                    if (backup != null) {
+                        uiHandler.post {
+                            statusNotice = "主线路异常，已自动切换备用线路：${ch.name}"
+                            playStreamDirect(backup.url, ch.name)
+                        }
+                        return
+                    }
+                }
+                uiHandler.post {
+                    statusNotice = "播放失败（${error.errorCodeName}），可按左右键切换频道"
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED && autoPlayNext && displayedChannels.size > 1) {
+                    uiHandler.post {
+                        currentChannelIndex = (currentChannelIndex + 1) % displayedChannels.size
+                    }
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
         }
     }
 
     DisposableEffect(Unit) {
         registerHostCallbacks(
             { delta ->
-                if (displayedChannels.isNotEmpty()) {
-                    val next = (currentChannelIndex + delta + displayedChannels.size) % displayedChannels.size
-                    currentChannelIndex = next
+                if (displayedChannels.isNotEmpty() && activeTab == TvTopTab.LIVE && !showQrSplitScreen && !showAdvancedDiagnostics) {
+                    currentChannelIndex = (currentChannelIndex + delta + displayedChannels.size) % displayedChannels.size
                     showOverlayBar = true
                 }
             },
             {
                 if (showQrSplitScreen) {
                     showQrSplitScreen = false
-                } else {
-                    showOverlayBar = !showOverlayBar
-                    if (showOverlayBar && activeTab != TvTopTab.LIVE) {
-                        activeTab = TvTopTab.LIVE
-                    }
+                } else if (activeTab == TvTopTab.LIVE) {
+                    isFullscreenPreview = false
+                    showOverlayBar = true
                 }
             },
             {
-                showQrSplitScreen = !showQrSplitScreen
+                if (activeTab == TvTopTab.SETTINGS) {
+                    activeTab = TvTopTab.LIVE
+                } else {
+                    showQrSplitScreen = false
+                    showAdvancedDiagnostics = false
+                    activeTab = TvTopTab.SETTINGS
+                }
             },
-            { name, url ->
-                addOrPushSubscription(name, url)
+            { name, url, replaceAll ->
+                addOrPushSubscription(name, url, replaceAll)
             }
         )
+        registerFullscreenCheck {
+            activeTab == TvTopTab.LIVE &&
+                isFullscreenPreview &&
+                !showQrSplitScreen &&
+                !showAdvancedDiagnostics &&
+                activePinPrompt == null
+        }
         registerBackHandler {
             when {
-                activeSettingsSubDetail != null -> { activeSettingsSubDetail = null; true }
+                activePinPrompt != null -> { activePinPrompt = null; true }
                 showQrSplitScreen -> { showQrSplitScreen = false; true }
                 showAdvancedDiagnostics -> { showAdvancedDiagnostics = false; true }
-                isFullscreenPreview -> { isFullscreenPreview = false; true }
+                activeTab == TvTopTab.SETTINGS -> { activeTab = TvTopTab.LIVE; true }
+                isFullscreenPreview -> { isFullscreenPreview = false; showOverlayBar = true; true }
                 activeTab != TvTopTab.LIVE -> { activeTab = TvTopTab.LIVE; showOverlayBar = true; true }
                 showOverlayBar -> { showOverlayBar = false; true }
                 else -> false
@@ -498,191 +773,311 @@ private fun TvLiveExperienceScreen(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(TvBgPrimary)
+    val currentDensity = LocalDensity.current
+    val fontScaleFactor = when (fontScaleIndex) {
+        1 -> 1.15f
+        2 -> 1.30f
+        else -> 1.0f
+    }
+
+    CompositionLocalProvider(
+        LocalDensity provides Density(currentDensity.density, currentDensity.fontScale * fontScaleFactor)
     ) {
-        if (showQrSplitScreen) {
-            TvQrSplitPushScreen(
-                accessUrl = qrAccessUrl,
-                subscriptions = subscriptions,
-                onToggleSub = { id ->
-                    val idx = subscriptions.indexOfFirst { it.id == id }
-                    if (idx >= 0) {
-                        val cur = subscriptions[idx]
-                        subscriptions[idx] = cur.copy(enabled = !cur.enabled)
-                        persistSubscriptions()
-                        reloadAllSubscriptions()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(TvBgPrimary)
+        ) {
+            when {
+                showQrSplitScreen -> {
+                    TvPandaSourcesSplitScreen(
+                        qrAccessUrl = qrAccessUrl,
+                        sources = subscriptions.map {
+                            PandaSourceEntry(it.id, it.name, it.url, it.enabled, it.isVod)
+                        },
+                        onToggleSource = { id ->
+                            val idx = subscriptions.indexOfFirst { it.id == id }
+                            if (idx >= 0) {
+                                val cur = subscriptions[idx]
+                                subscriptions[idx] = cur.copy(enabled = !cur.enabled)
+                                persistSubscriptions()
+                                reloadAllSubscriptions()
+                            }
+                        },
+                        onDeleteSource = { id ->
+                            subscriptions.removeAll { it.id == id }
+                            persistSubscriptions()
+                            reloadAllSubscriptions()
+                        },
+                        onRestartLanServer = {
+                            onRestartQrServer { restartedUrl ->
+                                statusNotice = "推源服务已重启：$restartedUrl"
+                                Toast.makeText(context, "推源服务已重启：$restartedUrl", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onBack = { showQrSplitScreen = false }
+                    )
+                }
+
+                showAdvancedDiagnostics -> {
+                    TvAdvancedDiagnosticsScreen(
+                        deviceModel = deviceInfo.model,
+                        osVersion = deviceInfo.osVersion,
+                        appVersion = appVersion,
+                        abi = TvOtaInstaller.getPreferredAbi().ifEmpty { "universal" },
+                        maxResolution = "${capability.maxWidth}x${capability.maxHeight}",
+                        hdrSummary = capability.supportedHdrTypes.joinToString { it.name }.ifEmpty { "SDR" },
+                        epgCount = epgProgramCount,
+                        notice = statusNotice ?: "播放器运行正常",
+                        onBack = { showAdvancedDiagnostics = false }
+                    )
+                }
+
+                activeTab == TvTopTab.SETTINGS -> {
+                    val epgText = when {
+                        epgRefreshing -> "正在更新…"
+                        epgProgramCount > 0 -> "已加载 $epgProgramCount 条（点击刷新）"
+                        else -> "点击拉取节目单"
                     }
-                },
-                onDeleteSub = { id ->
-                    subscriptions.removeAll { it.id == id }
-                    persistSubscriptions()
-                    reloadAllSubscriptions()
-                },
-                onBackToLive = { showQrSplitScreen = false }
-            )
-        } else if (showAdvancedDiagnostics) {
-            TvAdvancedDiagnosticsScreen(
-                deviceModel = deviceInfo.model,
-                osVersion = deviceInfo.osVersion,
-                appVersion = deviceInfo.appVersionName,
-                maxResolution = "${capability.maxWidth}x${capability.maxHeight}",
-                hdrSummary = capability.supportedHdrTypes.joinToString { it.name }.ifEmpty { "SDR" },
-                notice = statusNotice ?: "就绪",
-                onBack = { showAdvancedDiagnostics = false }
-            )
-        } else {
-            Box(modifier = Modifier.fillMaxSize()) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = playerAdapter.getOrCreatePlayer()
-                            useController = false
-                        }
-                    }
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.horizontalGradient(
-                                colors = listOf(
-                                    TvBgPrimary.copy(alpha = 0.90f),
-                                    TvBgPrimary.copy(alpha = 0.45f),
-                                    Color.Transparent
+                    TvPandaSettingsScreen(
+                        state = PandaSettingsState(
+                            appVersion = appVersion,
+                            fontScaleIndex = fontScaleIndex,
+                            startupSound = startupSound,
+                            autoPlayNext = autoPlayNext,
+                            autoSkipIntroOutro = autoSkipIntroOutro,
+                            defaultResolution = defaultResolution,
+                            defaultPlaybackSpeed = defaultPlaybackSpeed,
+                            hdrPassthrough = hdrPassthrough,
+                            autoFailover = autoFailover,
+                            pinLockEnabled = pinLockEnabled,
+                            useUpdateMirror = useUpdateMirror,
+                            epgSummary = epgText,
+                            watchHistoryCount = watchHistory.size,
+                            searchHistoryCount = searchHistory.size,
+                            cacheSizeBytes = cacheSizeBytes,
+                            subscriptionCount = subscriptions.size,
+                            channelCount = allChannels.size
+                        ),
+                        qrAccessUrl = qrAccessUrl,
+                        sources = subscriptions.map {
+                            PandaSourceEntry(it.id, it.name, it.url, it.enabled, it.isVod)
+                        },
+                        onBack = { activeTab = TvTopTab.LIVE },
+                        onToggleSource = { id ->
+                            val idx = subscriptions.indexOfFirst { it.id == id }
+                            if (idx >= 0) {
+                                val cur = subscriptions[idx]
+                                subscriptions[idx] = cur.copy(enabled = !cur.enabled)
+                                persistSubscriptions()
+                                reloadAllSubscriptions()
+                            }
+                        },
+                        onDeleteSource = { id ->
+                            subscriptions.removeAll { it.id == id }
+                            persistSubscriptions()
+                            reloadAllSubscriptions()
+                        },
+                        onRestartLanServer = {
+                            onRestartQrServer { restartedUrl ->
+                                statusNotice = "推源服务已重启：$restartedUrl"
+                                Toast.makeText(context, "推源服务已重启：$restartedUrl", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onChangeFontScale = { nextIdx ->
+                            fontScaleIndex = nextIdx.coerceIn(0, 2)
+                            prefs.edit().putInt("pref_font_scale_index", fontScaleIndex).apply()
+                        },
+                        onToggleStartupSound = {
+                            startupSound = !startupSound
+                            prefs.edit().putBoolean("pref_startup_sound", startupSound).apply()
+                        },
+                        onToggleAutoPlayNext = {
+                            autoPlayNext = !autoPlayNext
+                            prefs.edit().putBoolean("pref_auto_play_next", autoPlayNext).apply()
+                        },
+                        onToggleAutoSkipIntroOutro = {
+                            autoSkipIntroOutro = !autoSkipIntroOutro
+                            prefs.edit().putBoolean("pref_auto_skip_intro_outro", autoSkipIntroOutro).apply()
+                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                        },
+                        onCycleResolution = { delta ->
+                            val order = listOf("自动", "480P", "720P", "1080P", "4K")
+                            val curIdx = order.indexOf(defaultResolution).let { if (it >= 0) it else 0 }
+                            val next = order[(curIdx + delta + order.size) % order.size]
+                            defaultResolution = next
+                            prefs.edit().putString("pref_default_resolution", next).apply()
+                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                        },
+                        onCyclePlaybackSpeed = { delta ->
+                            val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                            val idx = speeds.indexOfFirst { kotlin.math.abs(it - defaultPlaybackSpeed) < 0.05f }
+                            val baseIdx = if (idx >= 0) idx else 1
+                            val next = speeds[(baseIdx + delta + speeds.size) % speeds.size]
+                            defaultPlaybackSpeed = next
+                            prefs.edit().putFloat("pref_default_speed", next).apply()
+                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                        },
+                        onToggleHdrPassthrough = {
+                            hdrPassthrough = !hdrPassthrough
+                            prefs.edit().putBoolean("pref_hdr_passthrough", hdrPassthrough).apply()
+                        },
+                        onToggleAutoFailover = {
+                            autoFailover = !autoFailover
+                            prefs.edit().putBoolean("pref_auto_failover", autoFailover).apply()
+                        },
+                        onOpenDiagnostics = { showAdvancedDiagnostics = true },
+                        onRequestTogglePinLock = {
+                            if (pinLockEnabled) {
+                                activePinPrompt = ActivePinPrompt(
+                                    purpose = PinPromptPurpose.DISABLE_LOCK_VERIFY,
+                                    title = "关闭分类密码锁",
+                                    subtitle = "请输入当前 4 位访问密码以关闭保护"
                                 )
-                            )
-                        )
-                )
-            }
-
-            if (isFullscreenPreview) {
-                TvFocusChip(
-                    label = "退出全屏",
-                    selected = true,
-                    onClick = { isFullscreenPreview = false },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(24.dp)
-                )
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 28.dp, vertical = 20.dp),
-                    verticalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Bulusky TV",
-                            color = TvTextPrimary,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            TvTopTab.entries.forEach { tab ->
-                                TvFocusChip(
-                                    label = tab.label,
-                                    selected = activeTab == tab,
-                                    onClick = {
-                                        activeTab = tab
-                                        currentChannelIndex = 0
-                                        if (tab == TvTopTab.RESOURCES) {
-                                            showQrSplitScreen = true
-                                        }
-                                    }
+                            } else if (AdultGateHelper.hasPassword(context)) {
+                                TvPinLockManager.setEnabled(context, true)
+                                pinLockEnabled = true
+                                unlockedGroups.clear()
+                                Toast.makeText(context, "已开启分类密码锁", Toast.LENGTH_SHORT).show()
+                            } else {
+                                activePinPrompt = ActivePinPrompt(
+                                    purpose = PinPromptPurpose.ENABLE_LOCK_SET_PIN,
+                                    title = "首次设置访问密码",
+                                    subtitle = "请设置 4 位数字密码保护海外及成人分组"
                                 )
                             }
+                        },
+                        onRequestChangePin = {
+                            if (AdultGateHelper.hasPassword(context)) {
+                                activePinPrompt = ActivePinPrompt(
+                                    purpose = PinPromptPurpose.CHANGE_PIN_VERIFY_OLD,
+                                    title = "验证原密码",
+                                    subtitle = "请输入原 4 位访问密码"
+                                )
+                            } else {
+                                activePinPrompt = ActivePinPrompt(
+                                    purpose = PinPromptPurpose.ENABLE_LOCK_SET_PIN,
+                                    title = "设置访问密码",
+                                    subtitle = "请设置 4 位数字密码"
+                                )
+                            }
+                        },
+                        onRefreshEpg = { refreshEpg(epgUrl, forceRefresh = true) },
+                        onClearWatchHistory = {
+                            watchHistory.clear()
+                            persistStringList("watch_history_json", emptyList())
+                            Toast.makeText(context, "已清空观看历史", Toast.LENGTH_SHORT).show()
+                        },
+                        onClearSearchHistory = {
+                            searchHistory.clear()
+                            persistStringList("search_history_json", emptyList())
+                            Toast.makeText(context, "已清空搜索记录", Toast.LENGTH_SHORT).show()
+                        },
+                        onClearCache = {
+                            Thread({
+                                val res = CacheCleaner.clearAll(context)
+                                val afterBytes = CacheCleaner.getCacheSizeBytes(context)
+                                uiHandler.post {
+                                    cacheSizeBytes = afterBytes
+                                    val freedMb = String.format(Locale.US, "%.1f", res.freedBytes / (1024.0 * 1024.0))
+                                    Toast.makeText(context, "已清理缓存（释放 $freedMb MB）", Toast.LENGTH_SHORT).show()
+                                }
+                            }, "BuluskyClearCache").start()
+                        },
+                        onToggleUpdateMirror = {
+                            useUpdateMirror = !useUpdateMirror
+                            prefs.edit().putBoolean("pref_update_mirror", useUpdateMirror).apply()
+                        }
+                    )
+                }
+
+                else -> {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    player = playerAdapter.getOrCreatePlayer()
+                                    useController = false
+                                }
+                            }
+                        )
+                        if (!isFullscreenPreview) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            colors = listOf(
+                                                TvBgPrimary.copy(alpha = 0.88f),
+                                                TvBgPrimary.copy(alpha = 0.42f),
+                                                Color.Transparent
+                                            )
+                                        )
+                                    )
+                            )
                         }
                     }
 
-                    when (activeTab) {
-                        TvTopTab.SETTINGS -> {
-                            TvCleanSettingsPanel(
-                                qrAccessUrl = qrAccessUrl,
-                                channelCount = allChannels.size,
-                                subscriptionCount = subscriptions.size,
-                                cacheSizeBytes = cacheSizeBytes,
-                                autoSkipIntroOutro = autoSkipIntroOutro,
-                                defaultResolution = defaultResolution,
-                                defaultPlaybackSpeed = defaultPlaybackSpeed,
-                                selectedCategory = activeSettingsCategory,
-                                activeSubDetail = activeSettingsSubDetail,
-                                onSelectCategory = {
-                                    activeSettingsCategory = it
-                                    activeSettingsSubDetail = null
-                                },
-                                onOpenSubDetail = { activeSettingsSubDetail = it },
-                                onCloseSubDetail = { activeSettingsSubDetail = null },
-                                onToggleAutoSkip = {
-                                    autoSkipIntroOutro = !autoSkipIntroOutro
-                                    prefs.edit().putBoolean("pref_auto_skip_intro_outro", autoSkipIntroOutro).apply()
-                                    playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
-                                    statusNotice = if (autoSkipIntroOutro) "已开启自动跳过片头片尾" else "已关闭自动跳过片头片尾"
-                                },
-                                onCycleResolution = {
-                                    val order = listOf("自动", "720P", "1080P", "4K")
-                                    val next = order[(order.indexOf(defaultResolution) + 1) % order.size]
-                                    defaultResolution = next
-                                    prefs.edit().putString("pref_default_resolution", next).apply()
-                                    playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
-                                    statusNotice = "默认清晰度已设为：$next"
-                                },
-                                onCycleSpeed = {
-                                    val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-                                    val idx = speeds.indexOfFirst { kotlin.math.abs(it - defaultPlaybackSpeed) < 0.05f }
-                                    val next = speeds[((if (idx >= 0) idx else 1) + 1) % speeds.size]
-                                    defaultPlaybackSpeed = next
-                                    prefs.edit().putFloat("pref_default_speed", next).apply()
-                                    playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
-                                    statusNotice = "默认倍速已设为：${next}x"
-                                },
-                                onClearCacheAndHistory = {
-                                    Thread({
-                                        val res = CacheCleaner.clearAll(context)
-                                        val afterBytes = CacheCleaner.getCacheSizeBytes(context)
-                                        uiHandler.post {
-                                            prefs.edit().remove("latest_url").remove("latest_name").apply()
-                                            cacheSizeBytes = afterBytes
-                                            val freedMb = String.format(java.util.Locale.US, "%.1f", res.freedBytes / (1024.0 * 1024.0))
-                                            statusNotice = "已清理缓存（释放 $freedMb MB）"
-                                            Toast.makeText(context, statusNotice, Toast.LENGTH_SHORT).show()
-                                        }
-                                    }, "BuluskyClearCache").start()
-                                },
-                                onReloadSubscriptions = {
-                                    reloadAllSubscriptions()
-                                    statusNotice = "正在刷新订阅列表..."
-                                },
-                                onRestartLanServer = {
-                                    onRestartQrServer { restartedUrl ->
-                                        statusNotice = "推源服务已重启：$restartedUrl"
-                                        Toast.makeText(context, "推源服务已重启：$restartedUrl", Toast.LENGTH_SHORT).show()
+                    if (isFullscreenPreview) {
+                        TvFocusChip(
+                            label = "退出全屏",
+                            selected = true,
+                            onClick = {
+                                isFullscreenPreview = false
+                                showOverlayBar = true
+                            },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(28.dp)
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 36.dp, vertical = 24.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Bulusky TV",
+                                    color = TvTextPrimary,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    TvTopTab.entries.forEach { tab ->
+                                        TvFocusChip(
+                                            label = tab.label,
+                                            selected = activeTab == tab,
+                                            onClick = {
+                                                if (tab == TvTopTab.RESOURCES) {
+                                                    showQrSplitScreen = true
+                                                } else {
+                                                    activeTab = tab
+                                                    currentChannelIndex = 0
+                                                }
+                                            }
+                                        )
                                     }
-                                },
-                                onOpenQrSplit = { showQrSplitScreen = true },
-                                onOpenDiagnostics = { showAdvancedDiagnostics = true }
-                            )
-                        }
-                        else -> {
+                                }
+                            }
+
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(1f)
-                                    .padding(vertical = 18.dp),
+                                    .padding(vertical = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(
-                                    modifier = Modifier.width(420.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    modifier = Modifier.width(460.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
                                         text = activeChannel?.name ?: "尚未导入直播频道",
@@ -692,14 +1087,20 @@ private fun TvLiveExperienceScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val subLine = when {
+                                        activeChannel != null && !currentEpgTitle.isNullOrBlank() ->
+                                            "${activeChannel.group} · 正在播出：$currentEpgTitle"
+                                        activeChannel != null ->
+                                            "${activeChannel.group} · ${statusNotice ?: "正在直播"}"
+                                        else ->
+                                            "前往「资源库」或按遥控器菜单键进入设置与扫码推源"
+                                    }
                                     Text(
-                                        text = if (activeChannel != null) {
-                                            "${activeChannel.group} · 正在直播"
-                                        } else {
-                                            "前往「资源库」或按遥控器菜单键扫码推送订阅"
-                                        },
+                                        text = subLine,
                                         color = TvTextSecondary,
-                                        style = MaterialTheme.typography.bodyMedium
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Box(
                                         modifier = Modifier
@@ -719,10 +1120,16 @@ private fun TvLiveExperienceScreen(
                                         TvFocusChip(
                                             label = "全屏播放",
                                             selected = false,
-                                            onClick = { isFullscreenPreview = true }
+                                            onClick = {
+                                                if (activeChannel != null) {
+                                                    isFullscreenPreview = true
+                                                } else {
+                                                    showQrSplitScreen = true
+                                                }
+                                            }
                                         )
                                         TvFocusChip(
-                                            label = "扫码推源",
+                                            label = "线路与扫码",
                                             selected = false,
                                             onClick = { showQrSplitScreen = true }
                                         )
@@ -748,12 +1155,24 @@ private fun TvLiveExperienceScreen(
                                     if (activeTab == TvTopTab.LIVE) {
                                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             items(categories) { cat ->
+                                                val locked = pinLockEnabled &&
+                                                    TvPinLockManager.isGroupProtected(context, cat) &&
+                                                    !unlockedGroups.contains(cat)
                                                 TvFocusChip(
-                                                    label = cat,
+                                                    label = if (locked) "🔒 $cat" else cat,
                                                     selected = selectedCategory == cat,
                                                     onClick = {
-                                                        selectedCategory = cat
-                                                        currentChannelIndex = 0
+                                                        if (locked) {
+                                                            activePinPrompt = ActivePinPrompt(
+                                                                purpose = PinPromptPurpose.UNLOCK_GROUP,
+                                                                title = "解锁分类：$cat",
+                                                                subtitle = "该分组受密码保护，请输入 4 位访问密码",
+                                                                targetGroup = cat
+                                                            )
+                                                        } else {
+                                                            selectedCategory = cat
+                                                            currentChannelIndex = 0
+                                                        }
                                                     }
                                                 )
                                             }
@@ -772,7 +1191,7 @@ private fun TvLiveExperienceScreen(
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Text(
-                                                    text = "暂无可展示频道，打开「扫码推源」用手机发送 M3U 订阅即可开始观看。",
+                                                    text = "暂无可展示频道，打开「线路与扫码」用手机扫码推送 M3U 订阅即可观看。",
                                                     color = TvTextSecondary,
                                                     style = MaterialTheme.typography.bodyMedium
                                                 )
@@ -789,10 +1208,9 @@ private fun TvLiveExperienceScreen(
                                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                                         ) {
                                             itemsIndexed(displayedChannels, key = { _, ch -> ch.id }) { idx, ch ->
-                                                val isSelected = idx == currentChannelIndex
                                                 TvChannelPosterCard(
                                                     channel = ch,
-                                                    selected = isSelected,
+                                                    selected = idx == currentChannelIndex,
                                                     onClick = {
                                                         currentChannelIndex = idx
                                                         isFullscreenPreview = true
@@ -806,6 +1224,71 @@ private fun TvLiveExperienceScreen(
                         }
                     }
                 }
+            }
+
+            if (showSplashIntro) {
+                TvSplashIntroOverlay(onFinished = { showSplashIntro = false })
+            }
+
+            val prompt = activePinPrompt
+            if (prompt != null) {
+                val dialogMode = when (prompt.purpose) {
+                    PinPromptPurpose.ENABLE_LOCK_SET_PIN,
+                    PinPromptPurpose.CHANGE_PIN_SET_NEW -> TvPinDialogMode.SET_NEW
+                    else -> TvPinDialogMode.VERIFY
+                }
+                TvPinLockDialog(
+                    title = prompt.title,
+                    subtitle = prompt.subtitle,
+                    mode = dialogMode,
+                    onVerifyOrSet = { pin ->
+                        when (prompt.purpose) {
+                            PinPromptPurpose.ENABLE_LOCK_SET_PIN,
+                            PinPromptPurpose.CHANGE_PIN_SET_NEW -> {
+                                if (TvPinLockManager.setPasswordDirect(context, pin)) true to ""
+                                else false to "密码需为 4 位数字"
+                            }
+                            else -> AdultGateHelper.verifyOrSet(context, pin)
+                        }
+                    },
+                    onSuccess = {
+                        when (prompt.purpose) {
+                            PinPromptPurpose.UNLOCK_GROUP -> {
+                                prompt.targetGroup?.let { grp ->
+                                    if (!unlockedGroups.contains(grp)) unlockedGroups.add(grp)
+                                    selectedCategory = grp
+                                    currentChannelIndex = 0
+                                }
+                                activePinPrompt = null
+                            }
+                            PinPromptPurpose.ENABLE_LOCK_SET_PIN -> {
+                                pinLockEnabled = true
+                                unlockedGroups.clear()
+                                activePinPrompt = null
+                                Toast.makeText(context, "密码已设置并开启分类保护", Toast.LENGTH_SHORT).show()
+                            }
+                            PinPromptPurpose.DISABLE_LOCK_VERIFY -> {
+                                TvPinLockManager.setEnabled(context, false)
+                                pinLockEnabled = false
+                                activePinPrompt = null
+                                Toast.makeText(context, "已关闭分类密码锁", Toast.LENGTH_SHORT).show()
+                            }
+                            PinPromptPurpose.CHANGE_PIN_VERIFY_OLD -> {
+                                activePinPrompt = ActivePinPrompt(
+                                    purpose = PinPromptPurpose.CHANGE_PIN_SET_NEW,
+                                    title = "设置新密码",
+                                    subtitle = "请输入新的 4 位数字访问密码"
+                                )
+                            }
+                            PinPromptPurpose.CHANGE_PIN_SET_NEW -> {
+                                pinLockEnabled = true
+                                activePinPrompt = null
+                                Toast.makeText(context, "访问密码已更新", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    onDismiss = { activePinPrompt = null }
+                )
             }
         }
     }
@@ -830,7 +1313,7 @@ private fun TvChannelPosterCard(
             }
         ),
         modifier = Modifier
-            .width(176.dp)
+            .width(184.dp)
             .height(92.dp)
             .onFocusChanged { focused = it.isFocused }
             .focusable()
@@ -872,13 +1355,13 @@ private fun TvFocusChip(
     Surface(
         shape = RoundedCornerShape(BuluskyDesignTokens.RADIUS_BUTTON_DP.dp),
         color = when {
-            focused -> TvAccentBlue
-            selected -> TvAccentBlue.copy(alpha = 0.28f)
+            focused -> Color(0xFF394659)
+            selected -> TvAccentCyan.copy(alpha = 0.22f)
             else -> TvBgElevated.copy(alpha = 0.88f)
         },
         border = BorderStroke(
             width = if (focused) 2.dp else 1.dp,
-            color = if (focused) TvAccentCyan else if (selected) TvAccentBlue else Color.White.copy(alpha = 0.14f)
+            color = if (focused) TvAccentCyan else if (selected) TvAccentCyan.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.14f)
         ),
         modifier = modifier
             .onFocusChanged { focused = it.isFocused }
@@ -896,359 +1379,37 @@ private fun TvFocusChip(
 }
 
 @Composable
-private fun TvQrSplitPushScreen(
-    accessUrl: String,
-    subscriptions: List<TvSubscriptionItem>,
-    onToggleSub: (String) -> Unit,
-    onDeleteSub: (String) -> Unit,
-    onBackToLive: () -> Unit
-) {
-    val qrBitmap = remember(accessUrl) { buildQrMatrixBitmap(accessUrl) }
-
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(TvBgPrimary)
-            .padding(28.dp),
-        horizontalArrangement = Arrangement.spacedBy(24.dp)
-    ) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = TvBgSurface,
-            modifier = Modifier
-                .weight(1.15f)
-                .fillMaxHeight()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "已导入订阅源（${subscriptions.size}）",
-                        color = TvTextPrimary,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    TvFocusChip(label = "返回直播", selected = false, onClick = onBackToLive)
-                }
-
-                if (subscriptions.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "暂无订阅源，请在右侧扫码或通过同局域网浏览器推送 M3U 链接。",
-                            color = TvTextSecondary,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    }
-                } else {
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(subscriptions, key = { it.id }) { sub ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = TvBgElevated,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                        Text(
-                                            text = sub.name,
-                                            color = TvTextPrimary,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = sub.url,
-                                            color = TvTextSecondary,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        TvFocusChip(
-                                            label = if (sub.enabled) "已启用" else "已停用",
-                                            selected = sub.enabled,
-                                            onClick = { onToggleSub(sub.id) }
-                                        )
-                                        TvFocusChip(
-                                            label = "删除",
-                                            selected = false,
-                                            onClick = { onDeleteSub(sub.id) }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = TvBgSurface,
-            modifier = Modifier
-                .weight(0.85f)
-                .fillMaxHeight()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Text(
-                    text = "扫码或浏览器推送订阅",
-                    color = TvTextPrimary,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(18.dp))
-                Box(
-                    modifier = Modifier
-                        .size(210.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.White)
-                        .padding(12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        bitmap = qrBitmap.asImageBitmap(),
-                        contentDescription = "局域网推送二维码",
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-                Spacer(Modifier.height(18.dp))
-                Text(
-                    text = accessUrl,
-                    color = TvAccentCyan,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "请确保手机与电视连接同一 Wi‑Fi 或局域网",
-                    color = TvTextSecondary,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TvCleanSettingsPanel(
-    qrAccessUrl: String,
-    channelCount: Int,
-    subscriptionCount: Int,
-    cacheSizeBytes: Long,
-    autoSkipIntroOutro: Boolean,
-    defaultResolution: String,
-    defaultPlaybackSpeed: Float,
-    selectedCategory: String,
-    activeSubDetail: String?,
-    onSelectCategory: (String) -> Unit,
-    onOpenSubDetail: (String) -> Unit,
-    onCloseSubDetail: () -> Unit,
-    onToggleAutoSkip: () -> Unit,
-    onCycleResolution: () -> Unit,
-    onCycleSpeed: () -> Unit,
-    onClearCacheAndHistory: () -> Unit,
-    onReloadSubscriptions: () -> Unit,
-    onRestartLanServer: () -> Unit,
-    onOpenQrSplit: () -> Unit,
-    onOpenDiagnostics: () -> Unit
-) {
-    val cacheMbText = String.format(java.util.Locale.US, "%.1f MB", cacheSizeBytes / (1024.0 * 1024.0))
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = TvBgSurface.copy(alpha = 0.96f),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.fillMaxSize().padding(24.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp)
-        ) {
-            Column(
-                modifier = Modifier.weight(0.32f),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("设置分类", color = TvTextPrimary, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                TvFocusChip(label = "播放与画质", selected = selectedCategory == "PLAYBACK", onClick = { onSelectCategory("PLAYBACK") })
-                TvFocusChip(label = "订阅与推源", selected = selectedCategory == "SOURCE", onClick = { onSelectCategory("SOURCE") })
-                TvFocusChip(label = "存储与诊断", selected = selectedCategory == "STORAGE", onClick = { onSelectCategory("STORAGE") })
-                TvFocusChip(label = "关于与说明", selected = selectedCategory == "ABOUT", onClick = { onSelectCategory("ABOUT") })
-            }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = TvBgElevated.copy(alpha = 0.95f),
-                modifier = Modifier.weight(0.68f).fillMaxHeight()
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(22.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    if (activeSubDetail != null) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(activeSubDetail, color = TvAccentCyan, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            TvFocusChip(label = "返回上一级", selected = true, onClick = onCloseSubDetail)
-                        }
-                        when (activeSubDetail) {
-                            "第三方片源说明" -> Text(
-                                "Bulusky TV 为跨平台音视频播放器框架，外部订阅与片源均由用户或第三方提供；请勿轻信片源中的广告、弹窗或外部链接。",
-                                color = TvTextSecondary,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            "开源许可证" -> Text(
-                                "MIT License - 本项目与相关组件按原样（AS IS）提供，不对可用性与稳定性作明示或暗示担保。",
-                                color = TvTextSecondary,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            else -> Text(
-                                "当前版本 v1.0.68。请通过 GitHub Actions / Releases 获取最新安装包并签名安装。",
-                                color = TvTextSecondary,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                    } else {
-                        when (selectedCategory) {
-                            "SOURCE" -> {
-                                Text("订阅与局域网推源", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text("推源地址：（已导入  个订阅， 个频道）", color = TvTextSecondary)
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    TvFocusChip(label = "扫码推源分栏", selected = true, onClick = onOpenQrSplit)
-                                    TvFocusChip(label = "刷新订阅列表", selected = false, onClick = onReloadSubscriptions)
-                                    TvFocusChip(label = "重启推源服务", selected = false, onClick = onRestartLanServer)
-                                }
-                            }
-                            "STORAGE" -> {
-                                Text("存储与设备诊断", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text("当前缓存占用：", color = TvTextSecondary)
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    TvFocusChip(label = "清理缓存与历史状态", selected = true, onClick = onClearCacheAndHistory)
-                                    TvFocusChip(label = "高级与诊断", selected = false, onClick = onOpenDiagnostics)
-                                }
-                            }
-                            "ABOUT" -> {
-                                Text("关于 Bulusky TV（v1.0.68）", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    TvFocusChip(label = "在线更新说明", selected = true, onClick = { onOpenSubDetail("在线更新说明") })
-                                    TvFocusChip(label = "第三方片源说明", selected = false, onClick = { onOpenSubDetail("第三方片源说明") })
-                                    TvFocusChip(label = "开源许可证", selected = false, onClick = { onOpenSubDetail("开源许可证") })
-                                }
-                            }
-                            else -> {
-                                Text("播放与画质偏好", color = TvTextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text(
-                                    "默认清晰度：  |  默认倍速：x  |  自动跳过片头片尾：",
-                                    color = TvTextSecondary
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    TvFocusChip(
-                                        label = "自动跳过片头片尾：",
-                                        selected = autoSkipIntroOutro,
-                                        onClick = onToggleAutoSkip
-                                    )
-                                    TvFocusChip(
-                                        label = "默认清晰度：",
-                                        selected = false,
-                                        onClick = onCycleResolution
-                                    )
-                                    TvFocusChip(
-                                        label = "默认倍速：x",
-                                        selected = false,
-                                        onClick = onCycleSpeed
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun TvSplashIntroOverlay(onFinished: () -> Unit) {
-    var badgeVisible by remember { mutableStateOf(false) }
-    var titleVisible by remember { mutableStateOf(false) }
-    var fadingOut by remember { mutableStateOf(false) }
+    var visible by remember { mutableStateOf(true) }
     LaunchedEffect(Unit) {
-        badgeVisible = true
-        kotlinx.coroutines.delay(350L)
-        titleVisible = true
-        kotlinx.coroutines.delay(950L)
-        fadingOut = true
-        kotlinx.coroutines.delay(300L)
+        delay(850L)
+        visible = false
         onFinished()
     }
-    val rootAlpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (fadingOut) 0f else 1f,
-        animationSpec = androidx.compose.animation.core.tween(durationMillis = 300),
-        label = "splashRootAlpha"
-    )
-    val titleAlpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (titleVisible) 1f else 0f,
-        animationSpec = androidx.compose.animation.core.tween(durationMillis = 550),
-        label = "splashTitleAlpha"
-    )
-    val badgeScale by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (badgeVisible) 1f else 0.85f,
-        animationSpec = androidx.compose.animation.core.tween(durationMillis = 350),
-        label = "splashBadgeScale"
-    )
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .alpha(rootAlpha)
-            .background(TvBgPrimary),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+    if (visible) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.verticalGradient(listOf(Color(0xFF141820), Color(0xFF1D2432)))),
+            contentAlignment = Alignment.Center
         ) {
-            Surface(
-                shape = androidx.compose.foundation.shape.CircleShape,
-                color = TvAccentCyan.copy(alpha = 0.16f),
-                modifier = Modifier.size(84.dp).scale(badgeScale)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.scale(1.02f).alpha(0.98f)
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Text(
-                        text = "TV",
-                        color = TvAccentCyan,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
+                Text(
+                    text = "Bulusky TV",
+                    color = Color.White,
+                    fontSize = 42.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "4K · HDR · 多源聚合直播与影院播放器",
+                    color = TvAccentCyan,
+                    fontSize = 16.sp
+                )
             }
-            Text(
-                text = "Bulusky TV",
-                color = TvTextPrimary.copy(alpha = titleAlpha.coerceIn(0f, 1f)),
-                style = MaterialTheme.typography.headlineLarge,
-                fontWeight = FontWeight.Bold
-            )
         }
     }
 }
@@ -1258,85 +1419,50 @@ private fun TvAdvancedDiagnosticsScreen(
     deviceModel: String,
     osVersion: String,
     appVersion: String,
+    abi: String,
     maxResolution: String,
     hdrSummary: String,
+    epgCount: Int,
     notice: String,
     onBack: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(TvBgPrimary)
-            .padding(28.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .background(Brush.verticalGradient(listOf(Color(0xFF151922), Color(0xFF1E2430))))
+            .padding(horizontal = 48.dp, vertical = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("高级与诊断", color = TvTextPrimary, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            TvFocusChip(label = "返回", selected = false, onClick = onBack)
+            Text(
+                text = "AI 播放与解码诊断",
+                color = Color.White,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold
+            )
+            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
         }
-        Surface(shape = RoundedCornerShape(14.dp), color = TvBgSurface, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("设备型号：$deviceModel（Android $osVersion）", color = TvTextSecondary)
-                Text("当前版本：v$appVersion", color = TvTextSecondary)
-                Text("输出上限：$maxResolution", color = TvTextSecondary)
-                Text("HDR 支持：$hdrSummary", color = TvTextSecondary)
-                Text("状态记录：$notice", color = TvAccentCyan)
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xFF2B313D),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(26.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("设备型号：$deviceModel（Android $osVersion / $abi）", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("应用版本：v$appVersion", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("硬件解码上限：$maxResolution", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("HDR / 杜比支持：$hdrSummary", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("EPG 节目缓存：$epgCount 条", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("当前状态：$notice", color = Color(0xFF6EE7B7), fontSize = 17.sp)
             }
         }
     }
-}
-
-private fun buildQrMatrixBitmap(payload: String): Bitmap {
-    val size = 21
-    val matrix = Array(size) { BooleanArray(size) }
-
-    fun drawFinder(top: Int, left: Int) {
-        for (r in -1..7) {
-            for (c in -1..7) {
-                val rr = top + r
-                val cc = left + c
-                if (rr !in 0 until size || cc !in 0 until size) continue
-                val border = (r == 0 || r == 6 || c == 0 || c == 6)
-                val center = (r in 2..4 && c in 2..4)
-                matrix[rr][cc] = border || center
-            }
-        }
-    }
-
-    drawFinder(0, 0)
-    drawFinder(0, size - 7)
-    drawFinder(size - 7, 0)
-
-    var hash = 2166136261u
-    payload.toByteArray(Charsets.UTF_8).forEach { b ->
-        hash = (hash xor b.toUInt()) * 16777619u
-    }
-
-    for (r in 0 until size) {
-        for (c in 0 until size) {
-            val inFinder = (r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8)
-            if (inFinder) continue
-            val bitPos = ((r * size + c) + (hash and 31u).toInt()) % 32
-            val bit = ((hash shr bitPos) and 1u) == 1u
-            matrix[r][c] = bit xor ((r + c) % 2 == 0)
-        }
-    }
-
-    val scale = 12
-    val bmp = Bitmap.createBitmap(size * scale, size * scale, Bitmap.Config.ARGB_8888)
-    for (r in 0 until size) {
-        for (c in 0 until size) {
-            val color = if (matrix[r][c]) 0xFF0B0E14.toInt() else 0xFFFFFFFF.toInt()
-            for (dy in 0 until scale) {
-                for (dx in 0 until scale) {
-                    bmp.setPixel(c * scale + dx, r * scale + dy, color)
-                }
-            }
-        }
-    }
-    return bmp
 }
