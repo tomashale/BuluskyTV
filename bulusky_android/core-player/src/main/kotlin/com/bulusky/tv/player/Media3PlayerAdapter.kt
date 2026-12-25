@@ -87,6 +87,8 @@ class Media3PlayerAdapter(
 
     private var exoPlayer: ExoPlayer? = null
     private var autoSkipIntroOutroEnabled: Boolean = false
+    private var hdrPassthroughEnabled: Boolean = true
+    private var onAutoSkipNextCallback: (() -> Unit)? = null
     private var preferredMaxResolution: String = "自动"
     private var preferredPlaybackSpeed: Float = 1.0f
     var dolbyVisionMode: DolbyVisionMode = DolbyVisionMode.AUTO
@@ -254,16 +256,41 @@ class Media3PlayerAdapter(
         }
     }
 
+    fun setOnAutoSkipNext(callback: (() -> Unit)?) {
+        onAutoSkipNextCallback = callback
+    }
+
+    fun evaluateAutoSkipIntroOutro(introSkipSec: Long = 90L, outroLeadSec: Long = 90L) {
+        if (!autoSkipIntroOutroEnabled) return
+        val player = exoPlayer ?: return
+        if (player.isCurrentMediaItemLive) return
+        val durationMs = player.duration
+        val posMs = player.currentPosition
+        if (durationMs <= 180_000L || posMs < 0L) return
+
+        val introMs = introSkipSec * 1000L
+        if (posMs < introMs && durationMs > introMs + 30_000L) {
+            player.seekTo(introMs)
+            return
+        }
+
+        val remainingMs = durationMs - posMs
+        if (remainingMs in 1L..(outroLeadSec * 1000L)) {
+            onAutoSkipNextCallback?.invoke()
+        }
+    }
+
     fun release() {
         exoPlayer?.stop()
         exoPlayer?.release()
         exoPlayer = null
     }
 
-    fun applyPlaybackPreferences(playbackSpeed: Float, maxResolution: String, autoSkipIntroOutro: Boolean) {
+    fun applyPlaybackPreferences(playbackSpeed: Float, maxResolution: String, autoSkipIntroOutro: Boolean, hdrPassthrough: Boolean = true) {
         preferredPlaybackSpeed = playbackSpeed.coerceIn(0.5f, 2.5f)
         preferredMaxResolution = maxResolution.ifBlank { "自动" }
         autoSkipIntroOutroEnabled = autoSkipIntroOutro
+        hdrPassthroughEnabled = hdrPassthrough
         exoPlayer?.let { player ->
             player.setPlaybackSpeed(preferredPlaybackSpeed)
             val builder = player.trackSelectionParameters.buildUpon()
@@ -273,6 +300,9 @@ class Media3PlayerAdapter(
                 "1080P" -> builder.setMaxVideoSize(1920, 1080)
                 "4K" -> builder.setMaxVideoSize(3840, 2160)
                 else -> builder.clearVideoSizeConstraints()
+            }
+            if (!hdrPassthroughEnabled) {
+                builder.setPreferredVideoMimeTypes("video/avc", "video/hevc")
             }
             player.trackSelectionParameters = builder.build()
         }

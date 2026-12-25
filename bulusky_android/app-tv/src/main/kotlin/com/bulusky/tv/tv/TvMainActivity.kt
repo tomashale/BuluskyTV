@@ -97,6 +97,7 @@ private val TvTextSecondary = Color(BuluskyDesignTokens.TEXT_SECONDARY)
 private enum class TvTopTab(val label: String) {
     LIVE("直播"),
     FAVORITES("收藏"),
+    SEARCH("搜索"),
     RESOURCES("资源库"),
     SETTINGS("设置")
 }
@@ -307,6 +308,9 @@ private fun TvLiveExperienceScreen(
 
     var activeTab by remember { mutableStateOf(TvTopTab.LIVE) }
     var selectedCategory by remember { mutableStateOf("全部频道") }
+    var searchQuery by remember { mutableStateOf("") }
+    var customLockedGroups by remember { mutableStateOf(TvPinLockManager.getCustomLockedGroups(context)) }
+    var liveProgressFraction by remember { mutableFloatStateOf(0f) }
     var showOverlayBar by remember { mutableStateOf(true) }
     var showQrSplitScreen by remember { mutableStateOf(false) }
     var showAdvancedDiagnostics by remember { mutableStateOf(false) }
@@ -354,7 +358,7 @@ private fun TvLiveExperienceScreen(
         listOf("全部频道") + dynamicGroups
     }
 
-    val displayedChannels = remember(activeTab, selectedCategory, allChannels.size, favoriteIds.size, pinLockEnabled, unlockedGroups.size) {
+    val displayedChannels = remember(activeTab, selectedCategory, searchQuery, allChannels.size, favoriteIds.size, pinLockEnabled, unlockedGroups.size, customLockedGroups.size) {
         fun isAllowed(ch: TvChannelItem): Boolean {
             return !pinLockEnabled ||
                 !TvPinLockManager.isGroupProtected(context, ch.group) ||
@@ -362,6 +366,13 @@ private fun TvLiveExperienceScreen(
         }
         when (activeTab) {
             TvTopTab.FAVORITES -> allChannels.filter { favoriteIds.contains(it.id) && isAllowed(it) }
+            TvTopTab.SEARCH -> {
+                val q = searchQuery.trim()
+                if (q.isEmpty()) allChannels.filter { isAllowed(it) }
+                else allChannels.filter {
+                    isAllowed(it) && (it.name.contains(q, ignoreCase = true) || it.group.contains(q, ignoreCase = true))
+                }
+            }
             else -> if (selectedCategory == "全部频道") {
                 allChannels.filter { isAllowed(it) }
             } else {
@@ -372,12 +383,62 @@ private fun TvLiveExperienceScreen(
 
     val activeChannel = displayedChannels.getOrNull(currentChannelIndex) ?: displayedChannels.firstOrNull()
 
-    val currentEpgTitle = remember(activeChannel?.id, epgRefreshTick) {
+    fun parseXmltvEpochMs(raw: String): Long? {
+        val digits = raw.takeWhile { it.isDigit() }
+        if (digits.length < 12) return null
+        return runCatching {
+            val year = digits.substring(0, 4).toInt()
+            val month = digits.substring(4, 6).toInt() - 1
+            val day = digits.substring(6, 8).toInt()
+            val hour = digits.substring(8, 10).toInt()
+            val min = digits.substring(10, 12).toInt()
+            val sec = if (digits.length >= 14) digits.substring(12, 14).toInt() else 0
+            val cal = java.util.GregorianCalendar(java.util.TimeZone.getDefault())
+            cal.set(year, month, day, hour, min, sec)
+            cal.set(java.util.Calendar.MILLISECOND, 0)
+            cal.timeInMillis
+        }.getOrNull()
+    }
+
+    val currentEpgTitle = remember(activeChannel?.id, activeChannel?.name, epgRefreshTick) {
         if (activeChannel == null || epgProgramCount <= 0) {
             null
         } else {
             val progs = epgEngine.lookup(activeChannel.tvgId.ifBlank { null }, activeChannel.name)
-            progs.firstOrNull()?.title
+            val nowMs = System.currentTimeMillis()
+            val matched = progs.firstOrNull { p ->
+                val s = parseXmltvEpochMs(p.start)
+                val e = parseXmltvEpochMs(p.stop)
+                s != null && e != null && nowMs in s..e
+            }
+            val nextProg = progs.firstOrNull { p ->
+                val s = parseXmltvEpochMs(p.start)
+                s != null && s > nowMs
+            }
+            when {
+                matched != null && nextProg != null -> " → 下一档："
+                matched != null -> matched.title
+                nextProg != null -> "即将播出："
+                else -> progs.firstOrNull()?.title
+            }
+        }
+    }
+
+    LaunchedEffect(activeChannel?.id, activeStreamUrl, autoSkipIntroOutro, autoPlayNext) {
+        playerAdapter.setOnAutoSkipNext {
+            if (autoPlayNext && displayedChannels.size > 1) {
+                currentChannelIndex = (currentChannelIndex + 1) % displayedChannels.size
+            }
+        }
+        while (true) {
+            delay(1500L)
+            val exo = runCatching { playerAdapter.getOrCreatePlayer() }.getOrNull()
+            if (exo != null && exo.duration > 0L && exo.currentPosition >= 0L) {
+                liveProgressFraction = (exo.currentPosition.toFloat() / exo.duration.toFloat()).coerceIn(0.02f, 1f)
+            } else {
+                liveProgressFraction = if (activeChannel != null) 0.35f else 0.08f
+            }
+            playerAdapter.evaluateAutoSkipIntroOutro()
         }
     }
 
@@ -420,7 +481,7 @@ private fun TvLiveExperienceScreen(
         activeStreamUrl = clean
         runCatching {
             val player = playerAdapter.getOrCreatePlayer()
-            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro, hdrPassthrough)
             player.setMediaItem(MediaItem.fromUri(clean))
             player.prepare()
             player.playWhenReady = true
@@ -679,7 +740,7 @@ private fun TvLiveExperienceScreen(
     LaunchedEffect(activeChannel?.id, activeChannel?.url) {
         val ch = activeChannel ?: return@LaunchedEffect
         recordWatchHistory(ch)
-        playStreamDirect(ch.url, ch.name)
+        playStreamDirect(ch.url, ch.name, ch.group, ch.tvgId)
     }
 
     DisposableEffect(playerAdapter) {
@@ -694,7 +755,7 @@ private fun TvLiveExperienceScreen(
                     if (backup != null) {
                         uiHandler.post {
                             statusNotice = "主线路异常，已自动切换备用线路：${ch.name}"
-                            playStreamDirect(backup.url, ch.name)
+                            playStreamDirect(backup.url, ch.name, ch.group, ch.tvgId)
                         }
                         return
                     }
@@ -766,7 +827,7 @@ private fun TvLiveExperienceScreen(
                 else -> false
             }
         }
-        playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+        playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro, hdrPassthrough)
         onDispose {
             uiHandler.removeCallbacksAndMessages(null)
             playerAdapter.release()
@@ -899,7 +960,7 @@ private fun TvLiveExperienceScreen(
                         onToggleAutoSkipIntroOutro = {
                             autoSkipIntroOutro = !autoSkipIntroOutro
                             prefs.edit().putBoolean("pref_auto_skip_intro_outro", autoSkipIntroOutro).apply()
-                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro, hdrPassthrough)
                         },
                         onCycleResolution = { delta ->
                             val order = listOf("自动", "480P", "720P", "1080P", "4K")
@@ -907,7 +968,7 @@ private fun TvLiveExperienceScreen(
                             val next = order[(curIdx + delta + order.size) % order.size]
                             defaultResolution = next
                             prefs.edit().putString("pref_default_resolution", next).apply()
-                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro, hdrPassthrough)
                         },
                         onCyclePlaybackSpeed = { delta ->
                             val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -916,7 +977,7 @@ private fun TvLiveExperienceScreen(
                             val next = speeds[(baseIdx + delta + speeds.size) % speeds.size]
                             defaultPlaybackSpeed = next
                             prefs.edit().putFloat("pref_default_speed", next).apply()
-                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro)
+                            playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro, hdrPassthrough)
                         },
                         onToggleHdrPassthrough = {
                             hdrPassthrough = !hdrPassthrough
@@ -947,6 +1008,7 @@ private fun TvLiveExperienceScreen(
                                 )
                             }
                         },
+                        onToggleCustomGroup = { grpName ->\n                            TvPinLockManager.toggleCustomLockedGroup(context, grpName)\n                            customLockedGroups = TvPinLockManager.getCustomLockedGroups(context)\n                        },\n                        onToggleCustomGroup = { grpName -> TvPinLockManager.toggleCustomLockedGroup(context, grpName); customLockedGroups = TvPinLockManager.getCustomLockedGroups(context) },
                         onRequestChangePin = {
                             if (AdultGateHelper.hasPassword(context)) {
                                 activePinPrompt = ActivePinPrompt(
@@ -1111,7 +1173,7 @@ private fun TvLiveExperienceScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .fillMaxWidth(if (activeChannel != null) 0.65f else 0.12f)
+                                                .fillMaxWidth(liveProgressFraction)
                                                 .fillMaxHeight()
                                                 .background(TvAccentCyan)
                                         )
@@ -1152,6 +1214,41 @@ private fun TvLiveExperienceScreen(
 
                             if (showOverlayBar) {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (activeTab == TvTopTab.SEARCH) {
+                                        val presets = listOf("全部", "CCTV", "卫视", "4K", "体育", "电影", "新闻")
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            items(presets) { kw ->
+                                                val chosen = if (kw == "全部") searchQuery.isBlank() else searchQuery.equals(kw, ignoreCase = true)
+                                                TvFocusChip(
+                                                    label = kw,
+                                                    selected = chosen,
+                                                    onClick = {
+                                                        val nextQ = if (kw == "全部") "" else kw
+                                                        searchQuery = nextQ
+                                                        currentChannelIndex = 0
+                                                        if (nextQ.isNotBlank()) {
+                                                            searchHistory.remove(nextQ)
+                                                            searchHistory.add(0, nextQ)
+                                                            while (searchHistory.size > 30) searchHistory.removeAt(searchHistory.lastIndex)
+                                                            persistStringList("search_history_json", searchHistory)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (activeTab == TvTopTab.SEARCH) {
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            items(listOf("全部", "CCTV", "卫视", "4K", "体育", "电影", "新闻")) { kw ->
+                                                val chosen = if (kw == "全部") searchQuery.isBlank() else searchQuery.equals(kw, ignoreCase = true)
+                                                TvFocusChip(label = kw, selected = chosen, onClick = {
+                                                    val nextQ = if (kw == "全部") "" else kw
+                                                    searchQuery = nextQ; currentChannelIndex = 0
+                                                    if (nextQ.isNotBlank()) { searchHistory.remove(nextQ); searchHistory.add(0, nextQ); while (searchHistory.size > 30) searchHistory.removeAt(searchHistory.lastIndex); persistStringList("search_history_json", searchHistory) }
+                                                })
+                                            }
+                                        }
+                                    }
                                     if (activeTab == TvTopTab.LIVE) {
                                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             items(categories) { cat ->
@@ -1466,3 +1563,5 @@ private fun TvAdvancedDiagnosticsScreen(
         }
     }
 }
+
+

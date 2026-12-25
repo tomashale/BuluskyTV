@@ -92,6 +92,8 @@ data class PandaSettingsState(
     val watchHistoryCount: Int,
     val searchHistoryCount: Int,
     val cacheSizeBytes: Long,
+    val availableGroups: List<String> = emptyList(),
+    val customLockedGroups: Set<String> = emptySet(),
     val subscriptionCount: Int,
     val channelCount: Int
 )
@@ -132,6 +134,7 @@ fun TvPandaSettingsScreen(
     onOpenDiagnostics: () -> Unit,
     onRequestTogglePinLock: () -> Unit,
     onRequestChangePin: () -> Unit,
+    onToggleCustomGroup: (String) -> Unit = {},
     onRefreshEpg: () -> Unit,
     onClearWatchHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
@@ -241,6 +244,14 @@ fun TvPandaSettingsScreen(
                     onToggleSource = onToggleSource,
                     onDeleteSource = onDeleteSource,
                     onRestartLanServer = onRestartLanServer,
+                    onBack = { subPage = PandaSubPage.MAIN }
+                )
+            }
+            PandaSubPage.PROTECTED_GROUPS -> {
+                TvProtectedGroupsScreen(
+                    groups = state.availableGroups,
+                    selectedGroups = state.customLockedGroups,
+                    onToggleGroup = onToggleCustomGroup,
                     onBack = { subPage = PandaSubPage.MAIN }
                 )
             }
@@ -389,6 +400,13 @@ fun TvPandaSettingsScreen(
                                 title = "设置 / 修改访问密码",
                                 rightText = if (state.pinLockEnabled) "已设密码" else "未设置",
                                 onClick = onRequestChangePin
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "自定义受保护分组",
+                                rightText = "已选  个",
+                                onClick = { subPage = PandaSubPage.PROTECTED_GROUPS }
                             )
                         }
 
@@ -540,11 +558,11 @@ fun TvPandaSourcesSplitScreen(
                 }
                 if (vodSources.isEmpty()) {
                     item {
-                        SourceSplitRow(
-                            name = "默认聚合点播线路",
-                            enabled = true,
-                            onToggle = {},
-                            onDelete = null
+                        Text(
+                            text = "暂无点播线路，可通过右侧手机扫码推送点播源",
+                            color = PandaTextSub,
+                            fontSize = 15.sp,
+                            modifier = Modifier.padding(vertical = 10.dp)
                         )
                     }
                 } else {
@@ -1089,3 +1107,56 @@ Bulusky TV 是一款跨平台本地与网络媒体播放器，本身不内置、
 
 请勿轻信任何第三方片源中插播的广告信息，切勿随意点击广告链接、扫码、付款或填写个人敏感信息。
 """
+
+@Composable
+private fun TvProtectedGroupsScreen(
+    groups: List<String>,
+    selectedGroups: Set<String>,
+    onToggleGroup: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 48.dp, vertical = 28.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "自定义受保护分组",
+                color = PandaTextMain,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold
+            )
+            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+        }
+        Spacer(modifier = Modifier.height(16.dp))
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (groups.isEmpty()) {
+                item {
+                    Text(
+                        text = "当前暂无频道分组，导入订阅后可在此勾选需要密码保护的分组",
+                        color = PandaTextSub,
+                        fontSize = 16.sp
+                    )
+                }
+            } else {
+                items(groups, key = { it }) { grp ->
+                    val locked = selectedGroups.contains(grp)
+                    PandaToggleRow(
+                        title = grp,
+                        checked = locked,
+                        onToggle = { onToggleGroup(grp) }
+                    )
+                }
+            }
+        }
+    }
+}
