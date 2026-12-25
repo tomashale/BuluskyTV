@@ -99,8 +99,11 @@ data class PandaSettingsState(
 )
 
 enum class PandaSubPage {
+    MAIN,
     SOURCES_SPLIT,
-    PROTECTED_GROUPS
+    PROTECTED_GROUPS,
+    OPEN_SOURCE_LICENSE,
+    THIRD_PARTY_NOTICE
 }
 
 private enum class PandaUpdatePhase {
