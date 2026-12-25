@@ -475,16 +475,21 @@ private fun TvLiveExperienceScreen(
         persistStringList("watch_history_json", watchHistory)
     }
 
-    fun playStreamDirect(url: String, channelName: String) {
+    fun playStreamDirect(url: String, channelName: String, groupName: String = "直播", tvgId: String = "") {
         val clean = url.trim()
         if (clean.isEmpty()) return
         activeStreamUrl = clean
         runCatching {
-            val player = playerAdapter.getOrCreatePlayer()
             playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, defaultResolution, autoSkipIntroOutro, hdrPassthrough)
-            player.setMediaItem(MediaItem.fromUri(clean))
-            player.prepare()
-            player.playWhenReady = true
+            playerAdapter.playChannel(
+                com.bulusky.tv.core.Channel(
+                    id = channelName.hashCode().toString(),
+                    name = channelName,
+                    streamUrl = clean,
+                    group = groupName,
+                    tvgId = tvgId.ifBlank { null }
+                )
+            )
             statusNotice = "正在播放：$channelName"
         }.onFailure { err ->
             statusNotice = "播放启动失败：${err.message ?: "未知错误"}"
