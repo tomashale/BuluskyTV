@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.92" android:scaleY="0.92">
+        <!-- 外圈柔和青色光晕 -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#22D3EE"
+            android:strokeAlpha="0.18"
+            android:strokeWidth="7.5"
+            android:pathData="M37,25 L71,25 A12,12 0 0,1 83,37 L83,71 A12,12 0 0,1 71,83 L37,83 A12,12 0 0,1 25,71 L25,37 A12,12 0 0,1 37,25 Z" />
+        <path
+            android:fillColor="#060D1E"
+            android:fillAlpha="0.92"
+            android:strokeColor="#38BDF8"
+            android:strokeAlpha="0.50"
+            android:strokeWidth="4.2"
+            android:pathData="M37,25 L71,25 A12,12 0 0,1 83,37 L83,71 A12,12 0 0,1 71,83 L37,83 A12,12 0 0,1 25,71 L25,37 A12,12 0 0,1 37,25 Z" />
+        <!-- 主圆角冰青边框 -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#67E8F9"
+            android:strokeAlpha="0.95"
+            android:strokeWidth="2.2"
+            android:pathData="M37,25 L71,25 A12,12 0 0,1 83,37 L83,71 A12,12 0 0,1 71,83 L37,83 A12,12 0 0,1 25,71 L25,37 A12,12 0 0,1 37,25 Z" />
+        <!-- 内圈微弱深蓝玻璃内影 -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#0EA5E9"
+            android:strokeAlpha="0.28"
+            android:strokeWidth="1.2"
+            android:pathData="M38.5,28.5 L69.5,28.5 A10,10 0 0,1 79.5,38.5 L79.5,69.5 A10,10 0 0,1 69.5,79.5 L38.5,79.5 A10,10 0 0,1 28.5,69.5 L28.5,38.5 A10,10 0 0,1 38.5,28.5 Z" />
+        <!-- 右上角玻璃反光高光弧 -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#E0F2FE"
+            android:strokeAlpha="0.95"
+            android:strokeWidth="2.0"
+            android:strokeLineCap="round"
+            android:pathData="M67,25.5 L71,25.5 A11.5,11.5 0 0,1 82.5,37 L82.5,43" />
+        <!-- 播放三角发光外晕 -->
+        <path
+            android:fillColor="#22D3EE"
+            android:fillAlpha="0.30"
+            android:strokeColor="#22D3EE"
+            android:strokeAlpha="0.35"
+            android:strokeWidth="4.2"
+            android:strokeLineJoin="round"
+            android:pathData="M46,41.5 L67.5,54 L46,66.5 Z" />
+        <!-- 播放三角主体 -->
+        <path
+            android:fillColor="#38BDF8"
+            android:strokeColor="#67E8F9"
+            android:strokeWidth="1.4"
+            android:strokeLineJoin="round"
+            android:pathData="M46,41.5 L67.5,54 L46,66.5 Z" />
+        <!-- 播放三角内部高光层 -->
+        <path
+            android:fillColor="#A5F3FC"
+            android:fillAlpha="0.85"
+            android:pathData="M48,45 L63,54 L48,63 Z" />
+    </group>
+</vector>

@@ -150,6 +150,9 @@ fun TvPandaSettingsScreen(
     var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
     var downloadProgress by remember { mutableIntStateOf(0) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var securityUnlocked by remember { mutableStateOf(false) }
+    var versionTapCount by remember { mutableStateOf(0) }
+    var lastVersionTapAt by remember { mutableStateOf(0L) }
 
     fun triggerCheckUpdate() {
         if (updatePhase == PandaUpdatePhase.CHECKING || updatePhase == PandaUpdatePhase.DOWNLOADING) return
@@ -388,6 +391,7 @@ fun TvPandaSettingsScreen(
                             )
                         }
 
+                        if (securityUnlocked) {
                         item { PandaSectionHeader("安全与隐私") }
                         item {
                             PandaToggleRow(
@@ -409,6 +413,7 @@ fun TvPandaSettingsScreen(
                                 rightText = "已选  个",
                                 onClick = { subPage = PandaSubPage.PROTECTED_GROUPS }
                             )
+                        }
                         }
 
                         item { PandaSectionHeader("数据") }
@@ -453,9 +458,20 @@ fun TvPandaSettingsScreen(
                                 rightText = updateRight,
                                 rightHighlightMint = updatePhase == PandaUpdatePhase.FOUND || updatePhase == PandaUpdatePhase.DOWNLOADING,
                                 onClick = {
-                                    if (updatePhase == PandaUpdatePhase.FOUND && updateResult != null) {
+                                    val now = System.currentTimeMillis()
+                                    versionTapCount = if (now - lastVersionTapAt <= 1500L) versionTapCount + 1 else 1
+                                    lastVersionTapAt = now
+                                    if (versionTapCount >= 4) {
+                                        versionTapCount = 0
+                                        if (!securityUnlocked) {
+                                            securityUnlocked = true
+                                            Toast.makeText(context, "已解锁「安全与隐私」，请向上滚动查看", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "「安全与隐私」已处于显示状态", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } else if (updatePhase == PandaUpdatePhase.FOUND && updateResult != null) {
                                         showUpdateDialog = true
-                                    } else {
+                                    } else if (versionTapCount == 1) {
                                         triggerCheckUpdate()
                                     }
                                 }
