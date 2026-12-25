@@ -1560,7 +1560,14 @@ private fun TvAdvancedDiagnosticsScreen(
             Column(
                 modifier = Modifier.padding(26.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("设备型号：$deviceModel（Android $osVersion / $abi）", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("应用版本：v$appVersion", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("硬件解码上限：$maxResolution", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("HDR / 杜比支持：$hdrSummary", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("EPG 节目缓存：$epgCount 条", color = Color(0xFFF3F6FA), fontSize = 17.sp)
+                Text("当前状态：$notice", color = Color(0xFF6EE7B7), fontSize = 17.sp)
+            }
         }
     }
 }
-)
