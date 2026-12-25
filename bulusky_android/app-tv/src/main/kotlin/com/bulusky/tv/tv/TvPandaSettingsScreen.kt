@@ -98,11 +98,9 @@ data class PandaSettingsState(
     val channelCount: Int
 )
 
-private enum class PandaSubPage {
-    MAIN,
+enum class PandaSubPage {
     SOURCES_SPLIT,
-    OPEN_SOURCE_LICENSE,
-    THIRD_PARTY_NOTICE
+    PROTECTED_GROUPS
 }
 
 private enum class PandaUpdatePhase {
