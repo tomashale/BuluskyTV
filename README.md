@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 # Bulusky TV
 
@@ -65,3 +65,12 @@
 ## 免责声明
 
 本项目仅作为开源跨平台媒体播放器技术实现与个人学习交流使用，不提供、不存储、不分发任何音视频流媒体节目或第三方源地址。用户导入的任何订阅源及外部链接均由第三方提供，相关可用性、内容合规性与安全风险由用户自行判断与承担。
+
+## 鐣岄潰棰勮
+
+> 浠ヤ笅涓烘寜 Windows 绔摑鐗堢敓鎴愮殑鐣岄潰鏁堟灉鍥撅紝姣忎釜绔?3 寮狅紝Logo 宸茬粺涓€锛涘疄鏈烘垨妯℃嫙鍣ㄩ獙鏀舵埅鍥惧畬鎴愬悗灏嗘浛鎹负鐪熷疄鎴浘銆?
+| iOS / iPadOS | Android TV | macOS / Windows 妗岄潰绔?|
+| :---: | :---: | :---: |
+| ![iOS Home](docs/screenshots/ios-home.png) | ![TV Home](docs/screenshots/tv-home.png) | ![Desktop Home](docs/screenshots/desktop-home.png) |
+| ![iOS Live](docs/screenshots/ios-live.png) | ![TV Live](docs/screenshots/tv-live.png) | ![Desktop Live](docs/screenshots/desktop-live.png) |
+| ![iOS Detail](docs/screenshots/ios-detail.png) | ![TV Detail](docs/screenshots/tv-detail.png) | ![Desktop Settings](docs/screenshots/desktop-settings.png) |
