@@ -12,15 +12,27 @@
       </LinearGradientBrush>
     </Grid.Background>
     <Grid RowDefinitions="64,*">
-      <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="24,10">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="24,10">
         <TextBlock Text="▶ Bulusky" FontSize="24" FontWeight="Bold" Foreground="#7FE7FF" VerticalAlignment="Center" />
         <TextBox x:Name="SubscriptionBox" Grid.Column="1" Margin="24,0" Watermark="粘贴 M3U 订阅链接" VerticalAlignment="Center" />
         <Button x:Name="ImportButton" Grid.Column="2" Content="导入" Margin="0,0,10,0" />
-        <Button x:Name="StopButton" Grid.Column="3" Content="停止" />
+        <Button x:Name="StopButton" Grid.Column="3" Content="停止" Margin="0,0,10,0" />
+        <Button x:Name="FavoriteButton" Grid.Column="4" Content="喜欢" Margin="0,0,10,0" />
+        <Button x:Name="FullscreenButton" Grid.Column="5" Content="全屏" />
       </Grid>
       <Grid Grid.Row="1" ColumnDefinitions="360,*">
         <Grid RowDefinitions="Auto,*" Margin="18,8,8,18">
-          <TextBlock x:Name="StatusText" Text="导入订阅后选择频道播放" Foreground="#B9D6E8" Margin="4,0,0,10" />
+          <StackPanel Margin="4,0,0,10" Spacing="8">
+            <TextBlock x:Name="StatusText" Text="导入订阅后选择频道播放" Foreground="#B9D6E8" />
+            <TextBox x:Name="SearchBox" Watermark="搜索频道" />
+            <ComboBox x:Name="CategoryBox" SelectedIndex="0">
+              <ComboBoxItem Content="全部" /><ComboBoxItem Content="国家" /><ComboBoxItem Content="语言" />
+              <ComboBoxItem Content="电影" /><ComboBoxItem Content="体育" /><ComboBoxItem Content="新闻" />
+              <ComboBoxItem Content="少儿" /><ComboBoxItem Content="时尚旅游" /><ComboBoxItem Content="喜欢" />
+            </ComboBox>
+            <TextBox x:Name="EpgBox" Watermark="EPG XMLTV 链接（可选）" />
+            <TextBlock x:Name="EpgText" Text="" Foreground="#8FD8F2" TextWrapping="Wrap" />
+          </StackPanel>
           <ListBox x:Name="ChannelList" Grid.Row="1" Background="#22000000" />
         </Grid>
         <Border Grid.Column="1" Margin="8,8,18,18" CornerRadius="18" ClipToBounds="True" Background="#050B14">
