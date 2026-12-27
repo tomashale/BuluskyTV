@@ -10,7 +10,7 @@ struct BuluskyMacApp: App {
     @StateObject private var vodStore = VodSourceStore()
 
     var body: some Scene {
-        WindowGroup("Bulusky TV") {
+        WindowGroup("Bulusky") {
             MacWorkspaceView()
                 .environmentObject(state)
                 .environmentObject(vodStore)

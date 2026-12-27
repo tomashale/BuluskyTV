@@ -450,7 +450,7 @@ public struct MediaProfileSettingsView: View {
                 }
             }
             Section("关于") {
-                LabeledContent("应用名称", value: "Bulusky TV")
+                LabeledContent("应用名称", value: "Bulusky")
                 LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0")
             }
         }
@@ -463,12 +463,12 @@ public struct MediaAdvancedDiagnosticsView: View {
     public var body: some View {
         List {
             Section("播放引擎与策略") {
-                LabeledContent("解码引擎", value: "AVPlayer / VLCKit(FFmpeg)")
+                LabeledContent("解码引擎", value: "AVPlayer（系统解码）")
                 LabeledContent("自动切核/切源", value: "已启用策略模块")
                 LabeledContent("AI 实时字幕", value: "需配置本地 Whisper 地址")
             }
             Section("版本信息") {
-                LabeledContent("应用名称", value: "Bulusky TV")
+                LabeledContent("应用名称", value: "Bulusky")
                 LabeledContent("版本号", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0")
             }
         }

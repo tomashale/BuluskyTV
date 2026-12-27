@@ -278,7 +278,7 @@ private struct IOSSettingsTab: View {
                 }
 
                 Section("关于") {
-                    LabeledContent("应用名称", value: "Bulusky TV")
+                    LabeledContent("应用名称", value: "Bulusky")
                     LabeledContent(
                         "版本号",
                         value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"

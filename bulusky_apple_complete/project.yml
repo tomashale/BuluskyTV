@@ -4,6 +4,7 @@ options:
   deploymentTarget:
     iOS: '17.0'
     macOS: '14.0'
+    tvOS: '17.0'
 packages:
   BuluskyLocal:
     path: .
@@ -28,7 +29,7 @@ targets:
     info:
       path: Apps/iOS/Info.plist
       properties:
-        CFBundleDisplayName: Bulusky TV
+        CFBundleDisplayName: Bulusky
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
@@ -57,7 +58,7 @@ targets:
     info:
       path: Apps/iPadOS/Info.plist
       properties:
-        CFBundleDisplayName: Bulusky TV iPad
+        CFBundleDisplayName: Bulusky
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
@@ -86,7 +87,7 @@ targets:
     info:
       path: Apps/macOS/Info.plist
       properties:
-        CFBundleDisplayName: Bulusky TV
+        CFBundleDisplayName: Bulusky
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSMinimumSystemVersion: '14.0'
@@ -104,4 +105,32 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.macos
         PRODUCT_NAME: BuluskyMacOS
         ENABLE_APP_SANDBOX: false
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  BuluskyTVOS:
+    type: application
+    platform: tvOS
+    sources:
+    - path: Apps/tvOS
+    - path: Apps/Shared
+    - path: Assets.xcassets
+    info:
+      path: Apps/tvOS/Info.plist
+      properties:
+        CFBundleDisplayName: Bulusky
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    dependencies:
+    - package: BuluskyLocal
+      product: BuluskyCore
+    - package: BuluskyLocal
+      product: BuluskyAppleShared
+    - package: VLCKit
+      product: VLCKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.tvos
+        PRODUCT_NAME: BuluskyTVOS
+        TARGETED_DEVICE_FAMILY: '3'
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

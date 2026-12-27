@@ -80,7 +80,7 @@ struct IPadWorkspaceView: View {
                     LabeledContent("最近播放", value: "\(state.recentChannelKeys.count)")
                 }
             }
-            .navigationTitle("Bulusky TV")
+            .navigationTitle("Bulusky")
         } content: {
             Group {
                 if !state.showAllChannels && state.isCategoryLocked(state.selectedCategory) {
