@@ -1,0 +1,32 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vlc="clr-namespace:LibVLCSharp.Avalonia;assembly=LibVLCSharp.Avalonia"
+        x:Class="Bulusky.Linux.MainWindow"
+        Title="Bulusky" Width="1440" Height="860" MinWidth="960" MinHeight="600">
+  <Grid>
+    <Grid.Background>
+      <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Offset="0" Color="#07111F" />
+        <GradientStop Offset="0.55" Color="#0A2438" />
+        <GradientStop Offset="1" Color="#07111F" />
+      </LinearGradientBrush>
+    </Grid.Background>
+    <Grid RowDefinitions="64,*">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="24,10">
+        <TextBlock Text="▶ Bulusky" FontSize="24" FontWeight="Bold" Foreground="#7FE7FF" VerticalAlignment="Center" />
+        <TextBox x:Name="SubscriptionBox" Grid.Column="1" Margin="24,0" Watermark="粘贴 M3U 订阅链接" VerticalAlignment="Center" />
+        <Button x:Name="ImportButton" Grid.Column="2" Content="导入" Margin="0,0,10,0" />
+        <Button x:Name="StopButton" Grid.Column="3" Content="停止" />
+      </Grid>
+      <Grid Grid.Row="1" ColumnDefinitions="360,*">
+        <Grid RowDefinitions="Auto,*" Margin="18,8,8,18">
+          <TextBlock x:Name="StatusText" Text="导入订阅后选择频道播放" Foreground="#B9D6E8" Margin="4,0,0,10" />
+          <ListBox x:Name="ChannelList" Grid.Row="1" Background="#22000000" />
+        </Grid>
+        <Border Grid.Column="1" Margin="8,8,18,18" CornerRadius="18" ClipToBounds="True" Background="#050B14">
+          <vlc:VideoView x:Name="PlayerView" />
+        </Border>
+      </Grid>
+    </Grid>
+  </Grid>
+</Window>

@@ -1,0 +1,43 @@
+name: Linux Ubuntu Build
+on:
+  push:
+    paths:
+      - bulusky_linux/**
+      - .github/workflows/linux-build.yml
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        rid: [linux-x64, linux-arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Publish Bulusky for Linux
+        run: |
+          dotnet publish bulusky_linux/Bulusky.Linux.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o dist/${{ matrix.rid }}
+          tar -czf dist/Bulusky-Linux-${{ matrix.rid }}.tar.gz -C dist/${{ matrix.rid }} .
+          ls -lh dist/*.tar.gz
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulusky-linux-${{ matrix.rid }}
+          path: dist/Bulusky-Linux-${{ matrix.rid }}.tar.gz
+          if-no-files-found: error
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/Bulusky-Linux-${{ matrix.rid }}.tar.gz
