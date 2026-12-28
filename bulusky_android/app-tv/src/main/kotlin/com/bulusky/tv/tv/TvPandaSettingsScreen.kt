@@ -59,6 +59,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.bulusky.tv.data.UpdateCheckResult
 import com.bulusky.tv.data.UpdateChecker
 
@@ -101,7 +111,26 @@ data class PandaSettingsState(
     val customLockedGroups: Set<String> = emptySet(),
     val subscriptionCount: Int,
     val channelCount: Int,
-    val hasPassword: Boolean = false
+    val hasPassword: Boolean = false,
+    // Windows 基线同步参数
+    val subAutoUpdate: Boolean = true,
+    val subUpdateIntervalHours: Int = 6,
+    val subLastUpdateText: String = "尚未更新",
+    val mergeChannels: Boolean = true,
+    val deadRoutePrune: Boolean = true,
+    val deadRouteCount: Int = 0,
+    val decodeMode: String = "智能解码",
+    val glassMode: String = "液态玻璃",
+    val glassStrength: Int = 60,
+    val hoverPreview: Boolean = true,
+    val remoteNumberJump: Boolean = true,
+    val remoteWrapChannel: Boolean = true,
+    val epgUrl: String = "",
+    val aiEnabled: Boolean = false,
+    val aiPreset: String = "ChatGPT",
+    val aiModel: String = "",
+    val aiHasKey: Boolean = false,
+    val mountCount: Int = 0
 )
 
 enum class PandaSubPage {
@@ -149,7 +178,23 @@ fun TvPandaSettingsScreen(
     onClearWatchHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
     onClearCache: () -> Unit,
-    onToggleUpdateMirror: () -> Unit
+    onToggleUpdateMirror: () -> Unit,
+    onToggleSubAutoUpdate: () -> Unit = {},
+    onCycleSubInterval: (Int) -> Unit = {},
+    onToggleMergeChannels: () -> Unit = {},
+    onToggleDeadRoutePrune: () -> Unit = {},
+    onClearDeadRoutes: () -> Unit = {},
+    onCycleDecodeMode: (Int) -> Unit = {},
+    onCycleGlassMode: (Int) -> Unit = {},
+    onCycleGlassStrength: (Int) -> Unit = {},
+    onToggleHoverPreview: () -> Unit = {},
+    onToggleRemoteNumberJump: () -> Unit = {},
+    onToggleRemoteWrap: () -> Unit = {},
+    onSaveEpgUrl: (String) -> Unit = {},
+    onToggleAiEnabled: () -> Unit = {},
+    onCycleAiPreset: (Int) -> Unit = {},
+    onSaveAiKey: (String) -> Unit = {},
+    onOpenMountManager: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -163,6 +208,8 @@ fun TvPandaSettingsScreen(
     LaunchedEffect(securityRevealTick) {
         if (securityRevealTick > 0) securityUnlocked = true
     }
+    var showEpgUrlDialog by remember { mutableStateOf(false) }
+    var showAiKeyDialog by remember { mutableStateOf(false) }
     var versionTapCount by remember { mutableStateOf(0) }
     var lastVersionTapAt by remember { mutableStateOf(0L) }
 
@@ -332,6 +379,64 @@ fun TvPandaSettingsScreen(
                                 onClick = onRefreshEpg
                             )
                         }
+                        item {
+                            PandaActionRow(
+                                title = "EPG 节目单地址",
+                                rightText = state.epgUrl.ifBlank { "未设置" },
+                                onClick = { showEpgUrlDialog = true }
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "订阅跟随发布者自动更新",
+                                checked = state.subAutoUpdate,
+                                onToggle = onToggleSubAutoUpdate
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "自动更新间隔",
+                                rightText = "${state.subUpdateIntervalHours} 小时",
+                                onClick = { onCycleSubInterval(1) },
+                                onLeft = { onCycleSubInterval(-1) },
+                                onRight = { onCycleSubInterval(1) }
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "订阅上次更新",
+                                rightText = state.subLastUpdateText,
+                                onClick = onRefreshEpg
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "同名频道合并多线路",
+                                checked = state.mergeChannels,
+                                onToggle = onToggleMergeChannels
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "失效线路自动剔除（3 次失败停用 7 天）",
+                                checked = state.deadRoutePrune,
+                                onToggle = onToggleDeadRoutePrune
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "已剔除失效线路",
+                                rightText = if (state.deadRouteCount > 0) "${state.deadRouteCount} 条 · 点击清除" else "无",
+                                onClick = onClearDeadRoutes
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "影视库挂载（WebDAV / Emby / Jellyfin / 本地）",
+                                rightText = "管理（${state.mountCount} 个）",
+                                onClick = onOpenMountManager
+                            )
+                        }
 
                         item { PandaSectionHeader("显示与声音") }
                         item {
@@ -345,6 +450,31 @@ fun TvPandaSettingsScreen(
                                 title = "启动音效",
                                 checked = state.startupSound,
                                 onToggle = onToggleStartupSound
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "液态玻璃模式",
+                                rightText = state.glassMode,
+                                onClick = { onCycleGlassMode(1) },
+                                onLeft = { onCycleGlassMode(-1) },
+                                onRight = { onCycleGlassMode(1) }
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "液态玻璃强度",
+                                rightText = "${state.glassStrength}%",
+                                onClick = { onCycleGlassStrength(1) },
+                                onLeft = { onCycleGlassStrength(-1) },
+                                onRight = { onCycleGlassStrength(1) }
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "频道焦点停留预览（悬停预览）",
+                                checked = state.hoverPreview,
+                                onToggle = onToggleHoverPreview
                             )
                         }
 
@@ -398,9 +528,66 @@ fun TvPandaSettingsScreen(
                         }
                         item {
                             PandaActionRow(
+                                title = "解码模式",
+                                rightText = state.decodeMode,
+                                onClick = { onCycleDecodeMode(1) },
+                                onLeft = { onCycleDecodeMode(-1) },
+                                onRight = { onCycleDecodeMode(1) }
+                            )
+                        }
+                        item {
+                            PandaActionRow(
                                 title = "AI 播放与解码诊断",
                                 rightText = "查看",
                                 onClick = onOpenDiagnostics
+                            )
+                        }
+
+                        item { PandaSectionHeader("遥控器") }
+                        item {
+                            PandaToggleRow(
+                                title = "数字键跳台",
+                                checked = state.remoteNumberJump,
+                                onToggle = onToggleRemoteNumberJump
+                            )
+                        }
+                        item {
+                            PandaToggleRow(
+                                title = "频道上下键循环切换",
+                                checked = state.remoteWrapChannel,
+                                onToggle = onToggleRemoteWrap
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "遥控器按键说明",
+                                rightText = "方向键移动 · 确认全屏/频道栏 · 长按确认菜单 · 返回逐级 · 菜单键频道菜单",
+                                onClick = { }
+                            )
+                        }
+
+                        item { PandaSectionHeader("AI 接口（自带 Key）") }
+                        item {
+                            PandaToggleRow(
+                                title = "启用 AI 接口",
+                                checked = state.aiEnabled,
+                                onToggle = onToggleAiEnabled
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "AI 服务预设",
+                                rightText = "${state.aiPreset} · ${state.aiModel}",
+                                onClick = { onCycleAiPreset(1) },
+                                onLeft = { onCycleAiPreset(-1) },
+                                onRight = { onCycleAiPreset(1) }
+                            )
+                        }
+                        item {
+                            PandaActionRow(
+                                title = "AI API Key（加密存本机）",
+                                rightText = if (state.aiHasKey) "已设置 · 点击更换" else "未设置 · 点击填写",
+                                onClick = { showAiKeyDialog = true }
                             )
                         }
 
@@ -516,6 +703,32 @@ fun TvPandaSettingsScreen(
         }
     }
 
+    if (showEpgUrlDialog) {
+        PandaTextInputDialog(
+            title = "EPG 节目单地址",
+            initial = state.epgUrl,
+            hint = "https://example.com/epg.xml.gz",
+            isPassword = false,
+            onDismiss = { showEpgUrlDialog = false },
+            onConfirm = { value ->
+                showEpgUrlDialog = false
+                onSaveEpgUrl(value)
+            }
+        )
+    }
+    if (showAiKeyDialog) {
+        PandaTextInputDialog(
+            title = "AI API Key",
+            initial = "",
+            hint = "粘贴或输入 Key，加密存本机不上传",
+            isPassword = true,
+            onDismiss = { showAiKeyDialog = false },
+            onConfirm = { value ->
+                showAiKeyDialog = false
+                onSaveAiKey(value)
+            }
+        )
+    }
     if (showUpdateDialog && updateResult != null) {
         val res = updateResult!!
         PandaUpdateConfirmDialog(
@@ -1206,6 +1419,72 @@ private fun TvProtectedGroupsScreen(
                         onToggle = { onToggleGroup(grp) }
                     )
                 }
+            }
+        }
+    }
+}
+
+
+/** 单字段输入弹窗：初始焦点锁定输入框，键盘打开时方向键归键盘，Done 回到确认按钮。 */
+@Composable
+private fun PandaTextInputDialog(
+    title: String,
+    initial: String,
+    hint: String,
+    isPassword: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var value by remember { mutableStateOf(initial) }
+    val fieldFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) { runCatching { fieldFocus.requestFocus() } }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .width(560.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF1E2230))
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(title, color = PandaTextMain, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            OutlinedTextField(
+                value = value,
+                onValueChange = { value = it },
+                label = { Text(hint) },
+                singleLine = true,
+                visualTransformation = if (isPassword) PasswordVisualTransformation()
+                    else androidx.compose.ui.text.input.VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (isPassword) KeyboardType.Password else KeyboardType.Uri,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(onDone = {
+                    keyboard?.hide()
+                    onConfirm(value.trim())
+                }),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = Color.White,
+                    unfocusedBorderColor = Color(0x44FFFFFF),
+                    focusedLabelColor = Color.White,
+                    unfocusedLabelColor = Color(0xAAFFFFFF)
+                ),
+                modifier = Modifier.fillMaxWidth().focusRequester(fieldFocus)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                PandaPillButton(label = "取消", highlighted = false, onClick = {
+                    keyboard?.hide(); onDismiss()
+                })
+                Spacer(modifier = Modifier.width(10.dp))
+                PandaPillButton(label = "保存", highlighted = true, onClick = {
+                    keyboard?.hide(); onConfirm(value.trim())
+                })
             }
         }
     }

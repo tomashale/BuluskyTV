@@ -1,4 +1,4 @@
-﻿package com.bulusky.tv.tv
+package com.bulusky.tv.tv
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -170,14 +170,18 @@ object TvWebDavScanner {
         items to firstError
     }
 
-    suspend fun loadPosterBitmap(context: Context, posterUrl: String, cfg: TvWebDavConfig): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun loadPosterBitmap(context: Context, posterUrl: String, cfg: TvWebDavConfig, headers: Map<String, String> = emptyMap()): Bitmap? = withContext(Dispatchers.IO) {
         if (posterUrl.isBlank()) return@withContext null
         memoryCache.get(posterUrl)?.let { return@withContext it }
 
         val cacheDir = File(context.cacheDir, "bulusky_posters").apply { mkdirs() }
         val file = File(cacheDir, sha256Short(posterUrl) + ".img")
 
-        val bytes: ByteArray? = if (file.exists() && file.length() > 0) {
+        val bytes: ByteArray? = if (posterUrl.startsWith("content://")) {
+            runCatching {
+                context.contentResolver.openInputStream(android.net.Uri.parse(posterUrl))?.use { it.readBytes() }
+            }.getOrNull()
+        } else if (file.exists() && file.length() > 0) {
             runCatching { file.readBytes() }.getOrNull()
         } else {
             runCatching {
@@ -185,7 +189,8 @@ object TvWebDavScanner {
                     connectTimeout = 6000
                     readTimeout = 8000
                     instanceFollowRedirects = true
-                    if (cfg.username.isNotBlank()) {
+                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                    if (headers.isEmpty() && cfg.username.isNotBlank()) {
                         val token = Base64.encodeToString("${cfg.username}:${cfg.password}".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                         setRequestProperty("Authorization", "Basic $token")
                     }

@@ -6,7 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Bulusky</AssemblyName>
     <RootNamespace>Bulusky.Linux</RootNamespace>
-    <Version>0.2.0</Version>
+    <BuluskyVersion Condition="'$(BuluskyVersion)'==''">2.12.39-fix84</BuluskyVersion>
+    <Version>$(BuluskyVersion)</Version>
+    <InformationalVersion>$(BuluskyVersion)</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="11.2.3" />

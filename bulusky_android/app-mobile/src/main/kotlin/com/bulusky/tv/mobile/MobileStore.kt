@@ -8,6 +8,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -64,14 +66,32 @@ data class LibraryEntry(
     val updatedAt: Long = 0L
 )
 
-data class WebDavMount(val serverUrl: String = "", val path: String = "/dav", val username: String = "", val password: String = "")
+data class WebDavMount(
+    val serverUrl: String = "", val path: String = "/dav",
+    val username: String = "", val password: String = "", val name: String = ""
+)
 data class MediaServerMount(
     val type: String = "Emby", // Emby / Jellyfin
     val serverUrl: String = "",
     val username: String = "",
     val password: String = "",
     val token: String = "",
-    val userId: String = ""
+    val userId: String = "",
+    val name: String = ""
+)
+
+/**
+ * 已确认同步过的可信设备：地址 + token 哈希做身份识别；
+ * token 本身只以 KeyStore 加密形式存本机（tokenEnc），供后续一键自动同步，
+ * 明文 token 不落盘。
+ */
+data class TrustedDevice(
+    val address: String,
+    val tokenHash: String,
+    val name: String = "",
+    val lastSyncTs: Long = 0L,
+    val tokenEnc: String = "",
+    val pairingCodeEnc: String = ""
 )
 
 /** 凭据只加密存本机（Android KeyStore AES-GCM），不进明文配置、不上云。 */
@@ -112,6 +132,25 @@ object MobileCrypto {
             String(cipher.doFinal(body), Charsets.UTF_8)
         }.getOrDefault("")
     }
+
+    /**
+     * 字段级加密（订阅 URL / 快照地址 / 请求头等可能含凭据的字段）：
+     * 加密成功存 enc1: 密文；KeyStore 异常时回退明文，绝不因加密失败丢用户数据
+     * （配置保全优先，下次保存成功加密后自动转为密文）。
+     */
+    fun encryptField(plain: String): String {
+        if (plain.isEmpty()) return ""
+        val enc = encrypt(plain)
+        return if (enc.isNotBlank()) enc else plain
+    }
+
+    /** 读字段：enc1: 前缀走解密；无前缀视为旧版明文（迁移兼容），原样返回。 */
+    fun decryptField(stored: String): String =
+        if (stored.startsWith("enc1:")) decrypt(stored) else stored
+
+    fun sha256Hex(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 }
 
 /**
@@ -135,12 +174,30 @@ class MobileStore(context: Context) {
     /** url -> [连续失败次数, 剔除到期时间戳] */
     var deadRoutes: MutableMap<String, LongArray> = mutableMapOf()
     var glassMode: GlassMode = GlassMode.GLASS
+    /** 玻璃强度 0..1：驱动 Haze 模糊半径与染色浓度，持久化。 */
+    var glassStrength: Float = 0.5f
     var protectedEnabled: Boolean = false
     var protectedGroups: MutableSet<String> = mutableSetOf()
     var passwordHash: String = ""
     var webDav: WebDavMount = WebDavMount()
     var mediaServer: MediaServerMount = MediaServerMount()
+    /** 扫码导入的额外挂载（主槽 webDav/mediaServer 之外，多挂载并存不互覆盖）。 */
+    var extraWebDavMounts: MutableList<WebDavMount> = mutableListOf()
+    var extraMediaServers: MutableList<MediaServerMount> = mutableListOf()
+    var trustedDevices: MutableList<TrustedDevice> = mutableListOf()
+    /** 本机设备标识（同步协议 deviceId），首次生成后持久化。 */
+    var deviceId: String = ""
     var lastSubscriptionRefreshTs: Long = 0L
+
+    /** 全部 WebDAV 挂载（主槽在前），只含已配置地址的。 */
+    fun allWebDavMounts(): List<WebDavMount> =
+        (listOf(webDav) + extraWebDavMounts).filter { it.serverUrl.isNotBlank() }
+
+    /** 全部媒体服务器挂载（主槽在前），只含已配置地址的。 */
+    fun allMediaServers(): List<MediaServerMount> =
+        (listOf(mediaServer) + extraMediaServers).filter { it.serverUrl.isNotBlank() }
+
+    fun mountCount(): Int = allWebDavMounts().size + allMediaServers().size
 
     init { load() }
 
@@ -169,7 +226,8 @@ class MobileStore(context: Context) {
         root.optJSONArray("subscriptions")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val url = o.optString("url")
+                // 新版 urlEnc 密文；旧版 url 明文迁移兼容，下次保存自动转密文
+                val url = MobileCrypto.decryptField(o.optString("urlEnc").ifBlank { o.optString("url") })
                 if (url.isNotBlank()) subscriptions.add(
                     MobileSubscription(o.optString("id", url.hashCode().toString()), o.optString("name", "直播源"), url, o.optBoolean("enabled", true))
                 )
@@ -181,32 +239,80 @@ class MobileStore(context: Context) {
         root.optJSONArray("history")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                history.add(HistoryEntry(o.optString("title"), o.optString("url"), o.optString("kind", "live"), o.optLong("ts"), o.optString("posterUrl"), o.optString("refId")))
+                history.add(HistoryEntry(
+                    o.optString("title"),
+                    MobileCrypto.decryptField(o.optString("urlEnc").ifBlank { o.optString("url") }),
+                    o.optString("kind", "live"), o.optLong("ts"),
+                    MobileCrypto.decryptField(o.optString("posterUrlEnc").ifBlank { o.optString("posterUrl") }),
+                    o.optString("refId")
+                ))
             }
         }
         deadRoutes = mutableMapOf()
         root.optJSONObject("deadRoutes")?.let { obj ->
             obj.keys().forEach { k ->
                 val a = obj.optJSONArray(k)
-                if (a != null) deadRoutes[k] = longArrayOf(a.optLong(0), a.optLong(1))
+                // 键统一为 URL 的 SHA-256（旧版明文 URL 键在此迁移哈希，不落明文凭据地址）
+                if (a != null) deadRoutes[deadRouteKey(k)] = longArrayOf(a.optLong(0), a.optLong(1))
             }
         }
         glassMode = runCatching { GlassMode.valueOf(root.optString("glassMode", "GLASS")) }.getOrDefault(GlassMode.GLASS)
+        glassStrength = root.optDouble("glassStrength", 0.5).toFloat().coerceIn(0f, 1f)
+        deviceId = root.optString("deviceId").ifBlank { UUID.randomUUID().toString() }
         protectedEnabled = root.optBoolean("protectedEnabled", false)
         protectedGroups = jsonStringSet(root.optJSONArray("protectedGroups"))
         passwordHash = root.optString("passwordHash", "")
-        root.optJSONObject("webDav")?.let { o ->
-            webDav = WebDavMount(o.optString("serverUrl"), o.optString("path", "/dav"), o.optString("username"), MobileCrypto.decrypt(o.optString("passwordEnc")))
+        root.optJSONObject("webDav")?.let { o -> webDav = parseWebDav(o) }
+        root.optJSONObject("mediaServer")?.let { o -> mediaServer = parseMediaServer(o) }
+        extraWebDavMounts = mutableListOf()
+        root.optJSONArray("extraWebDavMounts")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { extraWebDavMounts.add(parseWebDav(it)) }
         }
-        root.optJSONObject("mediaServer")?.let { o ->
-            mediaServer = MediaServerMount(
-                o.optString("type", "Emby"), o.optString("serverUrl"), o.optString("username"),
-                MobileCrypto.decrypt(o.optString("passwordEnc")),
-                MobileCrypto.decrypt(o.optString("tokenEnc")), o.optString("userId")
-            )
+        extraMediaServers = mutableListOf()
+        root.optJSONArray("extraMediaServers")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { extraMediaServers.add(parseMediaServer(it)) }
+        }
+        trustedDevices = mutableListOf()
+        root.optJSONArray("trustedDevices")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val addr = o.optString("address")
+                if (addr.isNotBlank()) trustedDevices.add(
+                    TrustedDevice(addr, o.optString("tokenHash"), o.optString("name"),
+                        o.optLong("lastSyncTs"), o.optString("tokenEnc"), o.optString("pairingCodeEnc"))
+                )
+            }
         }
         lastSubscriptionRefreshTs = root.optLong("lastSubscriptionRefreshTs", 0L)
     }
+
+    private fun parseWebDav(o: JSONObject): WebDavMount = WebDavMount(
+        o.optString("serverUrl"), o.optString("path", "/dav"), o.optString("username"),
+        MobileCrypto.decrypt(o.optString("passwordEnc")), o.optString("name")
+    )
+
+    private fun parseMediaServer(o: JSONObject): MediaServerMount = MediaServerMount(
+        o.optString("type", "Emby"), o.optString("serverUrl"), o.optString("username"),
+        MobileCrypto.decrypt(o.optString("passwordEnc")),
+        MobileCrypto.decrypt(o.optString("tokenEnc")), o.optString("userId"), o.optString("name")
+    )
+
+    private fun webDavJson(m: WebDavMount): JSONObject = JSONObject()
+        .put("serverUrl", m.serverUrl).put("path", m.path)
+        .put("username", m.username).put("passwordEnc", MobileCrypto.encrypt(m.password))
+        .put("name", m.name)
+
+    private fun mediaServerJson(m: MediaServerMount): JSONObject = JSONObject()
+        .put("type", m.type).put("serverUrl", m.serverUrl)
+        .put("username", m.username)
+        .put("passwordEnc", MobileCrypto.encrypt(m.password))
+        .put("tokenEnc", MobileCrypto.encrypt(m.token))
+        .put("userId", m.userId).put("name", m.name)
+
+    /** 死线路键：URL 的 SHA-256；已是 64 位十六进制哈希则原样保留（防二次哈希）。 */
+    private fun deadRouteKey(urlOrHash: String): String =
+        if (urlOrHash.length == 64 && urlOrHash.all { it in '0'..'9' || it in 'a'..'f' }) urlOrHash
+        else MobileCrypto.sha256Hex(urlOrHash)
 
     private fun jsonStringSet(arr: JSONArray?): MutableSet<String> {
         val out = mutableSetOf<String>()
@@ -217,29 +323,37 @@ class MobileStore(context: Context) {
     private fun toJson(): JSONObject {
         val root = JSONObject()
         root.put("subscriptions", JSONArray().apply {
-            subscriptions.forEach { put(JSONObject().put("id", it.id).put("name", it.name).put("url", it.url).put("enabled", it.enabled)) }
+            // 订阅 URL 常含账号/token，只存密文（加密失败回退明文保数据，见 encryptField）
+            subscriptions.forEach { put(JSONObject().put("id", it.id).put("name", it.name)
+                .put("urlEnc", MobileCrypto.encryptField(it.url)).put("enabled", it.enabled)) }
         })
         root.put("favoriteKeys", JSONArray(favoriteKeys.toList()))
         root.put("likedLibraryIds", JSONArray(likedLibraryIds.toList()))
         root.put("history", JSONArray().apply {
-            history.forEach { put(JSONObject().put("title", it.title).put("url", it.url).put("kind", it.kind).put("ts", it.ts).put("posterUrl", it.posterUrl).put("refId", it.refId)) }
+            history.forEach { put(JSONObject().put("title", it.title)
+                .put("urlEnc", MobileCrypto.encryptField(it.url)).put("kind", it.kind).put("ts", it.ts)
+                .put("posterUrlEnc", MobileCrypto.encryptField(it.posterUrl)).put("refId", it.refId)) }
         })
         root.put("deadRoutes", JSONObject().apply {
             deadRoutes.forEach { (k, v) -> put(k, JSONArray().put(v[0]).put(v[1])) }
         })
         root.put("glassMode", glassMode.name)
+        root.put("glassStrength", glassStrength.toDouble())
+        root.put("deviceId", deviceId.ifBlank { UUID.randomUUID().toString().also { deviceId = it } })
         root.put("protectedEnabled", protectedEnabled)
         root.put("protectedGroups", JSONArray(protectedGroups.toList()))
         root.put("passwordHash", passwordHash)
-        root.put("webDav", JSONObject()
-            .put("serverUrl", webDav.serverUrl).put("path", webDav.path)
-            .put("username", webDav.username).put("passwordEnc", MobileCrypto.encrypt(webDav.password)))
-        root.put("mediaServer", JSONObject()
-            .put("type", mediaServer.type).put("serverUrl", mediaServer.serverUrl)
-            .put("username", mediaServer.username)
-            .put("passwordEnc", MobileCrypto.encrypt(mediaServer.password))
-            .put("tokenEnc", MobileCrypto.encrypt(mediaServer.token))
-            .put("userId", mediaServer.userId))
+        root.put("webDav", webDavJson(webDav))
+        root.put("mediaServer", mediaServerJson(mediaServer))
+        root.put("extraWebDavMounts", JSONArray().apply { extraWebDavMounts.forEach { put(webDavJson(it)) } })
+        root.put("extraMediaServers", JSONArray().apply { extraMediaServers.forEach { put(mediaServerJson(it)) } })
+        root.put("trustedDevices", JSONArray().apply {
+            trustedDevices.forEach { d ->
+                put(JSONObject().put("address", d.address).put("tokenHash", d.tokenHash)
+                    .put("name", d.name).put("lastSyncTs", d.lastSyncTs)
+                    .put("tokenEnc", d.tokenEnc).put("pairingCodeEnc", d.pairingCodeEnc))
+            }
+        })
         root.put("lastSubscriptionRefreshTs", lastSubscriptionRefreshTs)
         return root
     }
@@ -272,9 +386,12 @@ class MobileStore(context: Context) {
         if (channels.isEmpty()) return
         val arr = JSONArray()
         channels.forEach { ch ->
+            // 频道地址与请求头（UA/Referer/Cookie/Authorization）可能含凭据，密文落盘
             arr.put(JSONObject().put("id", ch.id).put("name", ch.name).put("group", ch.group)
-                .put("url", ch.url).put("tvgId", ch.tvgId).put("logoUrl", ch.logoUrl)
-                .put("headers", JSONObject(ch.headers)).put("sourceId", ch.sourceId))
+                .put("urlEnc", MobileCrypto.encryptField(ch.url)).put("tvgId", ch.tvgId)
+                .put("logoUrlEnc", MobileCrypto.encryptField(ch.logoUrl))
+                .put("headersEnc", MobileCrypto.encryptField(JSONObject(ch.headers).toString()))
+                .put("sourceId", ch.sourceId))
         }
         atomicWrite(channelsFile, arr.toString())
     }
@@ -287,11 +404,15 @@ class MobileStore(context: Context) {
             val arr = JSONArray(text)
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val url = o.optString("url")
+                val url = MobileCrypto.decryptField(o.optString("urlEnc").ifBlank { o.optString("url") })
+                val headers = o.optString("headersEnc").takeIf { it.isNotBlank() }?.let { enc ->
+                    runCatching { jsonHeaders(JSONObject(MobileCrypto.decryptField(enc))) }.getOrDefault(emptyMap())
+                } ?: jsonHeaders(o.optJSONObject("headers")) // 旧版明文 headers 迁移兼容
                 if (url.isBlank()) null else MobileChannel(
                     o.optString("id", url.hashCode().toString()), o.optString("name", "未命名频道"),
-                    o.optString("group", "默认分组"), url, o.optString("tvgId"), o.optString("logoUrl"),
-                    jsonHeaders(o.optJSONObject("headers")), o.optString("sourceId")
+                    o.optString("group", "默认分组"), url, o.optString("tvgId"),
+                    MobileCrypto.decryptField(o.optString("logoUrlEnc").ifBlank { o.optString("logoUrl") }),
+                    headers, o.optString("sourceId")
                 )
             }
         }.getOrDefault(emptyList())
@@ -301,15 +422,19 @@ class MobileStore(context: Context) {
         if (items.isEmpty()) return
         val arr = JSONArray()
         items.forEach { e ->
-            arr.put(JSONObject().put("id", e.id).put("title", e.title).put("playUrl", e.playUrl)
-                .put("posterUrl", e.posterUrl).put("year", e.year).put("ratingText", e.ratingText)
+            // 播放/海报地址常带 token（Emby api_key、WebDAV 凭据），密文落盘；
+            // 请求头仍不落快照，离线播放按来源重新挂载
+            arr.put(JSONObject().put("id", e.id).put("title", e.title)
+                .put("playUrlEnc", MobileCrypto.encryptField(e.playUrl))
+                .put("posterUrlEnc", MobileCrypto.encryptField(e.posterUrl))
+                .put("year", e.year).put("ratingText", e.ratingText)
                 .put("overview", e.overview).put("subText", e.subText).put("sourceLabel", e.sourceLabel)
                 .put("updatedAt", e.updatedAt)
                 .put("episodes", JSONArray().apply {
-                    e.episodes.forEach { ep -> put(JSONObject().put("title", ep.title).put("url", ep.url)) }
+                    e.episodes.forEach { ep -> put(JSONObject().put("title", ep.title)
+                        .put("urlEnc", MobileCrypto.encryptField(ep.url))) }
                 }))
         }
-        // 快照不落凭据类请求头（Authorization 等），离线打开后播放时按来源重新挂载
         atomicWrite(libraryFile, arr.toString())
     }
 
@@ -325,12 +450,14 @@ class MobileStore(context: Context) {
                 o.optJSONArray("episodes")?.let { ea ->
                     for (j in 0 until ea.length()) {
                         val eo = ea.optJSONObject(j) ?: continue
-                        eps.add(LibraryEpisode(eo.optString("title"), eo.optString("url")))
+                        eps.add(LibraryEpisode(eo.optString("title"),
+                            MobileCrypto.decryptField(eo.optString("urlEnc").ifBlank { eo.optString("url") })))
                     }
                 }
                 LibraryEntry(
                     id = o.optString("id", i.toString()), title = o.optString("title", "未命名"),
-                    playUrl = o.optString("playUrl"), posterUrl = o.optString("posterUrl"),
+                    playUrl = MobileCrypto.decryptField(o.optString("playUrlEnc").ifBlank { o.optString("playUrl") }),
+                    posterUrl = MobileCrypto.decryptField(o.optString("posterUrlEnc").ifBlank { o.optString("posterUrl") }),
                     year = o.optString("year"), ratingText = o.optString("ratingText"),
                     overview = o.optString("overview"), subText = o.optString("subText"),
                     sourceLabel = o.optString("sourceLabel"), episodes = eps,
@@ -349,19 +476,59 @@ class MobileStore(context: Context) {
 
     // ---- 死线路：连续失败 3 次剔除 7 天，成功即清除 ----
     fun isRoutePruned(url: String): Boolean {
-        val e = deadRoutes[url] ?: return false
+        val e = deadRoutes[deadRouteKey(url)] ?: return false
         return e[0] >= 3 && System.currentTimeMillis() < e[1]
     }
 
     fun markRouteFailed(url: String) {
-        val e = deadRoutes[url] ?: longArrayOf(0, 0)
+        val key = deadRouteKey(url)
+        val e = deadRoutes[key] ?: longArrayOf(0, 0)
         e[0] += 1
         if (e[0] >= 3) e[1] = System.currentTimeMillis() + 7L * 24 * 3600 * 1000
-        deadRoutes[url] = e
+        deadRoutes[key] = e
         save()
     }
 
     fun markRouteSuccess(url: String) {
-        if (deadRoutes.remove(url) != null) save()
+        if (deadRoutes.remove(deadRouteKey(url)) != null) save()
+    }
+
+    // ---- 扫码导入挂载：主槽空则进主槽，否则进额外列表；同地址+账号去重更新 ----
+    fun saveImportedWebDav(mount: WebDavMount) {
+        fun same(a: WebDavMount) = a.serverUrl.equals(mount.serverUrl, true) &&
+            a.path.equals(mount.path, true) && a.username == mount.username
+        when {
+            webDav.serverUrl.isBlank() || same(webDav) -> webDav = mount
+            else -> {
+                val idx = extraWebDavMounts.indexOfFirst { same(it) }
+                if (idx >= 0) extraWebDavMounts[idx] = mount else extraWebDavMounts.add(mount)
+            }
+        }
+    }
+
+    fun saveImportedMediaServer(mount: MediaServerMount) {
+        fun same(a: MediaServerMount) = a.type.equals(mount.type, true) &&
+            a.serverUrl.equals(mount.serverUrl, true) && a.username == mount.username
+        when {
+            mediaServer.serverUrl.isBlank() || same(mediaServer) -> mediaServer = mount
+            else -> {
+                val idx = extraMediaServers.indexOfFirst { same(it) }
+                if (idx >= 0) extraMediaServers[idx] = mount else extraMediaServers.add(mount)
+            }
+        }
+    }
+
+    /** 同步成功后记住可信设备（同地址覆盖更新），token/pairing 只存加密形式。 */
+    fun rememberTrustedDevice(address: String, token: String, pairingCode: String, name: String) {
+        val device = TrustedDevice(
+            address = address,
+            tokenHash = MobileCrypto.sha256Hex(token),
+            name = name,
+            lastSyncTs = System.currentTimeMillis(),
+            tokenEnc = MobileCrypto.encrypt(token),
+            pairingCodeEnc = MobileCrypto.encrypt(pairingCode)
+        )
+        val idx = trustedDevices.indexOfFirst { it.address.equals(address, true) }
+        if (idx >= 0) trustedDevices[idx] = device else trustedDevices.add(0, device)
     }
 }

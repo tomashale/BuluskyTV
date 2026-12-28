@@ -69,12 +69,18 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.platform.LocalConfiguration
+import android.content.res.Configuration
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -104,7 +110,6 @@ import com.bulusky.tv.data.MultiSourceChannelAggregator
 import com.bulusky.tv.player.AndroidDeviceDetector
 import com.bulusky.tv.player.Media3PlayerAdapter
 import com.bulusky.tv.tv.ui.BuluskyAmbientBackground
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -120,6 +125,42 @@ private val TvAccentBlue = Color(BuluskyDesignTokens.FOCUS_RING_COLOR)
 private val TvAccentCyan = Color(0xFF6EE7B7)
 private val TvTextPrimary = Color(BuluskyDesignTokens.TEXT_PRIMARY)
 private val TvTextSecondary = Color(BuluskyDesignTokens.TEXT_SECONDARY)
+
+/**
+ * 玻璃规格（液态/正常实心/跟随系统 + 强度），经 CompositionLocal 下发给顶栏/胶囊/频道卡。
+ * 诚实边界：Haze 采样的是 Compose 背景层（整屏渐变），视频走 SurfaceView 不在采样范围内，
+ * 因此玻璃面模糊的是背景渐变而非实时视频画面；不得宣称为视频采样模糊。
+ */
+private data class TvGlassSpec(
+    val hazeState: HazeState,
+    val useGlass: Boolean,
+    val strength: Int
+)
+
+private val LocalTvGlassSpec = compositionLocalOf<TvGlassSpec?> { null }
+
+private fun Modifier.tvGlassSurface(
+    spec: TvGlassSpec?,
+    cornerDp: Int,
+    solidColor: Color
+): Modifier {
+    val clipped = this.clip(RoundedCornerShape(cornerDp.dp))
+    return if (spec != null && spec.useGlass) {
+        val s = spec.strength.coerceIn(0, 100)
+        clipped.hazeEffect(spec.hazeState) {
+            style = HazeStyle(
+                backgroundColor = Color(0xFF101828),
+                tints = listOf(
+                    HazeTint(Color.White.copy(alpha = 0.04f + s / 100f * 0.14f))
+                ),
+                blurRadius = (6 + s * 0.32f).dp,
+                noiseFactor = 0f
+            )
+        }
+    } else {
+        clipped.background(solidColor)
+    }
+}
 
 private enum class TvTopTab(val label: String) {
     LIVE("直播"),
@@ -167,6 +208,7 @@ class TvMainActivity : ComponentActivity() {
     private var onToggleChannelBar: (() -> Unit)? = null
     private var onOpenQrOrSettings: (() -> Unit)? = null
     private var onPushSubscription: ((String, String, Boolean) -> Unit)? = null
+    private var onSyncPayloadHandler: ((String) -> Unit)? = null
     private var onHandleBackNavigation: (() -> Boolean)? = null
     private var isFullscreenLiveMode: (() -> Boolean)? = null
 
@@ -174,7 +216,7 @@ class TvMainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var qrServerUrlState by mutableStateOf("http://127.0.0.1:8899/")
 
-    private val qrSubscriptionServer = QrSubscriptionServer { name, url, replaceAll ->
+    private val qrSubscriptionServer = QrSubscriptionServer(onSubscriptionReceived = { name, url, replaceAll ->
         mainHandler.post {
             getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
                 .edit()
@@ -186,7 +228,13 @@ class TvMainActivity : ComponentActivity() {
             val tip = if (replaceAll) "已替换为新订阅：$name" else "已收到推送订阅：$name"
             Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
         }
-    }
+    },
+        // 全量同步：服务端校验 token 后把 POST /sync 的加密 JSON 原样转发，
+        // 解密与合并在 TvLiveExperienceScreen.applySyncPayload 内完成。
+        onSyncPayload = { encryptedJson ->
+            mainHandler.post { onSyncPayloadHandler?.invoke(encryptedJson) }
+        }
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupOptimizer.markAppStart()
@@ -197,6 +245,7 @@ class TvMainActivity : ComponentActivity() {
             .hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         Thread { CacheCleaner.autoClean(applicationContext, isTv = true) }.start()
 
+        qrSubscriptionServer.attachContext(applicationContext)
         qrServerUrlState = qrSubscriptionServer.currentUrl()
         window.decorView.postDelayed({
             Thread({
@@ -245,6 +294,9 @@ class TvMainActivity : ComponentActivity() {
                             },
                             registerBackHandler = { handler ->
                                 onHandleBackNavigation = handler
+                            },
+                            registerSyncHandler = { handler ->
+                                onSyncPayloadHandler = handler
                             },
                             registerFullscreenCheck = { checker ->
                                 isFullscreenLiveMode = checker
@@ -381,6 +433,7 @@ private fun TvLiveExperienceScreen(
         ((String, String, Boolean) -> Unit)
     ) -> Unit,
     registerBackHandler: (() -> Boolean) -> Unit,
+    registerSyncHandler: ((String) -> Unit) -> Unit = {},
     registerFullscreenCheck: (() -> Boolean) -> Unit,
     onRestartQrServer: ((String) -> Unit) -> Unit
 ) {
@@ -441,6 +494,7 @@ private fun TvLiveExperienceScreen(
         deadRouteTick++
     }
     fun isRoutePruned(url: String): Boolean {
+        if (!prefs.getBoolean("pref_dead_route_prune", true)) return false
         val e = deadRouteMap()[url] ?: return false
         return e[0] >= 3 && System.currentTimeMillis() < e[1]
     }
@@ -472,6 +526,40 @@ private fun TvLiveExperienceScreen(
     var epgProgramCount by remember { mutableIntStateOf(0) }
     var epgRefreshing by remember { mutableStateOf(false) }
     var epgRefreshTick by remember { mutableIntStateOf(0) }
+    // Windows 基线同步参数
+    var subAutoUpdate by remember { mutableStateOf(prefs.getBoolean("pref_sub_auto_update", true)) }
+    var subIntervalHours by remember { mutableIntStateOf(prefs.getInt("pref_sub_interval_hours", 6)) }
+    var subLastUpdateTs by remember { mutableLongStateOf(prefs.getLong("pref_sub_last_update_ts", 0L)) }
+    var mergeChannels by remember { mutableStateOf(prefs.getBoolean("pref_merge_channels", true)) }
+    var deadRoutePrune by remember { mutableStateOf(prefs.getBoolean("pref_dead_route_prune", true)) }
+    var decodeMode by remember {
+        mutableStateOf(
+            context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE)
+                .getString("pref_decode_mode", "smart") ?: "smart"
+        )
+    }
+    var glassMode by remember { mutableStateOf(prefs.getString("pref_glass_mode", "glass") ?: "glass") }
+    var glassStrength by remember { mutableIntStateOf(prefs.getInt("pref_glass_strength", 60)) }
+    var hoverPreview by remember { mutableStateOf(prefs.getBoolean("pref_hover_preview", true)) }
+    var remoteNumberJump by remember { mutableStateOf(prefs.getBoolean("pref_remote_number_jump", true)) }
+    var remoteWrap by remember { mutableStateOf(prefs.getBoolean("pref_remote_wrap", true)) }
+    var aiConfig by remember { mutableStateOf(com.bulusky.tv.tv.ai.BuluskyAIConfig.load(context)) }
+    var aiBusy by remember { mutableStateOf(false) }
+    var aiPanelTitle by remember { mutableStateOf("") }
+    var aiPanelText by remember { mutableStateOf<String?>(null) }
+    var mountManagerRequested by remember { mutableStateOf(false) }
+    var initialLoadDone by remember { mutableStateOf(false) }
+    var focusedChannelIndex by remember { mutableIntStateOf(-1) }
+    val uiModeNight = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        Configuration.UI_MODE_NIGHT_YES
+    val effectiveGlass = when (glassMode) {
+        "solid" -> false
+        "system" -> uiModeNight
+        else -> true
+    }
+    val glassSurfaceAlpha = if (effectiveGlass) {
+        0.25f + (glassStrength.coerceIn(0, 100) / 100f) * 0.55f
+    } else 0.96f
 
     var activePinPrompt by remember { mutableStateOf<ActivePinPrompt?>(null) }
     val unlockedGroups = remember { mutableStateListOf<String>() }
@@ -504,7 +592,7 @@ private fun TvLiveExperienceScreen(
         return out
     }
 
-    val displayedChannels = remember(activeTab, selectedCategory, searchQuery, allChannels.size, favoriteIds.size, pinLockEnabled, securitySessionUnlocked, customLockedGroups.size, deadRouteTick) {
+    val displayedChannels = remember(activeTab, selectedCategory, searchQuery, allChannels.size, favoriteIds.size, pinLockEnabled, securitySessionUnlocked, customLockedGroups.size, deadRouteTick, mergeChannels) {
         fun isAllowed(ch: TvChannelItem): Boolean {
             val protectedCh = pinLockEnabled && TvPinLockManager.isGroupProtected(context, ch.group)
             if (protectedCh && !(activeTab == TvTopTab.LIVE && securitySessionUnlocked)) return false
@@ -531,10 +619,38 @@ private fun TvLiveExperienceScreen(
             } else {
                 allChannels.filter { isAllowed(it) && fixedCategoryOf(it).contains(selectedCategory) }
             }
+        }.let { list ->
+            if (!mergeChannels) list else {
+                // 同名/tvg-id 合并为一行（其余线路走备用线路切换），保留首条
+                val seen = HashSet<String>()
+                list.filter { ch ->
+                    val key = ch.tvgId.ifBlank { ch.name }.lowercase()
+                    seen.add(key)
+                }
+            }
         }
     }
 
     val activeChannel = displayedChannels.getOrNull(currentChannelIndex) ?: displayedChannels.firstOrNull()
+
+    // 首帧容错：长驻回调（播放监听/遥控步进/媒体键/同步）一律读 rememberUpdatedState 的
+    // 最新值，禁止捕获首帧空列表/null —— 否则自动换线、死线路记录、左右切台全部失效。
+    val latestDisplayedChannels by rememberUpdatedState(displayedChannels)
+    val latestActiveChannel by rememberUpdatedState(activeChannel)
+    val latestActiveStreamUrl by rememberUpdatedState(activeStreamUrl)
+    val latestCurrentChannelIndex by rememberUpdatedState(currentChannelIndex)
+    val latestAutoFailover by rememberUpdatedState(autoFailover)
+    val latestAutoPlayNext by rememberUpdatedState(autoPlayNext)
+    val latestActiveTab by rememberUpdatedState(activeTab)
+    val latestShowQrSplitScreen by rememberUpdatedState(showQrSplitScreen)
+    val latestShowMediaLibrary by rememberUpdatedState(showMediaLibrary)
+    val latestShowAdvancedDiagnostics by rememberUpdatedState(showAdvancedDiagnostics)
+    val latestActivePinPrompt by rememberUpdatedState(activePinPrompt)
+    val latestShowChannelMenu by rememberUpdatedState(showChannelMenu)
+    val latestRemoteWrap by rememberUpdatedState(remoteWrap)
+    val latestRemoteNumberJump by rememberUpdatedState(remoteNumberJump)
+    val latestIsFullscreenPreview by rememberUpdatedState(isFullscreenPreview)
+    val latestDigitBuffer by rememberUpdatedState(digitBuffer)
 
     fun parseXmltvEpochMs(raw: String): Long? {
         val digits = raw.takeWhile { it.isDigit() }
@@ -579,8 +695,9 @@ private fun TvLiveExperienceScreen(
 
     LaunchedEffect(activeChannel?.id, activeStreamUrl, autoSkipIntroOutro, autoPlayNext) {
         playerAdapter.setOnAutoSkipNext {
-            if (autoPlayNext && displayedChannels.size > 1) {
-                currentChannelIndex = (currentChannelIndex + 1) % displayedChannels.size
+            val channels = latestDisplayedChannels
+            if (latestAutoPlayNext && channels.size > 1) {
+                currentChannelIndex = (latestCurrentChannelIndex + 1) % channels.size
             }
         }
         while (true) {
@@ -637,13 +754,14 @@ private fun TvLiveExperienceScreen(
         runCatching {
             (context as? TvMainActivity)?.let { act ->
             act.onDigitKey = { d ->
-                if (activeTab == TvTopTab.LIVE && !showMediaLibrary && !showQrSplitScreen && activePinPrompt == null) {
-                    if (digitBuffer.length < 4) digitBuffer += d.toString()
+                if (latestRemoteNumberJump && latestActiveTab == TvTopTab.LIVE && !latestShowMediaLibrary &&
+                    !latestShowQrSplitScreen && latestActivePinPrompt == null) {
+                    if (latestDigitBuffer.length < 4) digitBuffer = latestDigitBuffer + d.toString()
                     touchChrome()
                 }
             }
             act.onLongPressCenter = {
-                if (activeTab == TvTopTab.LIVE && activeChannel != null) showChannelMenu = true
+                if (latestActiveTab == TvTopTab.LIVE && latestActiveChannel != null) showChannelMenu = true
             }
             act.onMediaKey = { code ->
                 val exo = runCatching { playerAdapter.getOrCreatePlayer() }.getOrNull()
@@ -656,10 +774,19 @@ private fun TvLiveExperienceScreen(
                         exo?.let { it.seekTo((it.currentPosition + 10_000L).coerceAtMost(it.duration.coerceAtLeast(0L))) }
                     android.view.KeyEvent.KEYCODE_MEDIA_REWIND ->
                         exo?.let { it.seekTo((it.currentPosition - 10_000L).coerceAtLeast(0L)) }
-                    android.view.KeyEvent.KEYCODE_MEDIA_NEXT ->
-                        if (displayedChannels.isNotEmpty()) currentChannelIndex = (currentChannelIndex + 1) % displayedChannels.size
-                    android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS ->
-                        if (displayedChannels.isNotEmpty()) currentChannelIndex = (currentChannelIndex - 1 + displayedChannels.size) % displayedChannels.size
+                    android.view.KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                        val channels = latestDisplayedChannels
+                        if (channels.isNotEmpty()) {
+                            currentChannelIndex = (latestCurrentChannelIndex + 1) % channels.size
+                        }
+                    }
+                    android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                        val channels = latestDisplayedChannels
+                        if (channels.isNotEmpty()) {
+                            currentChannelIndex =
+                                (latestCurrentChannelIndex - 1 + channels.size) % channels.size
+                        }
+                    }
                     android.view.KeyEvent.KEYCODE_VOLUME_MUTE -> {
                         val am = context.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                         am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC,
@@ -905,6 +1032,20 @@ private fun TvLiveExperienceScreen(
                 }
                 allChannels.clear()
                 allChannels.addAll(collected)
+                // 同步收藏按 URL 对齐到新加载的频道 id（同步时频道可能尚未加载）
+                runCatching {
+                    val favArr = JSONArray(prefs.getString("sync_favorites_json", "[]") ?: "[]")
+                    var favChanged = false
+                    for (i in 0 until favArr.length()) {
+                        val favUrl = favArr.optJSONObject(i)?.optString("url", "") ?: continue
+                        collected.firstOrNull { it.url == favUrl }?.let { ch ->
+                            if (!favoriteIds.contains(ch.id)) {
+                                favoriteIds.add(ch.id); favChanged = true
+                            }
+                        }
+                    }
+                    if (favChanged) persistFavorites()
+                }
                 val targetUrl = playingUrlBeforeRefresh ?: homeCache.getLastChannel()?.third
                 val matchedIdx = if (!targetUrl.isNullOrBlank()) {
                     collected.indexOfFirst { it.url == targetUrl }
@@ -915,6 +1056,8 @@ private fun TvLiveExperienceScreen(
                 } else if (matchedIdx >= 0) {
                     currentChannelIndex = matchedIdx
                 }
+                subLastUpdateTs = System.currentTimeMillis()
+                prefs.edit().putLong("pref_sub_last_update_ts", subLastUpdateTs).apply()
                 statusNotice = if (silent) "已静默更新 ${collected.size} 个频道" else "已加载 ${collected.size} 个频道"
                 if (!foundEpg.isNullOrBlank() && foundEpg != epgUrl) {
                     epgUrl = foundEpg!!
@@ -948,11 +1091,330 @@ private fun TvLiveExperienceScreen(
             )
         )
         persistSubscriptions()
+        // 扫码推送的订阅已落入订阅表，清掉旧 prefs 里的明文 latest_url 副本。
+        val qrPrefs = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
+        if (qrPrefs.getString("latest_url", null) == cleanUrl) {
+            qrPrefs.edit().remove("latest_url").remove("latest_name").apply()
+        }
         prefs.edit().putBoolean("default_sub_seeded_v1", true).apply()
         activeTab = TvTopTab.LIVE
         selectedCategory = "全部"
         showQrSplitScreen = false
         reloadAllSubscriptions()
+    }
+
+
+    /** AI 真调用：后台线程发请求，结果/错误显示在面板；Key 只在引擎内使用，不进提示词不回显。 */
+    fun runAi(title: String, prompt: String) {
+        if (aiBusy) return
+        aiBusy = true
+        aiPanelTitle = title
+        aiPanelText = "正在请求 ${aiConfig.preset}（${aiConfig.model}）…"
+        Thread({
+            val result = com.bulusky.tv.tv.ai.BuluskyAdvancedAIClient.chatResult(context, prompt)
+            uiHandler.post {
+                aiBusy = false
+                aiPanelText = result.text ?: result.error ?: "AI 请求失败，请稍后重试"
+            }
+        }, "BuluskyAiChat").start()
+    }
+
+    fun runAiFindTitle() {
+        val query = searchQuery.trim()
+        val historyTitles = watchHistory.take(10).map { it.substringBefore("|") }
+            .filter { it.isNotBlank() }
+        val prompt = buildString {
+            append("你是 Bulusky 影音助手。")
+            if (query.isNotBlank()) {
+                append("用户想找：$query。请给出片名/频道方向、类型、年份与观看建议，不要编造播放链接。")
+            } else {
+                append("用户未输入关键词。请结合其观看历史推荐值得看的影视/频道方向，不要编造播放链接。")
+            }
+            activeChannel?.let { append("当前频道：${it.name}（${it.group}）。") }
+            if (historyTitles.isNotEmpty()) append("观看历史：${historyTitles.joinToString("、")}。")
+        }
+        runAi("AI 找片", prompt)
+    }
+
+    fun runAiDiagnostics() {
+        val prompt = "你是 Bulusky 播放诊断助手。根据以下信息给出可能原因与排查步骤，简短分条：" +
+            "设备 ${deviceInfo.model}，系统 ${deviceInfo.osVersion}，应用 v$appVersion，" +
+            "解码上限 ${capability.maxWidth}x${capability.maxHeight}，" +
+            "HDR ${capability.supportedHdrTypes.joinToString { it.name }.ifEmpty { "SDR" }}，" +
+            "解码模式 $decodeMode，EPG $epgProgramCount 条，当前状态：${statusNotice ?: "暂无"}，" +
+            "当前频道：${activeChannel?.name ?: "无"}。"
+        runAi("AI 播放诊断", prompt)
+    }
+
+    /**
+     * 全量同步应用（协议与手机端约定）：入参为 POST /sync 的 JSON
+     * {v:1,deviceId,deviceName,confirm:true,payloadEnc:Base64}，payloadEnc 为
+     * AES-256-GCM（IV 12 字节前置），密钥 = SHA-256(pairingCode + token)。
+     * token/pairingCode 候选依次取：JSON 字段（服务端可注入）、二维码 URL 查询参数、
+     * 当前配对码；GCM 标签校验通过才应用，任一候选解密失败不落任何数据。
+     * 合并去重：只新增本地没有的订阅/挂载/历史/收藏，不删除、不覆盖本地已有项；
+     * 挂载密码经 TvMountStore 加密存储；设置只接受白名单键，不接受 Key/密码类字段。
+     */
+    fun applySyncPayload(encryptedJson: String) {
+        val root = runCatching { JSONObject(encryptedJson) }.getOrNull()
+        if (root == null || root.optInt("v", 0) != 1 || !root.optBoolean("confirm", false)) {
+            statusNotice = "同步数据无效，已忽略"
+            return
+        }
+        val payloadEnc = root.optString("payloadEnc", "")
+        if (payloadEnc.isBlank()) {
+            statusNotice = "同步数据缺少加密载荷，已忽略"
+            return
+        }
+        fun queryParam(url: String, key: String): String =
+            Regex("[?&]$key=([^&]+)").find(url)?.groupValues?.getOrNull(1)
+                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                .orEmpty()
+        val tokenCandidates = listOf(
+            root.optString("token", ""),
+            queryParam(qrAccessUrl, "token")
+        ).filter { it.isNotBlank() }.distinct()
+        val codeCandidates = listOf(
+            root.optString("pairingCode", ""),
+            root.optString("code", ""),
+            queryParam(qrAccessUrl, "pairingCode"),
+            queryParam(qrAccessUrl, "code"),
+            pairingCodeProvider().first
+        ).filter { it.isNotBlank() }.distinct()
+        val cipherBytes = runCatching {
+            android.util.Base64.decode(payloadEnc, android.util.Base64.DEFAULT)
+        }.getOrNull() ?: runCatching {
+            android.util.Base64.decode(payloadEnc, android.util.Base64.URL_SAFE)
+        }.getOrNull()
+        if (cipherBytes == null || cipherBytes.size <= 12) {
+            statusNotice = "同步数据损坏，已忽略"
+            return
+        }
+        var plainJson: String? = null
+        outer@ for (code in codeCandidates) {
+            for (token in tokenCandidates) {
+                plainJson = runCatching {
+                    val keyBytes = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest((code + token).toByteArray(Charsets.UTF_8))
+                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        javax.crypto.Cipher.DECRYPT_MODE,
+                        javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                        javax.crypto.spec.GCMParameterSpec(128, cipherBytes.copyOfRange(0, 12))
+                    )
+                    String(
+                        cipher.doFinal(cipherBytes.copyOfRange(12, cipherBytes.size)),
+                        Charsets.UTF_8
+                    )
+                }.getOrNull()
+                if (plainJson != null) break@outer
+            }
+        }
+        val payload = plainJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (payload == null) {
+            statusNotice = "同步解密失败：配对信息不匹配，请重新扫码"
+            return
+        }
+
+        var addedSubs = 0
+        val incomingSubs = payload.optJSONArray("subscriptions")
+        if (incomingSubs != null) {
+            for (i in 0 until incomingSubs.length()) {
+                val o = incomingSubs.optJSONObject(i) ?: continue
+                val url = o.optString("url", "").trim()
+                if (url.isBlank()) continue
+                if (subscriptions.any { it.url.equals(url, ignoreCase = true) }) continue
+                subscriptions.add(
+                    TvSubscriptionItem(
+                        id = UUID.randomUUID().toString().take(8),
+                        name = o.optString("name", "同步订阅").ifBlank { "同步订阅" },
+                        url = url,
+                        enabled = o.optBoolean("enabled", true),
+                        isVod = o.optString("name", "").contains("点播") ||
+                            url.contains("vod", ignoreCase = true)
+                    )
+                )
+                addedSubs++
+            }
+            if (addedSubs > 0) persistSubscriptions()
+        }
+
+        var addedMounts = 0
+        val incomingMounts = payload.optJSONArray("mounts")
+        if (incomingMounts != null && incomingMounts.length() > 0) {
+            val existing = TvMountStore.load(context).toMutableList()
+            for (i in 0 until incomingMounts.length()) {
+                val o = incomingMounts.optJSONObject(i) ?: continue
+                val type = when (o.optString("type", "").lowercase()) {
+                    "emby" -> TvMountType.EMBY
+                    "jellyfin" -> TvMountType.JELLYFIN
+                    "local" -> TvMountType.LOCAL
+                    else -> TvMountType.WEBDAV
+                }
+                var address = o.optString("address", "").trim().trimEnd('/')
+                if (address.isBlank()) continue
+                val port = o.optInt("port", 0)
+                val hasScheme = address.startsWith("http://", true) ||
+                    address.startsWith("https://", true)
+                if (!hasScheme && type != TvMountType.LOCAL) address = "http://$address"
+                val hostPart = address.substringAfter("://").substringBefore("/")
+                if (port in 1..65535 && !hostPart.contains(":")) {
+                    address = address.replace(hostPart, "$hostPart:$port")
+                }
+                val path = o.optString("path", "").trim()
+                    .ifBlank { if (type == TvMountType.WEBDAV) "/dav" else "" }
+                val username = o.optString("username", "")
+                val duplicate = existing.any {
+                    it.type == type &&
+                        it.serverUrl.equals(address, ignoreCase = true) &&
+                        it.path == path && it.username == username
+                }
+                if (duplicate) continue
+                existing.add(
+                    TvMount(
+                        type = type,
+                        name = o.optString("name", ""),
+                        serverUrl = address,
+                        path = path,
+                        username = username,
+                        password = o.optString("password", ""),
+                        enabled = o.optBoolean("enabled", true)
+                    )
+                )
+                addedMounts++
+            }
+            if (addedMounts > 0) TvMountStore.save(context, existing)
+        }
+
+        var addedHistory = 0
+        val incomingHistory = payload.optJSONArray("history")
+        if (incomingHistory != null && incomingHistory.length() > 0) {
+            val detail = runCatching {
+                JSONArray(prefs.getString("sync_history_json", "[]") ?: "[]")
+            }.getOrDefault(JSONArray())
+            val knownUrls = mutableSetOf<String>()
+            for (i in 0 until detail.length()) {
+                detail.optJSONObject(i)?.optString("url", "")?.let { knownUrls.add(it) }
+            }
+            val sorted = (0 until incomingHistory.length())
+                .mapNotNull { incomingHistory.optJSONObject(it) }
+                .sortedByDescending { it.optLong("updatedAt", 0L) }
+            for (o in sorted) {
+                val title = o.optString("title", "").trim()
+                val url = o.optString("url", "").trim()
+                if (title.isBlank() || url.isBlank()) continue
+                val entry = "$title|$url"
+                if (!watchHistory.contains(entry)) {
+                    watchHistory.add(0, entry)
+                    addedHistory++
+                }
+                if (knownUrls.add(url)) {
+                    detail.put(
+                        JSONObject().put("title", title).put("url", url)
+                            .put("positionMs", o.optLong("positionMs", 0L))
+                            .put("updatedAt", o.optLong("updatedAt", 0L))
+                    )
+                }
+            }
+            while (watchHistory.size > 50) watchHistory.removeAt(watchHistory.lastIndex)
+            persistStringList("watch_history_json", watchHistory)
+            prefs.edit().putString("sync_history_json", detail.toString()).apply()
+        }
+
+        var addedFavorites = 0
+        val incomingFavorites = payload.optJSONArray("favorites")
+        if (incomingFavorites != null && incomingFavorites.length() > 0) {
+            val stored = runCatching {
+                JSONArray(prefs.getString("sync_favorites_json", "[]") ?: "[]")
+            }.getOrDefault(JSONArray())
+            val knownUrls = mutableSetOf<String>()
+            for (i in 0 until stored.length()) {
+                stored.optJSONObject(i)?.optString("url", "")?.let { knownUrls.add(it) }
+            }
+            for (i in 0 until incomingFavorites.length()) {
+                val o = incomingFavorites.optJSONObject(i) ?: continue
+                val title = o.optString("title", "").trim()
+                val url = o.optString("url", "").trim()
+                if (url.isBlank()) continue
+                if (knownUrls.add(url)) {
+                    stored.put(JSONObject().put("title", title).put("url", url))
+                    addedFavorites++
+                }
+                allChannels.firstOrNull { it.url == url }?.let { ch ->
+                    if (!favoriteIds.contains(ch.id)) favoriteIds.add(ch.id)
+                }
+            }
+            prefs.edit().putString("sync_favorites_json", stored.toString()).apply()
+            persistFavorites()
+        }
+
+        payload.optJSONObject("settings")?.let { s ->
+            fun boolOf(vararg keys: String): Boolean? =
+                keys.firstOrNull { s.has(it) }?.let { s.optBoolean(it) }
+            fun intOf(vararg keys: String): Int? =
+                keys.firstOrNull { s.has(it) }?.let { s.optInt(it) }
+            fun strOf(vararg keys: String): String? =
+                keys.firstOrNull { s.has(it) }?.let { s.optString(it, "").ifBlank { null } }
+            val editor = prefs.edit()
+            boolOf("autoFailover", "auto_failover")?.let {
+                autoFailover = it; editor.putBoolean("pref_auto_failover", it)
+            }
+            boolOf("mergeChannels", "merge_channels")?.let {
+                mergeChannels = it; editor.putBoolean("pref_merge_channels", it)
+            }
+            boolOf("deadRoutePrune", "dead_route_prune")?.let {
+                deadRoutePrune = it; editor.putBoolean("pref_dead_route_prune", it); deadRouteTick++
+            }
+            boolOf("hoverPreview", "hover_preview")?.let {
+                hoverPreview = it; editor.putBoolean("pref_hover_preview", it)
+            }
+            boolOf("remoteNumberJump", "remote_number_jump")?.let {
+                remoteNumberJump = it; editor.putBoolean("pref_remote_number_jump", it)
+            }
+            boolOf("remoteWrap", "remote_wrap")?.let {
+                remoteWrap = it; editor.putBoolean("pref_remote_wrap", it)
+            }
+            boolOf("subAutoUpdate", "sub_auto_update")?.let {
+                subAutoUpdate = it; editor.putBoolean("pref_sub_auto_update", it)
+            }
+            intOf("subIntervalHours", "sub_interval_hours")?.let {
+                subIntervalHours = it.coerceIn(1, 24)
+                editor.putInt("pref_sub_interval_hours", subIntervalHours)
+            }
+            strOf("glassMode", "glass_mode")?.let {
+                if (it in listOf("glass", "solid", "system")) {
+                    glassMode = it; editor.putString("pref_glass_mode", it)
+                }
+            }
+            intOf("glassStrength", "glass_strength")?.let {
+                glassStrength = it.coerceIn(0, 100)
+                editor.putInt("pref_glass_strength", glassStrength)
+            }
+            strOf("epgUrl", "epg_url")?.let {
+                epgUrl = it; editor.putString("pref_epg_url", it)
+            }
+            strOf("decodeMode", "decode_mode")?.let {
+                if (it in listOf("smart", "hardware", "software")) {
+                    decodeMode = it
+                    context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE)
+                        .edit().putString("pref_decode_mode", it).apply()
+                }
+            }
+            editor.apply()
+        }
+
+        val deviceName = root.optString("deviceName", "").ifBlank { "手机" }
+        statusNotice = "已同步 $deviceName：订阅 +$addedSubs、挂载 +$addedMounts、" +
+            "历史 +$addedHistory、收藏 +$addedFavorites（本地已有内容保留）"
+        showQrSplitScreen = false
+        if (addedSubs > 0) reloadAllSubscriptions()
+    }
+
+    // 同步回调注册：经 rememberUpdatedState 转发，始终调用最新一帧的 applySyncPayload。
+    val latestApplySyncPayload by rememberUpdatedState<(String) -> Unit>({ applySyncPayload(it) })
+    DisposableEffect(Unit) {
+        registerSyncHandler { json -> latestApplySyncPayload(json) }
+        onDispose { registerSyncHandler { } }
     }
 
     LaunchedEffect(Unit) {
@@ -1043,13 +1505,36 @@ private fun TvLiveExperienceScreen(
                 reloadAllSubscriptions(silent = cachedList.isNotEmpty())
             }
         }
+        initialLoadDone = true
     }
 
-    LaunchedEffect(subscriptions.size) {
+    // 无订阅、无挂载、无缓存频道的新设备：自动进入二维码同步页；有数据不打扰，
+    // 用户返回后 initialLoadDone 不再变化，不会反复弹出。
+    LaunchedEffect(initialLoadDone) {
+        if (initialLoadDone && subscriptions.isEmpty() && allChannels.isEmpty() &&
+            TvMountStore.load(context).isEmpty()
+        ) {
+            showQrSplitScreen = true
+            statusNotice = "用手机 Bulusky 扫码，即可同步订阅、挂载与观看历史"
+        }
+    }
+
+    LaunchedEffect(subscriptions.size, subAutoUpdate, subIntervalHours) {
         while (true) {
-            delay(6 * 60 * 60 * 1000L)
-            if (subscriptions.any { it.enabled }) {
+            delay(subIntervalHours.coerceIn(1, 24) * 60L * 60L * 1000L)
+            if (subAutoUpdate && subscriptions.any { it.enabled }) {
                 reloadAllSubscriptions(silent = true)
+            }
+        }
+    }
+    // 焦点停留预览：焦点停在频道卡 700ms 后切换预览画面（悬停预览开关控制）
+    LaunchedEffect(focusedChannelIndex, hoverPreview) {
+        if (hoverPreview && focusedChannelIndex in displayedChannels.indices &&
+            focusedChannelIndex != currentChannelIndex
+        ) {
+            delay(700L)
+            if (focusedChannelIndex in displayedChannels.indices) {
+                currentChannelIndex = focusedChannelIndex
             }
         }
     }
@@ -1091,12 +1576,11 @@ private fun TvLiveExperienceScreen(
     }
 
     DisposableEffect(playerAdapter) {
-        val player = playerAdapter.getOrCreatePlayer()
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                val ch = activeChannel
-                val currentUrl = activeStreamUrl ?: ch?.url
-                if (autoFailover && ch != null && !currentUrl.isNullOrBlank()) {
+                val ch = latestActiveChannel
+                val currentUrl = latestActiveStreamUrl ?: ch?.url
+                if (latestAutoFailover && ch != null && !currentUrl.isNullOrBlank()) {
                     failoverAggregator.markFailed(ch.tvgId.ifBlank { null }, ch.name, currentUrl)
                     markRouteFailed(currentUrl)
                     val backup = failoverAggregator.nextBackup(ch.tvgId.ifBlank { null }, ch.name, currentUrl)
@@ -1115,27 +1599,35 @@ private fun TvLiveExperienceScreen(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    activeStreamUrl?.let { markRouteSuccess(it) }
+                    latestActiveStreamUrl?.let { markRouteSuccess(it) }
                 }
-                if (playbackState == Player.STATE_ENDED && autoPlayNext && displayedChannels.size > 1) {
+                val channels = latestDisplayedChannels
+                if (playbackState == Player.STATE_ENDED && latestAutoPlayNext && channels.size > 1) {
                     uiHandler.post {
-                        currentChannelIndex = (currentChannelIndex + 1) % displayedChannels.size
+                        currentChannelIndex = (latestCurrentChannelIndex + 1) % channels.size
                     }
                 }
             }
         }
-        player.addListener(listener)
+        // 经适配器注册表挂载：软解重建播放器后监听自动恢复到新实例。
+        playerAdapter.addListener(listener)
         onDispose {
-            player.removeListener(listener)
+            playerAdapter.removeListener(listener)
         }
     }
 
     DisposableEffect(Unit) {
         registerHostCallbacks(
             { delta ->
-                if (displayedChannels.isNotEmpty() && activeTab == TvTopTab.LIVE && !showQrSplitScreen &&
-                    !showAdvancedDiagnostics && !showMediaLibrary && activePinPrompt == null && !showChannelMenu) {
-                    currentChannelIndex = (currentChannelIndex + delta + displayedChannels.size) % displayedChannels.size
+                val channels = latestDisplayedChannels
+                if (channels.isNotEmpty() && latestActiveTab == TvTopTab.LIVE && !latestShowQrSplitScreen &&
+                    !latestShowAdvancedDiagnostics && !latestShowMediaLibrary &&
+                    latestActivePinPrompt == null && !latestShowChannelMenu) {
+                    currentChannelIndex = if (latestRemoteWrap) {
+                        (latestCurrentChannelIndex + delta + channels.size) % channels.size
+                    } else {
+                        (latestCurrentChannelIndex + delta).coerceIn(0, channels.lastIndex)
+                    }
                     showOverlayBar = true
                     touchChrome()
                 }
@@ -1143,10 +1635,10 @@ private fun TvLiveExperienceScreen(
             {
                 // 确认键：全屏唤出/隐藏频道栏；浏览态进全屏
                 touchChrome()
-                if (isFullscreenPreview) {
+                if (latestIsFullscreenPreview) {
                     showOverlayBar = !showOverlayBar
                     chromeVisible = showOverlayBar
-                } else if (activeTab == TvTopTab.LIVE && activeChannel != null) {
+                } else if (latestActiveTab == TvTopTab.LIVE && latestActiveChannel != null) {
                     isFullscreenPreview = true
                     showOverlayBar = true
                 }
@@ -1154,8 +1646,8 @@ private fun TvLiveExperienceScreen(
             {
                 touchChrome()
                 when {
-                    activePinPrompt != null || showChannelMenu -> { }
-                    activeTab == TvTopTab.SETTINGS && !showQrSplitScreen && !showMediaLibrary -> {
+                    latestActivePinPrompt != null || latestShowChannelMenu -> { }
+                    latestActiveTab == TvTopTab.SETTINGS && !latestShowQrSplitScreen && !latestShowMediaLibrary -> {
                         val now = System.currentTimeMillis()
                         menuPressTimes.removeAll { now - it > 3000L }
                         menuPressTimes.add(now)
@@ -1164,7 +1656,7 @@ private fun TvLiveExperienceScreen(
                             securityRevealTick++
                         }
                     }
-                    activeTab == TvTopTab.LIVE && !showQrSplitScreen && !showMediaLibrary -> {
+                    latestActiveTab == TvTopTab.LIVE && !latestShowQrSplitScreen && !latestShowMediaLibrary -> {
                         showChannelMenu = true
                     }
                     else -> {
@@ -1180,23 +1672,24 @@ private fun TvLiveExperienceScreen(
             }
         )
         registerFullscreenCheck {
-            activeTab == TvTopTab.LIVE &&
-                isFullscreenPreview &&
-                !showQrSplitScreen &&
-                !showAdvancedDiagnostics &&
-                activePinPrompt == null
+            latestActiveTab == TvTopTab.LIVE &&
+                latestIsFullscreenPreview &&
+                !latestShowQrSplitScreen &&
+                !latestShowAdvancedDiagnostics &&
+                latestActivePinPrompt == null
         }
         registerBackHandler {
             when {
-                activePinPrompt != null -> { activePinPrompt = null; true }
-                showChannelMenu -> { showChannelMenu = false; true }
-                digitBuffer.isNotEmpty() -> { digitBuffer = ""; true }
-                showMediaLibrary -> { showMediaLibrary = false; true }
-                showQrSplitScreen -> { showQrSplitScreen = false; true }
-                showAdvancedDiagnostics -> { showAdvancedDiagnostics = false; true }
-                activeTab == TvTopTab.SETTINGS -> { activeTab = TvTopTab.LIVE; securitySessionUnlocked = false; true }
-                isFullscreenPreview -> { isFullscreenPreview = false; showOverlayBar = true; chromeVisible = true; true }
-                activeTab != TvTopTab.LIVE -> { activeTab = TvTopTab.LIVE; showOverlayBar = true; true }
+                latestActivePinPrompt != null -> { activePinPrompt = null; true }
+                aiPanelText != null -> { aiPanelText = null; true }
+                latestShowChannelMenu -> { showChannelMenu = false; true }
+                latestDigitBuffer.isNotEmpty() -> { digitBuffer = ""; true }
+                latestShowMediaLibrary -> { showMediaLibrary = false; true }
+                latestShowQrSplitScreen -> { showQrSplitScreen = false; true }
+                latestShowAdvancedDiagnostics -> { showAdvancedDiagnostics = false; true }
+                latestActiveTab == TvTopTab.SETTINGS -> { activeTab = TvTopTab.LIVE; securitySessionUnlocked = false; true }
+                latestIsFullscreenPreview -> { isFullscreenPreview = false; showOverlayBar = true; chromeVisible = true; true }
+                latestActiveTab != TvTopTab.LIVE -> { activeTab = TvTopTab.LIVE; showOverlayBar = true; true }
                 showOverlayBar -> { showOverlayBar = false; true }
                 else -> false
             }
@@ -1216,13 +1709,15 @@ private fun TvLiveExperienceScreen(
     }
 
     CompositionLocalProvider(
-        LocalDensity provides Density(currentDensity.density, currentDensity.fontScale * fontScaleFactor)
+        LocalDensity provides Density(currentDensity.density, currentDensity.fontScale * fontScaleFactor),
+        LocalTvGlassSpec provides TvGlassSpec(hazeState, effectiveGlass, glassStrength)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(TvBgPrimary)
         ) {
+            // Haze 采样源是整屏 Compose 渐变背景；视频 Surface 不参与采样（见 TvGlassSpec 说明）。
             Box(modifier = Modifier.fillMaxSize().hazeSource(hazeState)
                 .background(Brush.verticalGradient(listOf(TvBgPrimary, Color(0xFF101828), TvBgPrimary))))
             when {
@@ -1270,12 +1765,17 @@ private fun TvLiveExperienceScreen(
 
                 showMediaLibrary -> {
                     TvMediaLibraryScreen(
-                        onPlayVideo = { playUrl, title ->
+                        onPlayVideo = { playUrl, title, headers ->
                             showMediaLibrary = false
+                            mountManagerRequested = false
                             activeTab = TvTopTab.LIVE
-                            playStreamDirect(playUrl, title, "影视库")
+                            playStreamDirect(playUrl, title, "影视库", headers = headers)
                         },
-                        onBack = { showMediaLibrary = false }
+                        onBack = {
+                            showMediaLibrary = false
+                            mountManagerRequested = false
+                        },
+                        initialShowMountManager = mountManagerRequested
                     )
                 }
 
@@ -1289,6 +1789,9 @@ private fun TvLiveExperienceScreen(
                         hdrSummary = capability.supportedHdrTypes.joinToString { it.name }.ifEmpty { "SDR" },
                         epgCount = epgProgramCount,
                         notice = statusNotice ?: "暂无播放状态",
+                        aiBusy = aiBusy,
+                        aiText = aiPanelText,
+                        onAiDiagnose = { runAiDiagnostics() },
                         onBack = { showAdvancedDiagnostics = false }
                     )
                 }
@@ -1320,7 +1823,36 @@ private fun TvLiveExperienceScreen(
                             channelCount = allChannels.size,
                             availableGroups = allChannels.map { it.group }.distinct().sorted(),
                             customLockedGroups = customLockedGroups,
-                            hasPassword = AdultGateHelper.hasPassword(context)
+                            hasPassword = AdultGateHelper.hasPassword(context),
+                            subAutoUpdate = subAutoUpdate,
+                            subUpdateIntervalHours = subIntervalHours,
+                            subLastUpdateText = if (subLastUpdateTs > 0L) {
+                                java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                                    .format(java.util.Date(subLastUpdateTs))
+                            } else "尚未更新",
+                            mergeChannels = mergeChannels,
+                            deadRoutePrune = deadRoutePrune,
+                            deadRouteCount = deadRouteMap().count { it.value[0] >= 3 },
+                            decodeMode = when (decodeMode) {
+                                "hardware" -> "硬件解码"
+                                "software" -> "软件解码"
+                                else -> "智能解码"
+                            },
+                            glassMode = when (glassMode) {
+                                "solid" -> "正常（实心）"
+                                "system" -> "跟随系统"
+                                else -> "液态玻璃"
+                            },
+                            glassStrength = glassStrength,
+                            hoverPreview = hoverPreview,
+                            remoteNumberJump = remoteNumberJump,
+                            remoteWrapChannel = remoteWrap,
+                            epgUrl = epgUrl,
+                            aiEnabled = aiConfig.enabled,
+                            aiPreset = aiConfig.preset,
+                            aiModel = aiConfig.model,
+                            aiHasKey = aiConfig.apiKey.isNotBlank(),
+                            mountCount = TvMountStore.load(context).size
                         ),
                         pairingCodeProvider = pairingCodeProvider,
                         securityRevealTick = securityRevealTick,
@@ -1467,6 +1999,93 @@ private fun TvLiveExperienceScreen(
                         onToggleUpdateMirror = {
                             useUpdateMirror = !useUpdateMirror
                             prefs.edit().putBoolean("pref_update_mirror", useUpdateMirror).apply()
+                        },
+                        onToggleSubAutoUpdate = {
+                            subAutoUpdate = !subAutoUpdate
+                            prefs.edit().putBoolean("pref_sub_auto_update", subAutoUpdate).apply()
+                        },
+                        onCycleSubInterval = { delta ->
+                            val order = listOf(1, 3, 6, 12, 24)
+                            val idx = order.indexOf(subIntervalHours).let { if (it >= 0) it else 2 }
+                            subIntervalHours = order[(idx + delta + order.size) % order.size]
+                            prefs.edit().putInt("pref_sub_interval_hours", subIntervalHours).apply()
+                        },
+                        onToggleMergeChannels = {
+                            mergeChannels = !mergeChannels
+                            prefs.edit().putBoolean("pref_merge_channels", mergeChannels).apply()
+                        },
+                        onToggleDeadRoutePrune = {
+                            deadRoutePrune = !deadRoutePrune
+                            prefs.edit().putBoolean("pref_dead_route_prune", deadRoutePrune).apply()
+                            deadRouteTick++
+                        },
+                        onClearDeadRoutes = {
+                            saveDeadRouteMap(emptyMap())
+                            Toast.makeText(context, "已清除失效线路记录", Toast.LENGTH_SHORT).show()
+                        },
+                        onCycleDecodeMode = { delta ->
+                            val order = listOf("smart", "hardware", "software")
+                            val idx = order.indexOf(decodeMode).let { if (it >= 0) it else 0 }
+                            decodeMode = order[(idx + delta + order.size) % order.size]
+                            context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE)
+                                .edit().putString("pref_decode_mode", decodeMode).apply()
+                            activeChannel?.let { ch ->
+                                playStreamDirect(ch.url, ch.name, ch.group, ch.tvgId, ch.headers)
+                            }
+                        },
+                        onCycleGlassMode = { delta ->
+                            val order = listOf("glass", "solid", "system")
+                            val idx = order.indexOf(glassMode).let { if (it >= 0) it else 0 }
+                            glassMode = order[(idx + delta + order.size) % order.size]
+                            prefs.edit().putString("pref_glass_mode", glassMode).apply()
+                        },
+                        onCycleGlassStrength = { delta ->
+                            glassStrength = (glassStrength + delta * 10).coerceIn(0, 100)
+                            prefs.edit().putInt("pref_glass_strength", glassStrength).apply()
+                        },
+                        onToggleHoverPreview = {
+                            hoverPreview = !hoverPreview
+                            prefs.edit().putBoolean("pref_hover_preview", hoverPreview).apply()
+                        },
+                        onToggleRemoteNumberJump = {
+                            remoteNumberJump = !remoteNumberJump
+                            prefs.edit().putBoolean("pref_remote_number_jump", remoteNumberJump).apply()
+                        },
+                        onToggleRemoteWrap = {
+                            remoteWrap = !remoteWrap
+                            prefs.edit().putBoolean("pref_remote_wrap", remoteWrap).apply()
+                        },
+                        onSaveEpgUrl = { value ->
+                            if (value.isNotBlank()) {
+                                epgUrl = value
+                                prefs.edit().putString("pref_epg_url", epgUrl).apply()
+                                refreshEpg(epgUrl, forceRefresh = true)
+                            }
+                        },
+                        onToggleAiEnabled = {
+                            aiConfig = aiConfig.copy(enabled = !aiConfig.enabled)
+                            aiConfig.save(context)
+                        },
+                        onCycleAiPreset = { delta ->
+                            val presets = com.bulusky.tv.tv.ai.BuluskyAiPresets.presets
+                            val idx = presets.indexOfFirst { it.first == aiConfig.preset }
+                                .let { if (it >= 0) it else 0 }
+                            val next = presets[(idx + delta + presets.size) % presets.size].first
+                            aiConfig = com.bulusky.tv.tv.ai.BuluskyAiPresets.applyPreset(aiConfig, next)
+                            aiConfig.save(context)
+                        },
+                        onSaveAiKey = { value ->
+                            aiConfig = aiConfig.copy(apiKey = value)
+                            aiConfig.save(context)
+                            Toast.makeText(
+                                context,
+                                if (value.isBlank()) "AI Key 已清除" else "AI Key 已加密保存",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        onOpenMountManager = {
+                            mountManagerRequested = true
+                            showMediaLibrary = true
                         }
                     )
                 }
@@ -1484,15 +2103,31 @@ private fun TvLiveExperienceScreen(
                             update = { view -> view.player = playerAdapter.getOrCreatePlayer() }
                         )
                         if (!isFullscreenPreview) {
+                            // 整屏连续背景：画面铺满全屏，左/下渐变与画面融为一体，无面板分割
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .background(
                                         Brush.horizontalGradient(
                                             colors = listOf(
-                                                TvBgPrimary.copy(alpha = 0.88f),
-                                                TvBgPrimary.copy(alpha = 0.42f),
+                                                TvBgPrimary.copy(alpha = 0.92f),
+                                                TvBgPrimary.copy(alpha = 0.55f),
+                                                TvBgPrimary.copy(alpha = 0.08f),
                                                 Color.Transparent
+                                            )
+                                        )
+                                    )
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                TvBgPrimary.copy(alpha = 0.45f),
+                                                Color.Transparent,
+                                                Color.Transparent,
+                                                TvBgPrimary.copy(alpha = 0.88f)
                                             )
                                         )
                                     )
@@ -1502,10 +2137,12 @@ private fun TvLiveExperienceScreen(
 
                     if (isFullscreenPreview) {
                         if (chromeVisible && activeChannel != null) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = TvBgElevated.copy(alpha = 0.92f),
+                            Box(
                                 modifier = Modifier.align(Alignment.TopStart).padding(28.dp)
+                                    .tvGlassSurface(
+                                        LocalTvGlassSpec.current, 16,
+                                        TvBgElevated.copy(alpha = 0.96f)
+                                    )
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) {
                                     Text("${currentChannelIndex + 1}  ${activeChannel.name}", color = TvTextPrimary,
@@ -1526,15 +2163,10 @@ private fun TvLiveExperienceScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .hazeEffect(hazeState) {
-                                        style = HazeStyle(
-                                            blurRadius = 24.dp,
-                                            backgroundColor = TvBgPrimary.copy(alpha = 0.55f),
-                                            tints = listOf(HazeTint(Color.White.copy(alpha = 0.08f)))
-                                        )
-                                    }
-                                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(20.dp))
+                                    .tvGlassSurface(
+                                        LocalTvGlassSpec.current, 24,
+                                        TvBgElevated.copy(alpha = 0.96f)
+                                    )
                                     .padding(horizontal = 18.dp, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
@@ -1630,6 +2262,11 @@ private fun TvLiveExperienceScreen(
                                             label = "线路与扫码",
                                             selected = false,
                                             onClick = { showQrSplitScreen = true }
+                                        )
+                                        TvFocusChip(
+                                            label = if (aiBusy) "AI 请求中…" else "AI 找片",
+                                            selected = false,
+                                            onClick = { runAiFindTitle() }
                                         )
                                         if (activeChannel != null) {
                                             val isFav = favoriteIds.contains(activeChannel.id)
@@ -1770,6 +2407,8 @@ private fun TvLiveExperienceScreen(
                                                 TvChannelPosterCard(
                                                     channel = ch,
                                                     selected = idx == currentChannelIndex,
+                                                    surfaceAlpha = glassSurfaceAlpha,
+                                                    onFocused = { focusedChannelIndex = idx },
                                                     onClick = {
                                                         currentChannelIndex = idx
                                                         isFullscreenPreview = true
@@ -1819,6 +2458,36 @@ private fun TvLiveExperienceScreen(
                             showOverlayBar = true; touchChrome(); showChannelMenu = false
                         })
                         TvFocusChip(label = "关闭菜单", selected = false, onClick = { showChannelMenu = false })
+                    }
+                }
+            }
+            if (aiPanelText != null && !showAdvancedDiagnostics) {
+                Box(
+                    modifier = Modifier.align(Alignment.Center).width(760.dp)
+                        .tvGlassSurface(LocalTvGlassSpec.current, 20, TvBgElevated.copy(alpha = 0.97f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            aiPanelTitle.ifBlank { "AI" },
+                            color = TvTextPrimary,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            aiPanelText ?: "",
+                            color = TvTextSecondary,
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 12,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        TvFocusChip(
+                            label = "关闭",
+                            selected = true,
+                            onClick = { aiPanelText = null }
+                        )
                     }
                 }
             }
@@ -1892,25 +2561,34 @@ private fun TvLiveExperienceScreen(
 private fun TvChannelPosterCard(
     channel: TvChannelItem,
     selected: Boolean,
+    surfaceAlpha: Float = 0.92f,
+    onFocused: () -> Unit = {},
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) TvBgElevated else TvBgSurface.copy(alpha = 0.92f),
-        border = BorderStroke(
-            width = if (focused || selected) 2.dp else 1.dp,
-            color = when {
-                focused -> TvAccentCyan
-                selected -> TvAccentBlue
-                else -> Color.White.copy(alpha = 0.12f)
-            }
-        ),
+    val glassSpec = LocalTvGlassSpec.current
+    Box(
         modifier = Modifier
             .width(184.dp)
             .height(92.dp)
             .graphicsLayer { val sc = if (focused) 1.06f else 1f; scaleX = sc; scaleY = sc }
-            .onFocusChanged { focused = it.isFocused }
+            .tvGlassSurface(
+                glassSpec, 14,
+                (if (selected) TvBgElevated else TvBgSurface).copy(alpha = surfaceAlpha)
+            )
+            .border(
+                width = if (focused || selected) 2.dp else 0.dp,
+                color = when {
+                    focused -> TvAccentCyan
+                    selected -> TvAccentBlue
+                    else -> Color.Transparent
+                },
+                shape = RoundedCornerShape(14.dp)
+            )
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            }
             .clickable(onClick = onClick)
     ) {
         Column(
@@ -1943,22 +2621,31 @@ private fun TvFocusChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    surfaceAlpha: Float = 0.88f
 ) {
     var focused by remember { mutableStateOf(false) }
-    Surface(
-        shape = RoundedCornerShape(BuluskyDesignTokens.RADIUS_BUTTON_DP.dp),
-        color = when {
-            focused -> Color(0xFF394659)
-            selected -> TvAccentCyan.copy(alpha = 0.22f)
-            else -> TvBgElevated.copy(alpha = 0.88f)
-        },
-        border = BorderStroke(
-            width = if (focused) 2.dp else 1.dp,
-            color = if (focused) TvAccentCyan else if (selected) TvAccentCyan.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.14f)
-        ),
+    val glassSpec = LocalTvGlassSpec.current
+    val radius = BuluskyDesignTokens.RADIUS_BUTTON_DP
+    Box(
         modifier = modifier
             .graphicsLayer { val sc = if (focused) 1.06f else 1f; scaleX = sc; scaleY = sc }
+            .then(
+                when {
+                    focused -> Modifier.clip(RoundedCornerShape(radius.dp))
+                        .background(Color(0xFF394659))
+                    selected -> Modifier.clip(RoundedCornerShape(radius.dp))
+                        .background(TvAccentCyan.copy(alpha = 0.22f))
+                    else -> Modifier.tvGlassSurface(
+                        glassSpec, radius, TvBgElevated.copy(alpha = surfaceAlpha)
+                    )
+                }
+            )
+            .border(
+                width = if (focused) 2.dp else 0.dp,
+                color = if (focused) TvAccentCyan else Color.Transparent,
+                shape = RoundedCornerShape(radius.dp)
+            )
             .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onClick)
     ) {
@@ -1974,17 +2661,27 @@ private fun TvFocusChip(
 
 @Composable
 private fun TvSplashIntroOverlay(onFinished: () -> Unit) {
-    val logoAlpha = remember { Animatable(0f) }
-    val logoScale = remember { Animatable(0.96f) }
+    // 图标先入，随后 B-u-l-u-s-k-y 字母依次出现：按 3D logo 图面实测列区间逐片裁切显现，
+    // 保留立体字原图，不退化成纯文字。区间为 logo 宽度分数（图标/B/u/l/u/s/k-y）。
+    // 3D logo 原图 2232x652 实测横向区间换算（整字裁切，禁止半个字母显现）：
+    // 图标 0-605，B 711-943，u 959-1184，l 1210-1303，u 1327-1552，s 1567-1755，k 1769-1996，y 1996-2232
+    val slices = listOf(
+        0.000f to 0.271f, // 图标
+        0.319f to 0.422f, // B
+        0.430f to 0.530f, // u
+        0.542f to 0.584f, // l
+        0.594f to 0.695f, // u
+        0.702f to 0.786f, // s
+        0.793f to 0.894f, // k
+        0.894f to 1.000f  // y
+    )
+    val progress = remember { Animatable(0f) }
     val overlayAlpha = remember { Animatable(1f) }
     LaunchedEffect(Unit) {
         val easeOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-        coroutineScope {
-            launch { logoAlpha.animateTo(1f, tween(600, easing = easeOut)) }
-            launch { logoScale.animateTo(1f, tween(600, easing = easeOut)) }
-        }
-        delay(900L)
-        overlayAlpha.animateTo(0f, tween(500, easing = CubicBezierEasing(0.55f, 0f, 0.55f, 0.2f)))
+        progress.animateTo(1f, tween(1500, easing = easeOut))
+        delay(350L)
+        overlayAlpha.animateTo(0f, tween(450, easing = CubicBezierEasing(0.55f, 0f, 0.55f, 0.2f)))
         onFinished()
     }
     Box(
@@ -1994,11 +2691,36 @@ private fun TvSplashIntroOverlay(onFinished: () -> Unit) {
             .background(Color(0xFF040814)),
         contentAlignment = Alignment.Center
     ) {
-        Image(
-            painter = painterResource(id = R.drawable.bulusky_logo_3d),
-            contentDescription = "Bulusky",
-            modifier = Modifier.width(360.dp).scale(logoScale.value).alpha(logoAlpha.value)
-        )
+        Box(modifier = Modifier.width(420.dp)) {
+            slices.forEachIndexed { index, (startFrac, endFrac) ->
+                // 图标 0~0.30 进度入场，字母依次错峰 0.09
+                val localStart = if (index == 0) 0f else 0.26f + (index - 1) * 0.075f
+                val local = ((progress.value - localStart) / 0.24f).coerceIn(0f, 1f)
+                Image(
+                    painter = painterResource(id = R.drawable.bulusky_logo_3d),
+                    contentDescription = if (index == 0) "Bulusky" else null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer {
+                            alpha = local
+                            translationY = (1f - local) * 26f
+                            val sc = 0.94f + 0.06f * local
+                            scaleX = sc
+                            scaleY = sc
+                        }
+                        .drawWithContent {
+                            clipRect(
+                                left = size.width * startFrac,
+                                top = 0f,
+                                right = size.width * endFrac,
+                                bottom = size.height
+                            ) {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                )
+            }
+        }
     }
 }
 
@@ -2012,6 +2734,9 @@ private fun TvAdvancedDiagnosticsScreen(
     hdrSummary: String,
     epgCount: Int,
     notice: String,
+    aiBusy: Boolean = false,
+    aiText: String? = null,
+    onAiDiagnose: () -> Unit = {},
     onBack: () -> Unit
 ) {
     Column(
@@ -2032,7 +2757,14 @@ private fun TvAdvancedDiagnosticsScreen(
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold
             )
-            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PandaPillButton(
+                    label = if (aiBusy) "AI 诊断中…" else "AI 诊断",
+                    highlighted = true,
+                    onClick = onAiDiagnose
+                )
+                PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+            }
         }
         Surface(
             shape = RoundedCornerShape(18.dp),
@@ -2050,6 +2782,15 @@ private fun TvAdvancedDiagnosticsScreen(
                 Text("HDR / 杜比支持：$hdrSummary", color = Color(0xFFF3F6FA), fontSize = 17.sp)
                 Text("EPG 节目缓存：$epgCount 条", color = Color(0xFFF3F6FA), fontSize = 17.sp)
                 Text("当前状态：$notice", color = Color(0xFF6EE7B7), fontSize = 17.sp)
+                if (!aiText.isNullOrBlank()) {
+                    Text(
+                        "AI 诊断：$aiText",
+                        color = Color(0xFFF3F6FA),
+                        fontSize = 16.sp,
+                        maxLines = 10,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

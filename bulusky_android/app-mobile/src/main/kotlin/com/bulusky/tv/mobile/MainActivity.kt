@@ -42,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -94,6 +95,9 @@ import com.bulusky.tv.mobile.ui.MobileLayoutMode
 import com.bulusky.tv.mobile.ui.buluskyGlassSurface
 import com.bulusky.tv.mobile.ui.layoutModeFor
 import com.bulusky.tv.mobile.ui.posterColumnsFor
+import com.bulusky.tv.mobile.ai.BuluskyAdvancedAIClient
+import com.bulusky.tv.mobile.ai.BuluskyAIConfig
+import com.bulusky.tv.mobile.ai.BuluskyAIPresets
 import com.bulusky.tv.mobile.ui.rememberGlassState
 import com.bulusky.tv.player.Media3PlayerAdapter
 import dev.chrisbanes.haze.rememberHazeState
@@ -151,7 +155,8 @@ private fun MobileAppShell() {
     val tab = MobileTab.valueOf(tabName)
     var glassModeName by rememberSaveable { mutableStateOf(store.glassMode.name) }
     val glassMode = runCatching { GlassMode.valueOf(glassModeName) }.getOrDefault(GlassMode.GLASS)
-    val glass = rememberGlassState(glassMode, hazeState)
+    var glassStrength by rememberSaveable { mutableStateOf(store.glassStrength) }
+    val glass = rememberGlassState(glassMode, hazeState, glassStrength)
 
     val subscriptions = remember { mutableStateListOf<MobileSubscription>().apply { addAll(store.subscriptions) } }
     val channels = remember { mutableStateListOf<MobileChannel>() }
@@ -188,6 +193,11 @@ private fun MobileAppShell() {
     var refreshingSubs by remember { mutableStateOf(false) }
     var scanningLibrary by remember { mutableStateOf(false) }
     var showSplash by remember { mutableStateOf(true) }
+    var scanOpen by remember { mutableStateOf(false) }
+    var pendingMount by remember { mutableStateOf<ParsedMount?>(null) }
+    var pendingSync by remember { mutableStateOf<BuluskySyncTarget?>(null) }
+    var syncBusy by remember { mutableStateOf(false) }
+    var syncResult by remember { mutableStateOf<String?>(null) }
     val liveListState = rememberLazyListState()
     val triedRoutes = remember { mutableSetOf<String>() }
 
@@ -196,7 +206,9 @@ private fun MobileAppShell() {
         store.favoriteKeys = favoriteKeys.toMutableSet()
         store.likedLibraryIds = likedIds.toMutableSet()
         store.history = history.toMutableList()
-        store.glassMode = glassMode
+        // 必须读状态变量当前值：glassMode 是组合期快照，切换当帧 persist 会把旧值写回覆盖
+        store.glassMode = runCatching { GlassMode.valueOf(glassModeName) }.getOrDefault(GlassMode.GLASS)
+        store.glassStrength = glassStrength.coerceIn(0f, 1f)
         store.protectedEnabled = protectedEnabled
         store.protectedGroups = protectedGroups.toMutableSet()
         if (!store.save(force) && store.loadFailed) {
@@ -391,28 +403,31 @@ private fun MobileAppShell() {
 
     fun scanLibrary(silent: Boolean = false) {
         if (scanningLibrary) return
-        val hasWebDav = store.webDav.serverUrl.isNotBlank()
-        val hasServer = store.mediaServer.serverUrl.isNotBlank() && store.mediaServer.token.isNotBlank()
-        if (!hasWebDav && !hasServer) {
-            if (!silent) notice = "尚未挂载资源，请在设置中配置"
+        val webDavMounts = store.allWebDavMounts()
+        val mediaServers = store.allMediaServers().filter { it.token.isNotBlank() }
+        if (webDavMounts.isEmpty() && mediaServers.isEmpty()) {
+            if (!silent) notice = "尚未挂载资源，请在设置中配置或扫码导入"
             return
         }
         scanningLibrary = true
         if (!silent) notice = "正在扫描影视库…"
         scope.launch {
             val errors = mutableListOf<String>()
-            if (hasWebDav) {
-                val (items, error) = MobileWebDavScanner.scan(store.webDav)
+            // 多挂载逐个扫描：单挂载失败保留其旧条目，不拖垮其他来源
+            webDavMounts.forEachIndexed { index, mount ->
+                val label = webDavSourceLabel(mount, isPrimary = index == 0 && mount == store.webDav)
+                val (items, error) = MobileWebDavScanner.scan(mount)
                 if (items.isNotEmpty()) {
-                    library.removeAll { it.sourceLabel == "WebDAV" }
-                    library.addAll(items)
+                    library.removeAll { it.sourceLabel == label }
+                    library.addAll(items.map { it.copy(sourceLabel = label) })
                 } else if (error != null) errors.add(error)
             }
-            if (hasServer) {
-                val (items, error) = MobileMediaServerClient.fetchLibrary(store.mediaServer)
+            mediaServers.forEachIndexed { index, mount ->
+                val label = mediaServerSourceLabel(mount, isPrimary = index == 0 && mount == store.mediaServer)
+                val (items, error) = MobileMediaServerClient.fetchLibrary(mount)
                 if (items.isNotEmpty()) {
-                    library.removeAll { it.sourceLabel == store.mediaServer.type }
-                    library.addAll(items)
+                    library.removeAll { it.sourceLabel == label }
+                    library.addAll(items.map { it.copy(sourceLabel = label) })
                 } else if (error != null) errors.add(error)
             }
             scanningLibrary = false
@@ -423,6 +438,56 @@ private fun MobileAppShell() {
                 else -> "影视库已更新，共 ${library.size} 部"
             }
         }
+    }
+
+    // ---- 扫码结果分发：Bulusky 同步码 -> 确认页；其余 -> 挂载导入预览 ----
+    fun onScanResult(text: String) {
+        scanOpen = false
+        val syncTarget = MountImportParser.parseSyncTarget(text)
+        if (syncTarget != null) {
+            syncResult = null
+            pendingSync = syncTarget
+        } else {
+            pendingMount = MountImportParser.parse(text)
+        }
+    }
+
+    fun pushSync(target: BuluskySyncTarget) {
+        if (syncBusy) return
+        persist() // 先把界面状态落回 store，载荷才与当前数据一致
+        syncBusy = true
+        syncResult = null
+        scope.launch {
+            val (ok, message) = BuluskySyncClient.push(store, target)
+            syncBusy = false
+            if (ok) {
+                store.rememberTrustedDevice(
+                    address = target.baseUrl, token = target.token,
+                    pairingCode = target.pairingCode, name = target.deviceName
+                )
+                persist()
+                pendingSync = null
+                notice = "已同步到 ${target.deviceName.ifBlank { "对方设备" }}：订阅、挂载、记录、收藏与设置"
+            } else {
+                syncResult = message
+                notice = message
+            }
+        }
+    }
+
+    fun resyncTrusted(device: TrustedDevice) {
+        val token = MobileCrypto.decrypt(device.tokenEnc)
+        if (token.isBlank()) {
+            notice = "该设备的配对已失效，请重新扫对方二维码同步"
+            return
+        }
+        pushSync(
+            BuluskySyncTarget(
+                baseUrl = device.address, token = token,
+                pairingCode = MobileCrypto.decrypt(device.pairingCodeEnc),
+                deviceName = device.name
+            )
+        )
     }
 
     LaunchedEffect(Unit) {
@@ -670,6 +735,7 @@ private fun MobileAppShell() {
                                     likedIds = likedIds,
                                     scanning = scanningLibrary,
                                     onRefresh = { scanLibrary() },
+                                    onScanImport = { scanOpen = true },
                                     onGoSettings = { tabName = MobileTab.SETTINGS.name },
                                     onSelect = { entry ->
                                         selectedLibraryId = entry.id
@@ -716,6 +782,39 @@ private fun MobileAppShell() {
                                     glass = glass,
                                     glassMode = glassMode,
                                     onGlassMode = { mode -> glassModeName = mode.name; store.glassMode = mode; persist() },
+                                    glassStrength = glassStrength,
+                                    onGlassStrength = { value -> glassStrength = value },
+                                    onGlassStrengthFinished = { persist() },
+                                    onOpenScan = { scanOpen = true },
+                                    onResyncTrusted = { device -> resyncTrusted(device) },
+                                    onDeleteExtraWebDav = { index ->
+                                        val mount = store.extraWebDavMounts.getOrNull(index)
+                                        if (mount != null) {
+                                            library.removeAll {
+                                                it.sourceLabel == webDavSourceLabel(mount, isPrimary = false)
+                                            }
+                                            store.extraWebDavMounts.removeAt(index)
+                                            persist()
+                                            notice = "已删除挂载"
+                                        }
+                                    },
+                                    onDeleteExtraMediaServer = { index ->
+                                        val mount = store.extraMediaServers.getOrNull(index)
+                                        if (mount != null) {
+                                            library.removeAll {
+                                                it.sourceLabel == mediaServerSourceLabel(mount, isPrimary = false)
+                                            }
+                                            store.extraMediaServers.removeAt(index)
+                                            persist()
+                                            notice = "已删除挂载"
+                                        }
+                                    },
+                                    aiContext = buildString {
+                                        val titles = library.take(60).joinToString("、") { it.title }
+                                        if (titles.isNotBlank()) append("用户影视库已有影片：").append(titles).append("。")
+                                        val names = mergedChannels.take(40).joinToString("、") { it.name }
+                                        if (names.isNotBlank()) append("用户直播频道示例：").append(names).append("。")
+                                    },
                                     subscriptions = subscriptions,
                                     channelCount = channels.size,
                                     refreshing = refreshingSubs,
@@ -910,7 +1009,63 @@ private fun MobileAppShell() {
             }
         )
     }
+    // 扫码导入 / 同步确认（设置与影视库入口共用）
+    if (scanOpen) {
+        QrScanDialog(onDismiss = { scanOpen = false }, onResult = { onScanResult(it) })
+    }
+    pendingMount?.let { parsed ->
+        MountImportPreviewDialog(
+            glass = glass,
+            parsed = parsed,
+            onDismiss = { pendingMount = null },
+            onSaveWebDav = { mount ->
+                store.saveImportedWebDav(mount)
+                pendingMount = null
+                persist()
+                notice = "挂载已保存，正在扫描影视库…"
+                scanLibrary()
+            },
+            onSaveMediaServer = { mount ->
+                store.saveImportedMediaServer(mount)
+                pendingMount = null
+                persist()
+                notice = "${mount.type} 登录成功，正在同步影视库…"
+                scanLibrary()
+            },
+            onSaveSubscription = { name, url ->
+                subscriptions.removeAll { it.url.equals(url, true) }
+                subscriptions.add(0, MobileSubscription(UUID.randomUUID().toString().take(8), name, url, true))
+                pendingMount = null
+                persist()
+                notice = "订阅已添加，正在更新…"
+                reloadSubscriptions()
+            }
+        )
+    }
+    pendingSync?.let { target ->
+        SyncConfirmDialog(
+            glass = glass,
+            target = target,
+            counts = BuluskySyncClient.counts(store),
+            busy = syncBusy,
+            resultText = syncResult,
+            onConfirm = { pushSync(target) },
+            onDismiss = { if (!syncBusy) pendingSync = null }
+        )
+    }
+
 }
+
+
+/** 影视库来源标签：主槽保持旧标签（兼容已有快照），额外挂载带名称区分。 */
+private fun webDavSourceLabel(mount: WebDavMount, isPrimary: Boolean): String =
+    if (isPrimary) "WebDAV" else "WebDAV·" + mount.name.ifBlank { hostLabel(mount.serverUrl) }
+
+private fun mediaServerSourceLabel(mount: MediaServerMount, isPrimary: Boolean): String =
+    if (isPrimary) mount.type else mount.type + "·" + mount.name.ifBlank { hostLabel(mount.serverUrl) }
+
+private fun hostLabel(serverUrl: String): String =
+    serverUrl.removePrefix("http://").removePrefix("https://").trimEnd('/').ifBlank { "挂载" }
 
 private fun playHistoryEntry(
     entry: HistoryEntry,
@@ -1325,6 +1480,7 @@ private fun LibraryTab(
     likedIds: List<String>,
     scanning: Boolean,
     onRefresh: () -> Unit,
+    onScanImport: () -> Unit,
     onGoSettings: () -> Unit,
     onSelect: (LibraryEntry) -> Unit,
     onCloseDetail: () -> Unit,
@@ -1380,6 +1536,11 @@ private fun LibraryTab(
                 item {
                     TextButton(onClick = onRefresh) {
                         Text(if (scanning) "扫描中…" else "刷新扫描", color = glass.accent)
+                    }
+                }
+                item {
+                    TextButton(onClick = onScanImport) {
+                        Text("扫码导入", color = glass.accent)
                     }
                 }
             }
@@ -1578,6 +1739,14 @@ private fun SettingsTab(
     glass: GlassState,
     glassMode: GlassMode,
     onGlassMode: (GlassMode) -> Unit,
+    glassStrength: Float,
+    onGlassStrength: (Float) -> Unit,
+    onGlassStrengthFinished: () -> Unit,
+    onOpenScan: () -> Unit,
+    onResyncTrusted: (TrustedDevice) -> Unit,
+    onDeleteExtraWebDav: (Int) -> Unit,
+    onDeleteExtraMediaServer: (Int) -> Unit,
+    aiContext: String,
     subscriptions: List<MobileSubscription>,
     channelCount: Int,
     refreshing: Boolean,
@@ -1776,7 +1945,75 @@ private fun SettingsTab(
                             label = { Text(label) })
                     }
                 }
+                Text("玻璃强度 ${(glassStrength * 100).toInt()}%（模糊与染色浓度，立即生效并保存）",
+                    color = glass.textSecondary, fontSize = 13.sp)
+                Slider(
+                    value = glassStrength,
+                    onValueChange = { onGlassStrength(it) },
+                    onValueChangeFinished = onGlassStrengthFinished,
+                    valueRange = 0f..1f,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
+        }
+        item {
+            SettingsSection(glass, "扫码导入 / 同步到其他设备") {
+                Text(
+                    "手机已配好后，扫其他 Bulusky 设备主页二维码，即可同步直播源、影视挂载、观看记录、收藏与设置（首次需在手机确认，加密传输）；" +
+                        "也可扫其他软件的挂载码（WebDAV / Emby / Jellyfin）直接导入。",
+                    color = glass.textSecondary, fontSize = 13.sp
+                )
+                Button(onClick = onOpenScan) { Text("打开扫码") }
+                if (store.trustedDevices.isNotEmpty()) {
+                    Text("可信设备（已确认同步过）", color = glass.textPrimary, fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold)
+                    store.trustedDevices.forEach { device ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(device.name.ifBlank { "Bulusky 设备" }, color = glass.textPrimary, fontSize = 14.sp)
+                                Text(device.address, color = glass.textSecondary, fontSize = 11.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            TextButton(onClick = { onResyncTrusted(device) }) {
+                                Text("再次同步", color = glass.accent)
+                            }
+                        }
+                    }
+                }
+                if (store.extraWebDavMounts.isNotEmpty() || store.extraMediaServers.isNotEmpty()) {
+                    Text("扫码导入的额外挂载", color = glass.textPrimary, fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold)
+                    store.extraWebDavMounts.forEachIndexed { index, mount ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("WebDAV · ${mount.name.ifBlank { hostLabel(mount.serverUrl) }}",
+                                    color = glass.textPrimary, fontSize = 14.sp)
+                                Text(mount.serverUrl + mount.path, color = glass.textSecondary, fontSize = 11.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            TextButton(onClick = { onDeleteExtraWebDav(index) }) {
+                                Text("删除", color = Color(0xFFF28B82))
+                            }
+                        }
+                    }
+                    store.extraMediaServers.forEachIndexed { index, mount ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("${mount.type} · ${mount.name.ifBlank { hostLabel(mount.serverUrl) }}",
+                                    color = glass.textPrimary, fontSize = 14.sp)
+                                Text(mount.serverUrl, color = glass.textSecondary, fontSize = 11.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            TextButton(onClick = { onDeleteExtraMediaServer(index) }) {
+                                Text("删除", color = Color(0xFFF28B82))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            AiSettingsSection(glass = glass, aiContext = aiContext, onNotice = onNotice)
         }
         item {
             SettingsSection(glass, "播放") {
@@ -1929,5 +2166,148 @@ private fun SettingsTab(
             }
         }
         item { Spacer(Modifier.height(18.dp)) }
+    }
+}
+
+/**
+ * AI 设置与使用：预设/Key（加密存本机）+ 找片/问答真调用 chat() 并显示结果。
+ * 找片只基于用户真实影视库/频道清单推荐，不编造片源与评分。
+ */
+@Composable
+private fun AiSettingsSection(glass: GlassState, aiContext: String, onNotice: (String) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val loaded = remember { BuluskyAIConfig.load(context) }
+    var enabled by remember { mutableStateOf(loaded.enabled) }
+    var preset by remember { mutableStateOf(loaded.preset) }
+    var baseUrl by remember { mutableStateOf(loaded.baseUrl) }
+    var model by remember { mutableStateOf(loaded.model) }
+    var apiKeyInput by remember { mutableStateOf("") }
+    var hasSavedKey by remember { mutableStateOf(loaded.apiKey.isNotBlank()) }
+    var keyCleared by remember { mutableStateOf(false) }
+    var prompt by remember { mutableStateOf("") }
+    var answer by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    fun currentConfig(): BuluskyAIConfig = BuluskyAIConfig(
+        enabled = enabled,
+        preset = preset,
+        baseUrl = baseUrl.trim(),
+        apiKey = when {
+            keyCleared -> ""
+            apiKeyInput.isNotBlank() -> apiKeyInput.trim()
+            else -> BuluskyAIConfig.load(context).apiKey
+        },
+        model = model.trim()
+    )
+
+    fun saveConfig(): BuluskyAIConfig {
+        val cfg = currentConfig()
+        cfg.save(context)
+        hasSavedKey = cfg.apiKey.isNotBlank()
+        keyCleared = false
+        apiKeyInput = ""
+        return cfg
+    }
+
+    fun ask(findTitle: Boolean) {
+        val question = prompt.trim()
+        if (question.isBlank()) {
+            onNotice(if (findTitle) "请先输入想找的影片或类型" else "请先输入问题")
+            return
+        }
+        val cfg = saveConfig()
+        if (!cfg.enabled) {
+            answer = "AI 未启用，请先打开上方开关并保存 Key。"
+            return
+        }
+        busy = true
+        answer = null
+        scope.launch {
+            val system = if (findTitle) {
+                "你是 Bulusky 找片助手。只根据用户提供的影视库与频道清单推荐，" +
+                    "清单里没有的不要编造片源、评分或播放地址；没有合适的就直说并给出相近选择。简短列出片名与理由。"
+            } else {
+                "你是 Bulusky 影音助手，请简短精准回答。"
+            }
+            val fullPrompt = if (findTitle) {
+                (if (aiContext.isNotBlank()) aiContext + "\n" else "") + "我想找：" + question
+            } else question
+            val (result, error) = withContext(Dispatchers.IO) {
+                BuluskyAdvancedAIClient.chatResult(context, fullPrompt, system)
+            }
+            busy = false
+            answer = result ?: error
+        }
+    }
+
+    SettingsSection(glass, "AI 助手（自带 Key）") {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("启用 AI", color = glass.textPrimary, fontSize = 14.sp)
+                Text("Key 只加密存本机；Ollama 本机服务可免 Key。",
+                    color = glass.textSecondary, fontSize = 12.sp)
+            }
+            Switch(checked = enabled, onCheckedChange = { enabled = it })
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(BuluskyAIPresets.all, key = { it.name }) { item ->
+                FilterChip(
+                    selected = preset == item.name,
+                    onClick = {
+                        preset = item.name
+                        if (item.baseUrl.isNotBlank()) baseUrl = item.baseUrl
+                        if (item.model.isNotBlank()) model = item.model
+                    },
+                    label = { Text(item.name) }
+                )
+            }
+        }
+        OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("接口地址（Base URL）") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(model, { model = it }, label = { Text("模型") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            apiKeyInput, { apiKeyInput = it },
+            label = { Text(if (hasSavedKey && !keyCleared) "API Key（已保存，留空不改）" else "API Key") },
+            singleLine = true, visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                saveConfig()
+                onNotice("AI 设置已保存")
+            }) { Text("保存 AI 设置") }
+            if (hasSavedKey) {
+                TextButton(onClick = {
+                    keyCleared = true
+                    apiKeyInput = ""
+                    saveConfig()
+                    onNotice("API Key 已清除")
+                }) { Text("清除 Key", color = Color(0xFFF28B82)) }
+            }
+        }
+        OutlinedTextField(
+            prompt, { prompt = it },
+            label = { Text("找片或提问，例如：想看悬疑电影 / 这部剧讲什么") },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { ask(findTitle = true) }, enabled = !busy) {
+                Text(if (busy) "思考中…" else "AI 找片")
+            }
+            Button(onClick = { ask(findTitle = false) }, enabled = !busy) {
+                Text("AI 问答")
+            }
+        }
+        answer?.let {
+            Text(it, color = glass.textPrimary, fontSize = 14.sp,
+                modifier = Modifier.fillMaxWidth()
+                    .background(
+                        if (glass.dark) Color(0xFF141923) else Color(0xFFF4F6FA),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .padding(12.dp))
+        }
     }
 }

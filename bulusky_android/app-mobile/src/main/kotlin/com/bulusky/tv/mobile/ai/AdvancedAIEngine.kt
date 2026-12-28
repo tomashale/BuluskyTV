@@ -1,6 +1,7 @@
 package com.bulusky.tv.mobile.ai
 
 import android.content.Context
+import com.bulusky.tv.mobile.MobileCrypto
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -8,10 +9,33 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 2. 高级 AI 引擎配置（自带 Key / 自定义 Base URL，兼容 OpenAI / Gemini / DeepSeek / Ollama）
+ * AI 预设（自带 Key / 自定义 Base URL）：均为 OpenAI 兼容 chat/completions 接口。
+ * Gemini 走官方 OpenAI 兼容端点；Ollama 为本机服务可免 Key。
+ */
+data class BuluskyAIPreset(
+    val name: String,
+    val baseUrl: String,
+    val model: String,
+    val needsKey: Boolean = true
+)
+
+object BuluskyAIPresets {
+    val all: List<BuluskyAIPreset> = listOf(
+        BuluskyAIPreset("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+        BuluskyAIPreset("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+        BuluskyAIPreset("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
+        BuluskyAIPreset("Ollama 本机", "http://127.0.0.1:11434/v1", "qwen2.5:7b", needsKey = false),
+        BuluskyAIPreset("自定义", "", "")
+    )
+}
+
+/**
+ * 高级 AI 引擎配置：API Key 只以 Android KeyStore AES-GCM 密文存本机，
+ * 旧版明文 apiKey 读取时迁移、下次保存清除明文键。
  */
 data class BuluskyAIConfig(
     val enabled: Boolean = false,
+    val preset: String = "OpenAI",
     val baseUrl: String = "https://api.openai.com/v1",
     val apiKey: String = "",
     val model: String = "gpt-4o-mini"
@@ -19,8 +43,10 @@ data class BuluskyAIConfig(
     fun save(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean("enabled", enabled)
+            .putString("preset", preset)
             .putString("baseUrl", baseUrl)
-            .putString("apiKey", apiKey)
+            .putString("apiKeyEnc", MobileCrypto.encrypt(apiKey))
+            .remove("apiKey") // 清除旧版明文 Key
             .putString("model", model)
             .apply()
     }
@@ -29,10 +55,13 @@ data class BuluskyAIConfig(
         private const val PREFS = "bulusky_ai_byok"
         fun load(context: Context): BuluskyAIConfig {
             val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val encKey = MobileCrypto.decrypt(sp.getString("apiKeyEnc", "") ?: "")
+            val legacyKey = sp.getString("apiKey", "") ?: ""
             return BuluskyAIConfig(
                 enabled = sp.getBoolean("enabled", false),
+                preset = sp.getString("preset", "OpenAI") ?: "OpenAI",
                 baseUrl = sp.getString("baseUrl", "https://api.openai.com/v1") ?: "https://api.openai.com/v1",
-                apiKey = sp.getString("apiKey", "") ?: "",
+                apiKey = encKey.ifBlank { legacyKey },
                 model = sp.getString("model", "gpt-4o-mini") ?: "gpt-4o-mini"
             )
         }
@@ -40,25 +69,40 @@ data class BuluskyAIConfig(
 }
 
 object BuluskyAdvancedAIClient {
-    fun chat(
+
+    /** 本机 Ollama 等免 Key 端点判定。 */
+    private fun keyOptional(cfg: BuluskyAIConfig): Boolean {
+        val url = cfg.baseUrl.lowercase()
+        return url.contains("127.0.0.1") || url.contains("localhost") || url.contains(":11434")
+    }
+
+    /**
+     * 真调用 chat/completions（须在 IO 线程）。返回 (回答, 错误说明)：
+     * 成功时错误为空串；失败时回答为 null 且错误为可直接展示的中文原因。
+     */
+    fun chatResult(
         context: Context,
         prompt: String,
         system: String = "你是 Bulusky 影音助手，请简短精准回答。"
-    ): String? {
+    ): Pair<String?, String> {
         val cfg = BuluskyAIConfig.load(context)
-        if (!cfg.enabled || cfg.apiKey.isBlank()) return null
+        if (!cfg.enabled) return null to "AI 未启用，请先在设置中开启"
+        if (cfg.baseUrl.isBlank() || cfg.model.isBlank()) return null to "请先填写接口地址与模型名称"
+        if (cfg.apiKey.isBlank() && !keyOptional(cfg)) return null to "请先填写 API Key"
 
         val endpoint = cfg.baseUrl.trimEnd('/') + "/chat/completions"
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 20_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Authorization", "Bearer ${cfg.apiKey}")
-        }
-
+        var conn: HttpURLConnection? = null
         return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 30_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                if (cfg.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${cfg.apiKey}")
+                }
+            }
             val payload = JSONObject().apply {
                 put("model", cfg.model)
                 put("temperature", 0.2)
@@ -68,19 +112,36 @@ object BuluskyAdvancedAIClient {
                 })
             }
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            JSONObject(body)
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val hint = when (code) {
+                    401, 403 -> "API Key 无效或无权限"
+                    404 -> "接口地址或模型不存在，请检查预设"
+                    429 -> "请求过于频繁或额度不足"
+                    else -> "服务响应异常"
+                }
+                return null to "$hint（HTTP $code）"
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val content = JSONObject(body)
                 .optJSONArray("choices")
                 ?.optJSONObject(0)
                 ?.optJSONObject("message")
                 ?.optString("content")
-        } catch (_: Throwable) {
-            null
+                ?.takeIf { it.isNotBlank() }
+            if (content == null) null to "AI 返回内容为空，请换个问法重试" else content to ""
+        } catch (_: Exception) {
+            null to "连接 AI 服务失败，请检查网络与接口地址"
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
+
+    fun chat(
+        context: Context,
+        prompt: String,
+        system: String = "你是 Bulusky 影音助手，请简短精准回答。"
+    ): String? = chatResult(context, prompt, system).first
 }
 
 /**

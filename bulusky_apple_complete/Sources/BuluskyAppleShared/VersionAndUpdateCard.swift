@@ -8,11 +8,12 @@ public struct VersionAndUpdateCard: View {
     @State private var showAdultUnlockSheet = false
     public let device: DeviceVersionInfo
     public let releaseNotesSummary: String
-    @State private var checkMessage: String = "点击下方按钮检查版本更新"
+    @State private var checkMessage: String = "点击下方按钮从 GitHub Releases 检查更新"
+    @State private var isChecking = false
 
     public init(
         device: DeviceVersionInfo,
-        releaseNotesSummary: String = "当前版本包含实时遥测、音轨字幕切换、指数退避重连、脱敏回调与密码自助修改/恢复码重置。"
+        releaseNotesSummary: String = "Bulusky 为纯播放器，不上架应用商店；更新通过 GitHub Releases 发布未签名包，需自行签名后安装。无遥测、无第三方统计。"
     ) {
         self.device = device
         self.releaseNotesSummary = releaseNotesSummary
@@ -63,11 +64,10 @@ public struct VersionAndUpdateCard: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("检查更新") {
-                    checkMessage = (device.platform == .ios || device.platform == .ipados)
-                        ? "已就绪：正式包通过 App Store / TestFlight 获取更新。"
-                        : "已就绪：macOS 支持 App Store 或 Developer ID + Sparkle 更新。"
+                Button(isChecking ? "检查中…" : "检查更新") {
+                    Task { await checkForUpdate() }
                 }
+                .disabled(isChecking)
                 .font(.caption)
                 .buttonStyle(.bordered)
             }
@@ -114,5 +114,54 @@ public struct VersionAndUpdateCard: View {
                         onDisableOverseasProtection: nil
                     )
         }
+    }
+
+    // Real update check against GitHub Releases (self-hosted OTA, no App Store).
+    // Apple packages are unsigned; user re-signs with their own tool/certificate.
+    private func checkForUpdate() async {
+        isChecking = true
+        defer { isChecking = false }
+        guard let url = URL(string: "https://api.github.com/repos/tomashale/BuluskyTV/releases/latest") else {
+            checkMessage = "更新地址无效"
+            return
+        }
+        do {
+            var req = URLRequest(url: url)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = obj["tag_name"] as? String else {
+                checkMessage = "检查失败：暂无已发布版本或网络不可用"
+                return
+            }
+            let latest = Self.parseVersion(tag)
+            let current = Self.parseVersion(device.appVersionName)
+            if latest.lexicographicallyPrecedes(current) == false && latest != current {
+                checkMessage = "发现新版本 \(tag)：请到 GitHub Releases 下载未签名包，自行签名后安装"
+            } else {
+                checkMessage = "已是最新版本（\(device.appVersionName)）"
+            }
+        } catch {
+            checkMessage = "检查失败：\(error.localizedDescription)"
+        }
+    }
+
+    // Comparable incl. -fixNN segment: 2.12.39-fix84 < 2.12.39-fix85.
+    private static func parseVersion(_ v: String) -> [Int] {
+        var s = v.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
+        var fix = 0
+        if let dash = s.firstIndex(of: "-") {
+            let suffix = String(s[dash...])
+            if let r = suffix.range(of: #"fix(\d+)"#, options: .regularExpression) {
+                fix = Int(suffix[r].dropFirst(3)) ?? 0
+            }
+            s = String(s[..<dash])
+        }
+        var parts = s.split(separator: ".").map { Int($0) ?? 0 }
+        while parts.count < 3 { parts.append(0) }
+        parts.append(fix)
+        return parts
     }
 }

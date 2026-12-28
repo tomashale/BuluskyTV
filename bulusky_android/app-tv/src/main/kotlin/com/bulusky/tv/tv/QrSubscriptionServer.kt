@@ -1,24 +1,80 @@
 package com.bulusky.tv.tv
 
+import android.content.Context
+import android.util.Base64
 import com.bulusky.tv.core.PairResult
 import com.bulusky.tv.core.PairingManager
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 
+/** 可信同步设备（对外只暴露标识与最近同步时间，不暴露令牌哈希/配对码）。 */
+data class TrustedSyncDevice(
+    val deviceId: String,
+    val deviceName: String,
+    val lastSeen: Long
+)
+
+/**
+ * 局域网扫码服务：保留原订阅推送（GET / 表单、POST /submit、POST /api/pair、POST /api/push），
+ * 新增手机全量同步 POST /sync。
+ *
+ * 二维码 URL（[currentUrl]，服务启动后取）：
+ *   http://<电视局域网IP>:<port>/?token=<同步令牌>&pairing=<配对码>&pairingCode=<配对码>
+ * token 与 pairing 是与本服务实例绑定的快照：配对码在 PairingManager 内每 5 分钟轮换、
+ * 手动配对后也会轮换，但已展示二维码里的 pairing 在服务重启（stop 后再 start）前始终有效，
+ * 避免扫码后因配对码轮换导致同步解密失败。pairing 与 pairingCode 为同一值的两个参数名，
+ * 分别供手机端与电视端现有解析代码读取。
+ *
+ * POST /sync 协议（手机端须严格按此实现）：
+ *   请求头：Authorization: Bearer <token>（也接受 X-Bulusky-Token 头、?token= 查询参数或 JSON token 字段）
+ *   请求体 JSON：{"v":1,"deviceId":"...","deviceName":"...","confirm":true,"payloadEnc":"<Base64>"}
+ *   payloadEnc = Base64( IV(12 字节) || AES-256-GCM 密文(含 16 字节标签) )
+ *   密钥 = SHA-256( (pairingCode + token) 的 UTF-8 字节 )，字符串直接拼接、无分隔符。
+ *   明文 JSON：{"subscriptions":[{"name","url","enabled"}],
+ *              "mounts":[{"type","name","address","port","path","username","password","enabled"}],
+ *              "history":[{"title","url","positionMs","updatedAt"}],
+ *              "favorites":[{"title","url"}],"settings":{}}
+ *   首次同步必须 confirm=true；成功后设备记为可信（deviceId + token 的 SHA-256 哈希 +
+ *   配对码 + lastSeen 持久化，令牌本身不落盘），之后同一 deviceId 带同一 token 可
+ *   confirm=false/缺省自动同步，即使电视端重启后二维码 token 已轮换。
+ *   成功返回 {"ok":true,...计数}；失败返回 {"ok":false,"code":"...","error":"<中文原因>"}，
+ *   错误信息不包含令牌、配对码或载荷内容。
+ *
+ * 回调：校验与解密全部通过后在客户端线程调用 [onSyncPayload]（调用方需自行切主线程，
+ * 与原 onSubscriptionReceived 一致）。入参为明文 JSON 字段与信封字段合并后的 JSON：
+ * 顶层直接含 subscriptions/mounts/history/favorites/settings 明文字段，同时含
+ * v/deviceId/deviceName/confirm=true/payloadEnc 及服务端已验证的 token/pairingCode，
+ * 兼容 TvMainActivity 现有 applySyncPayload 的信封解密入口；只读明文字段的调用方忽略多余字段即可。
+ *
+ * 可信设备持久化：构造时可传 [initialTrustedDevicesFile]，或在 Activity.onCreate 调用
+ * [attachContext]（推荐，存 SharedPreferences）/ [attachTrustedDevicesFile]。
+ * 两者都未接时可信记录只存内存，进程重启后需重新扫码确认——接线方不要漏掉这一步。
+ */
 class QrSubscriptionServer(
     private val port: Int = 8899,
     private val pairingManager: PairingManager = PairingManager(),
+    private val onSyncPayload: (String) -> Unit = {},
+    initialTrustedDevicesFile: File? = null,
     private val onSubscriptionReceived: (name: String, url: String, replaceAll: Boolean) -> Unit
 ) {
     @Volatile
@@ -26,8 +82,65 @@ class QrSubscriptionServer(
     @Volatile
     private var clientExecutor: ExecutorService? = null
     private val running = AtomicBoolean(false)
+    private var everStarted = false
+
+    private val secureRandom = SecureRandom()
+
+    /** 与二维码 pairing 快照绑定的同步令牌；服务重启（stop 后再 start）时轮换，旧二维码失效。 */
+    @Volatile
+    private var syncToken: String = generateHexToken()
+    @Volatile
+    private var syncPairingCode: String = pairingManager.getActiveCode().first
+
+    private data class TrustedDeviceRecord(
+        val deviceId: String,
+        val deviceName: String,
+        val tokenHash: String,
+        val pairingCode: String,
+        val lastSeen: Long
+    )
+
+    private val trustedLock = Any()
+    private val trustedDevices = LinkedHashMap<String, TrustedDeviceRecord>()
+    @Volatile
+    private var appContext: Context? = null
+    @Volatile
+    private var trustedDevicesFile: File? = initialTrustedDevicesFile
+
+    init {
+        if (trustedDevicesFile != null) loadTrustedDevices()
+    }
 
     fun activePairingCode(): Pair<String, Long> = pairingManager.getActiveCode()
+
+    /**
+     * 接入应用 Context 以持久化可信设备（SharedPreferences，只存 token 哈希）。
+     * 在 Activity.onCreate 调用一次即可；重复调用会合并已持久化记录。
+     */
+    fun attachContext(context: Context) {
+        appContext = context.applicationContext
+        loadTrustedDevices()
+    }
+
+    /** 以文件方式持久化可信设备（与 [attachContext] 二选一，Context 优先）。 */
+    fun attachTrustedDevicesFile(file: File) {
+        trustedDevicesFile = file
+        loadTrustedDevices()
+    }
+
+    /** 当前可信设备列表（按最近同步倒序），供设置页展示。 */
+    fun trustedSyncDevices(): List<TrustedSyncDevice> = synchronized(trustedLock) {
+        trustedDevices.values
+            .sortedByDescending { it.lastSeen }
+            .map { TrustedSyncDevice(it.deviceId, it.deviceName, it.lastSeen) }
+    }
+
+    /** 撤销可信设备：之后该设备同步必须重新扫码并 confirm=true。返回是否确有该记录。 */
+    fun revokeTrustedDevice(deviceId: String): Boolean = synchronized(trustedLock) {
+        val removed = trustedDevices.remove(deviceId.trim()) != null
+        if (removed) persistTrustedDevicesLocked()
+        removed
+    }
 
     @Synchronized
     fun start(): String? {
@@ -35,6 +148,9 @@ class QrSubscriptionServer(
             return currentUrl()
         }
         return runCatching {
+            // 首次启动沿用构造时的 token/pairing，使启动前取到的 currentUrl() 仍有效；
+            // 重启则轮换，旧二维码随之失效（可信设备自动同步不受影响，见类注释）。
+            if (everStarted) rotateSyncCredentials()
             val exec = Executors.newCachedThreadPool { runnable ->
                 Thread(runnable, "BuluskyQrClient").apply { isDaemon = true }
             }
@@ -45,6 +161,7 @@ class QrSubscriptionServer(
             }
             serverSocket = socket
             running.set(true)
+            everStarted = true
             thread(name = "BuluskyQrHttpServer", isDaemon = true) {
                 while (running.get() && !socket.isClosed) {
                     try {
@@ -74,34 +191,57 @@ class QrSubscriptionServer(
         clientExecutor = null
     }
 
+    /** 二维码 URL：同时含 token 与 pairing（当前快照配对码），手机扫码后据此 POST /sync。 */
     fun currentUrl(): String {
         val ip = getLocalIpAddress() ?: "127.0.0.1"
-        return "http://$ip:$port/"
+        val token = URLEncoder.encode(syncToken, "UTF-8")
+        val pairing = URLEncoder.encode(syncPairingCode, "UTF-8")
+        return "http://$ip:$port/?token=$token&pairing=$pairing&pairingCode=$pairing"
+    }
+
+    private fun rotateSyncCredentials() {
+        syncToken = generateHexToken()
+        syncPairingCode = pairingManager.getActiveCode().first
+    }
+
+    private fun generateHexToken(): String {
+        val bytes = ByteArray(24).also { secureRandom.nextBytes(it) }
+        return bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
     }
 
     private fun handleClient(client: Socket) {
         client.use { socket ->
-            val input = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-            val requestLine = input.readLine() ?: return
+            val input = BufferedInputStream(socket.getInputStream())
+            val requestLine = readAsciiLine(input) ?: return
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0)?.uppercase().orEmpty()
             val rawPath = parts.getOrNull(1).orEmpty().ifEmpty { "/" }
             val path = rawPath.substringBefore("?")
+            val queryParams = parseFormUrlEncoded(rawPath.substringAfter("?", ""))
 
             var contentLength = 0
+            var chunked = false
+            var expectContinue = false
             var authorizationHeader: String? = null
-            var line: String?
-            while (input.readLine().also { line = it } != null) {
-                val header = line.orEmpty()
+            var tokenHeader: String? = null
+            var pairingHeader: String? = null
+            while (true) {
+                val header = readAsciiLine(input) ?: break
                 if (header.isEmpty()) break
-                val lower = header.lowercase()
-                when {
-                    lower.startsWith("content-length:") -> {
-                        contentLength = header.substringAfter(":").trim().toIntOrNull()?.coerceIn(0, 1_048_576) ?: 0
-                    }
-                    lower.startsWith("authorization:") -> {
-                        authorizationHeader = header.substringAfter(":").trim()
-                    }
+                val idx = header.indexOf(':')
+                if (idx <= 0) continue
+                val name = header.substring(0, idx).trim().lowercase()
+                val value = header.substring(idx + 1).trim()
+                when (name) {
+                    "content-length" ->
+                        contentLength = value.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    "transfer-encoding" ->
+                        if (value.contains("chunked", ignoreCase = true)) chunked = true
+                    "expect" ->
+                        if (value.contains("100-continue", ignoreCase = true)) expectContinue = true
+                    "authorization" -> authorizationHeader = value
+                    "x-bulusky-token", "x-token" -> tokenHeader = value
+                    "x-bulusky-pairing", "x-pairing-code" -> pairingHeader = value
                 }
             }
 
@@ -119,13 +259,40 @@ class QrSubscriptionServer(
             }
 
             if (method == "GET" && path == "/health") {
-                val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":$port,"authRequired":true}""".toByteArray(Charsets.UTF_8)
+                val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":$port,"authRequired":true,"sync":true,"syncPath":"/sync"}""".toByteArray(Charsets.UTF_8)
                 sendRawResponse(socket, 200, "OK", "application/json; charset=utf-8", okBytes)
                 return
             }
 
+            // 请求体按字节精确读取（Content-Length 是字节数；旧实现按字符数读，
+            // 含中文的表单/JSON 会一直等不到足够字符而超时）。支持 chunked。
+            var body = ""
+            if (method == "POST") {
+                if (!chunked && contentLength > MAX_BODY_BYTES) {
+                    sendJsonError(socket, 413, "Payload Too Large", "too_large", "同步数据过大，请减少历史记录后重试")
+                    return
+                }
+                if (expectContinue) {
+                    runCatching {
+                        val out = socket.getOutputStream()
+                        out.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                }
+                val bodyBytes = readBodyBytes(input, contentLength, chunked)
+                if (bodyBytes == null) {
+                    sendJsonError(socket, 400, "Bad Request", "bad_request", "请求内容不完整或过大，请重试")
+                    return
+                }
+                body = String(bodyBytes, Charsets.UTF_8)
+            }
+
+            if (method == "POST" && path == "/sync") {
+                handleSync(socket, body, authorizationHeader, tokenHeader, pairingHeader, queryParams)
+                return
+            }
+
             if (method == "POST" && path == "/api/pair") {
-                val body = readBody(input, contentLength)
                 val code = extractCode(body)
                 when (val res = pairingManager.verifyAndPair(code)) {
                     is PairResult.Success -> {
@@ -145,12 +312,12 @@ class QrSubscriptionServer(
             }
 
             if (method == "POST" && path == "/api/push") {
-                if (!pairingManager.isBearerAuthorized(authorizationHeader)) {
+                val token = extractToken(authorizationHeader, tokenHeader, queryParams, null)
+                if (!isTokenAuthorized(token)) {
                     val json = """{"ok":false,"error":"unauthorized"}""".toByteArray(Charsets.UTF_8)
                     sendRawResponse(socket, 401, "Unauthorized", "application/json; charset=utf-8", json)
                     return
                 }
-                val body = readBody(input, contentLength)
                 val params = parseFormUrlEncoded(body)
                 val name = params["name"].orEmpty().trim().ifEmpty { "扫码订阅" }
                 val url = params["url"].orEmpty().trim()
@@ -167,13 +334,14 @@ class QrSubscriptionServer(
             }
 
             if (method == "POST" && path == "/submit") {
-                val body = readBody(input, contentLength)
                 val params = parseFormUrlEncoded(body)
                 val formToken = params["token"].orEmpty().trim()
-                val bearerToCheck = authorizationHeader ?: if (formToken.isNotEmpty()) "Bearer $formToken" else null
-                var activeToken = formToken
+                val presentedToken = formToken.ifBlank {
+                    extractToken(authorizationHeader, tokenHeader, queryParams, null)
+                }
+                var activeToken = presentedToken
 
-                if (!pairingManager.isBearerAuthorized(bearerToCheck)) {
+                if (!isTokenAuthorized(presentedToken)) {
                     val code = params["code"].orEmpty().trim()
                     if (code.isEmpty()) {
                         val html = indexHtml("未配对：请输入电视端显示的 6 位配对码", isError = true)
@@ -209,21 +377,367 @@ class QrSubscriptionServer(
                 return
             }
 
-            val html = indexHtml(null)
+            // 浏览器扫码打开根路径：URL 带有效 token 时直接进入已配对推送表单。
+            val queryToken = queryParams["token"].orEmpty().trim()
+            val html = if (isTokenAuthorized(queryToken)) indexHtml(null, token = queryToken) else indexHtml(null)
             sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
         }
     }
 
-    private fun readBody(input: BufferedReader, contentLength: Int): String {
-        if (contentLength <= 0) return ""
-        val bodyChars = CharArray(contentLength)
+    /**
+     * POST /sync：校验协议版本/deviceId/token/confirm，解密后回调明文（合并信封字段）。
+     * 任一步失败都返回中文错误且不回调、不记录可信设备、不泄漏凭据细节。
+     */
+    private fun handleSync(
+        socket: Socket,
+        body: String,
+        authorizationHeader: String?,
+        tokenHeader: String?,
+        pairingHeader: String?,
+        queryParams: Map<String, String>
+    ) {
+        val root = runCatching { JSONObject(body) }.getOrNull()
+        if (root == null) {
+            sendJsonError(socket, 400, "Bad Request", "bad_json", "同步请求格式不正确，请在手机端重试")
+            return
+        }
+        if (root.optInt("v", 0) != 1) {
+            sendJsonError(socket, 400, "Bad Request", "bad_version", "同步协议版本不支持，请升级手机端后重试")
+            return
+        }
+        val deviceId = root.optString("deviceId", "").trim()
+        val deviceName = root.optString("deviceName", "").trim().take(128)
+        val confirm = root.optBoolean("confirm", false)
+        val payloadEnc = root.optString("payloadEnc", "").trim()
+        if (deviceId.isEmpty() || deviceId.length > 128) {
+            sendJsonError(socket, 400, "Bad Request", "bad_device", "设备标识无效，请在手机端重试")
+            return
+        }
+        if (payloadEnc.isEmpty()) {
+            sendJsonError(socket, 400, "Bad Request", "empty_payload", "同步数据为空，请在手机端重试")
+            return
+        }
+
+        val token = extractToken(authorizationHeader, tokenHeader, queryParams, root)
+        if (token.isEmpty()) {
+            sendJsonError(socket, 401, "Unauthorized", "missing_token", "未授权：缺少同步令牌，请重新扫描电视二维码")
+            return
+        }
+        val trustedRecord = synchronized(trustedLock) { trustedDevices[deviceId] }
+        val tokenMatchesTrusted = trustedRecord != null &&
+            constantTimeEquals(sha256Hex(token), trustedRecord.tokenHash)
+        val tokenValid = isTokenAuthorized(token) || tokenMatchesTrusted
+        if (!tokenValid) {
+            sendJsonError(socket, 401, "Unauthorized", "invalid_token", "令牌无效或已过期，请重新扫描电视二维码")
+            return
+        }
+        // 首次同步必须经手机确认；已可信设备带同一 token 可免 confirm 自动同步。
+        if (!confirm && !tokenMatchesTrusted) {
+            sendJsonError(socket, 403, "Forbidden", "confirm_required", "首次同步需要在手机上确认后重试")
+            return
+        }
+
+        val pairingCandidates = listOf(
+            root.optString("pairing", ""),
+            root.optString("pairingCode", ""),
+            root.optString("code", ""),
+            pairingHeader.orEmpty(),
+            queryParams["pairing"].orEmpty(),
+            queryParams["pairingCode"].orEmpty(),
+            if (tokenMatchesTrusted) trustedRecord?.pairingCode.orEmpty() else "",
+            if (constantTimeEquals(token, syncToken)) syncPairingCode else "",
+            pairingManager.getActiveCode().first
+        ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+        val decrypted = decryptSyncPayload(payloadEnc, token, pairingCandidates)
+        if (decrypted == null) {
+            sendJsonError(socket, 400, "Bad Request", "decrypt_failed", "同步数据解密失败，请重新扫码后重试")
+            return
+        }
+        val (plaintext, pairingUsed) = decrypted
+        val payloadJson = runCatching { JSONObject(plaintext) }.getOrNull()
+        if (payloadJson == null || !isValidSyncPayload(payloadJson)) {
+            sendJsonError(socket, 400, "Bad Request", "bad_payload", "同步数据内容无效，请在手机端重试")
+            return
+        }
+
+        // 明文字段 + 信封字段合并回调（见类注释）；confirm 置 true 表示服务端已核验
+        // “首次已确认或可信设备自动同步”，供现有 applySyncPayload 的确认门禁通过。
+        val forwarded = JSONObject(plaintext)
+            .put("v", 1)
+            .put("deviceId", deviceId)
+            .put("deviceName", deviceName)
+            .put("confirm", true)
+            .put("payloadEnc", payloadEnc)
+            .put("token", token)
+            .put("pairing", pairingUsed)
+            .put("pairingCode", pairingUsed)
+        val applied = runCatching { onSyncPayload(forwarded.toString()) }.isSuccess
+        if (!applied) {
+            sendJsonError(socket, 500, "Internal Server Error", "apply_failed", "电视端应用同步数据失败，请稍后重试")
+            return
+        }
+
+        val persisted = rememberTrustedDevice(deviceId, deviceName, token, pairingUsed)
+        val counts = JSONObject()
+            .put("subscriptions", payloadJson.optJSONArray("subscriptions")?.length() ?: 0)
+            .put("mounts", payloadJson.optJSONArray("mounts")?.length() ?: 0)
+            .put("history", payloadJson.optJSONArray("history")?.length() ?: 0)
+            .put("favorites", payloadJson.optJSONArray("favorites")?.length() ?: 0)
+            .put("hasSettings", payloadJson.optJSONObject("settings") != null)
+        val result = JSONObject()
+            .put("ok", true)
+            .put("message", "同步成功")
+            .put("trusted", true)
+            .put("trustedPersisted", persisted)
+            .put("autoSync", tokenMatchesTrusted && !confirm)
+            .put("counts", counts)
+            .put("serverTime", System.currentTimeMillis())
+        sendJson(socket, 200, "OK", result)
+    }
+
+    /** 明文结构校验：已知字段若出现必须类型正确，且至少含一类可同步数据。 */
+    private fun isValidSyncPayload(payload: JSONObject): Boolean {
+        var hasAny = false
+        for (key in listOf("subscriptions", "mounts", "history", "favorites")) {
+            if (!payload.has(key) || payload.isNull(key)) continue
+            if (payload.optJSONArray(key) == null) return false
+            hasAny = true
+        }
+        if (payload.has("settings") && !payload.isNull("settings")) {
+            if (payload.optJSONObject("settings") == null) return false
+            hasAny = true
+        }
+        return hasAny
+    }
+
+    /**
+     * 解密 payloadEnc：Base64(IV12 || AES-256-GCM 密文)，密钥 SHA-256(pairingCode+token)。
+     * 逐个候选配对码尝试，GCM 标签校验通过才返回（明文 to 实际配对码）。
+     */
+    private fun decryptSyncPayload(
+        payloadEnc: String,
+        token: String,
+        pairingCandidates: List<String>
+    ): Pair<String, String>? {
+        val raw = decodeBase64(payloadEnc) ?: return null
+        // IV 12 + GCM 标签 16 + 至少 "{}" 明文
+        if (raw.size <= 12 + 16) return null
+        val iv = raw.copyOfRange(0, 12)
+        val cipherBytes = raw.copyOfRange(12, raw.size)
+        for (pairing in pairingCandidates) {
+            val plain = runCatching {
+                val keyBytes = MessageDigest.getInstance("SHA-256")
+                    .digest((pairing + token).toByteArray(Charsets.UTF_8))
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    SecretKeySpec(keyBytes, "AES"),
+                    GCMParameterSpec(128, iv)
+                )
+                String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            }.getOrNull()
+            if (plain != null) return plain to pairing
+        }
+        return null
+    }
+
+    /** 标准 Base64，兼容 URL-safe 与缺省填充；非法输入返回 null。 */
+    private fun decodeBase64(value: String): ByteArray? = runCatching {
+        var normalized = value.replace("\\s".toRegex(), "")
+            .replace('-', '+')
+            .replace('_', '/')
+        val remainder = normalized.length % 4
+        if (remainder != 0) normalized += "=".repeat(4 - remainder)
+        Base64.decode(normalized, Base64.DEFAULT)
+    }.getOrNull()
+
+    private fun rememberTrustedDevice(
+        deviceId: String,
+        deviceName: String,
+        token: String,
+        pairingCode: String
+    ): Boolean = synchronized(trustedLock) {
+        trustedDevices[deviceId] = TrustedDeviceRecord(
+            deviceId = deviceId,
+            deviceName = deviceName,
+            tokenHash = sha256Hex(token),
+            pairingCode = pairingCode,
+            lastSeen = System.currentTimeMillis()
+        )
+        while (trustedDevices.size > MAX_TRUSTED_DEVICES) {
+            val oldest = trustedDevices.values.minByOrNull { it.lastSeen } ?: break
+            trustedDevices.remove(oldest.deviceId)
+        }
+        persistTrustedDevicesLocked()
+    }
+
+    /** 须在 trustedLock 内调用。无持久化后端（未 attachContext/文件）时返回 false。 */
+    private fun persistTrustedDevicesLocked(): Boolean {
+        val arr = JSONArray()
+        trustedDevices.values.forEach { record ->
+            arr.put(
+                JSONObject()
+                    .put("deviceId", record.deviceId)
+                    .put("deviceName", record.deviceName)
+                    .put("tokenHash", record.tokenHash)
+                    .put("pairingCode", record.pairingCode)
+                    .put("lastSeen", record.lastSeen)
+            )
+        }
+        val raw = arr.toString()
+        val context = appContext
+        if (context != null) {
+            return runCatching {
+                context.getSharedPreferences(TRUSTED_PREF_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(TRUSTED_PREF_KEY, raw)
+                    .commit()
+            }.getOrDefault(false)
+        }
+        val file = trustedDevicesFile ?: return false
+        return runCatching {
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(raw, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(raw, Charsets.UTF_8)
+                tmp.delete()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 从已接入的持久化后端加载可信设备并与内存合并（lastSeen 较新者胜）。 */
+    private fun loadTrustedDevices() {
+        val raw = runCatching {
+            val context = appContext
+            when {
+                context != null -> context
+                    .getSharedPreferences(TRUSTED_PREF_NAME, Context.MODE_PRIVATE)
+                    .getString(TRUSTED_PREF_KEY, null)
+                trustedDevicesFile?.exists() == true ->
+                    trustedDevicesFile?.readText(Charsets.UTF_8)
+                else -> null
+            }
+        }.getOrNull()
+        if (raw.isNullOrBlank()) return
+        val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return
+        synchronized(trustedLock) {
+            for (i in 0 until parsed.length()) {
+                val obj = parsed.optJSONObject(i) ?: continue
+                val deviceId = obj.optString("deviceId", "").trim()
+                val tokenHash = obj.optString("tokenHash", "").trim()
+                if (deviceId.isEmpty() || tokenHash.isEmpty()) continue
+                val record = TrustedDeviceRecord(
+                    deviceId = deviceId,
+                    deviceName = obj.optString("deviceName", ""),
+                    tokenHash = tokenHash,
+                    pairingCode = obj.optString("pairingCode", ""),
+                    lastSeen = obj.optLong("lastSeen", 0L)
+                )
+                val existing = trustedDevices[deviceId]
+                if (existing == null || record.lastSeen >= existing.lastSeen) {
+                    trustedDevices[deviceId] = record
+                }
+            }
+        }
+    }
+
+    /** token 是否为当前二维码同步令牌或 PairingManager 已配对令牌（可信设备旧 token 另行校验哈希）。 */
+    private fun isTokenAuthorized(token: String): Boolean {
+        if (token.isEmpty()) return false
+        return constantTimeEquals(token, syncToken) ||
+            pairingManager.isBearerAuthorized("Bearer $token")
+    }
+
+    private fun extractToken(
+        authorizationHeader: String?,
+        tokenHeader: String?,
+        queryParams: Map<String, String>,
+        json: JSONObject?
+    ): String {
+        val auth = authorizationHeader.orEmpty().trim()
+        if (auth.startsWith("Bearer ", ignoreCase = true)) {
+            val bearer = auth.substring(7).trim()
+            if (bearer.isNotEmpty()) return bearer
+        }
+        tokenHeader?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        queryParams["token"]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        return json?.optString("token", "")?.trim().orEmpty()
+    }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean {
+        val aBytes = a.toByteArray(Charsets.UTF_8)
+        val bBytes = b.toByteArray(Charsets.UTF_8)
+        return aBytes.size == bBytes.size && MessageDigest.isEqual(aBytes, bBytes)
+    }
+
+    private fun sha256Hex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
+
+    private fun readAsciiLine(input: BufferedInputStream): String? {
+        val buffer = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (buffer.size() == 0) null
+                else String(buffer.toByteArray(), Charsets.UTF_8).trimEnd('\r')
+            }
+            if (b == '\n'.code) break
+            buffer.write(b)
+            if (buffer.size() > MAX_LINE_BYTES) break
+        }
+        return String(buffer.toByteArray(), Charsets.UTF_8).trimEnd('\r')
+    }
+
+    /** 按字节读请求体；超限/截断/chunked 格式错误返回 null。 */
+    private fun readBodyBytes(
+        input: BufferedInputStream,
+        contentLength: Int,
+        chunked: Boolean
+    ): ByteArray? {
+        if (!chunked) {
+            if (contentLength <= 0) return ByteArray(0)
+            return readExactBytes(input, contentLength)
+        }
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readAsciiLine(input) ?: return null
+            val size = sizeLine.substringBefore(";").trim().toIntOrNull(16) ?: return null
+            if (size == 0) {
+                // 消费 trailer 头直到空行
+                while (true) {
+                    val trailer = readAsciiLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            if (size < 0 || out.size() + size > MAX_BODY_BYTES) return null
+            val chunk = readExactBytes(input, size) ?: return null
+            out.write(chunk)
+            val first = input.read()
+            if (first == '\r'.code) {
+                input.read()
+            } else if (first != '\n'.code && first != -1) {
+                return null
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun readExactBytes(input: BufferedInputStream, count: Int): ByteArray? {
+        val bytes = ByteArray(count)
         var readTotal = 0
-        while (readTotal < contentLength) {
-            val r = input.read(bodyChars, readTotal, contentLength - readTotal)
-            if (r <= 0) break
+        while (readTotal < count) {
+            val r = input.read(bytes, readTotal, count - readTotal)
+            if (r <= 0) return null
             readTotal += r
         }
-        return String(bodyChars, 0, readTotal)
+        return bytes
     }
 
     private fun extractCode(body: String): String {
@@ -233,6 +747,34 @@ class QrSubscriptionServer(
             return m?.groupValues?.getOrNull(1).orEmpty()
         }
         return parseFormUrlEncoded(trimmed)["code"].orEmpty().trim()
+    }
+
+    private fun sendJson(socket: Socket, statusCode: Int, statusText: String, json: JSONObject) {
+        sendRawResponse(
+            socket,
+            statusCode,
+            statusText,
+            "application/json; charset=utf-8",
+            json.toString().toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun sendJsonError(
+        socket: Socket,
+        statusCode: Int,
+        statusText: String,
+        code: String,
+        chineseMessage: String
+    ) {
+        sendJson(
+            socket,
+            statusCode,
+            statusText,
+            JSONObject()
+                .put("ok", false)
+                .put("code", code)
+                .put("error", chineseMessage)
+        )
     }
 
     private fun sendRawResponse(
@@ -345,5 +887,13 @@ class QrSubscriptionServer(
             }
             fallback
         }.getOrNull()
+    }
+
+    private companion object {
+        const val MAX_BODY_BYTES = 4 * 1024 * 1024
+        const val MAX_LINE_BYTES = 16 * 1024
+        const val MAX_TRUSTED_DEVICES = 32
+        const val TRUSTED_PREF_NAME = "bulusky_tv_trusted_devices"
+        const val TRUSTED_PREF_KEY = "trusted_devices_json"
     }
 }

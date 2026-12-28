@@ -5,13 +5,11 @@ on:
     paths:
       - bulusky_apple_complete/**
       - .github/workflows/apple-build.yml
-    tags:
-      - 'v*'
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-apple:
@@ -21,6 +19,17 @@ jobs:
         working-directory: bulusky_apple_complete
     steps:
       - uses: actions/checkout@v4
+      - name: Read unified version
+        id: ver
+        working-directory: ${{ github.workspace }}
+        run: |
+          V=$(tr -d ' \n\r' < VERSION)
+          CORE=${V%%-*}
+          FIX=$(echo "$V" | sed -n 's/.*-fix\([0-9]*\).*/\1/p'); FIX=${FIX:-0}
+          CODE=$(echo "$CORE $FIX" | awk '{split($1,a,"."); print ((a[1]*100+a[2])*100+a[3])*1000+$2}')
+          echo "marketing=$CORE" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Unified version $V (marketing $CORE, build $CODE)"
       - name: Select Xcode 26
         run: |
           XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
@@ -35,24 +44,24 @@ jobs:
       - name: Build and package iOS IPA
         run: |
           mkdir -p dist build/ios_pkg/Payload
-          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CURRENT_PROJECT_VERSION=${{ github.run_number }} build
+          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION=${{ steps.ver.outputs.marketing }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.code }} build
           cp -R build/ios/Build/Products/Release-iphoneos/BuluskyIOS.app build/ios_pkg/Payload/
           (cd build/ios_pkg && zip -qry ../../dist/Bulusky-iOS-unsigned.ipa Payload)
       - name: Build and package iPadOS IPA
         run: |
           mkdir -p dist build/ipad_pkg/Payload
-          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIPadOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/ipad CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CURRENT_PROJECT_VERSION=${{ github.run_number }} build
+          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyIPadOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/ipad CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION=${{ steps.ver.outputs.marketing }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.code }} build
           cp -R build/ipad/Build/Products/Release-iphoneos/BuluskyIPadOS.app build/ipad_pkg/Payload/
           (cd build/ipad_pkg && zip -qry ../../dist/Bulusky-iPadOS-unsigned.ipa Payload)
       - name: Build and package macOS app
         run: |
           mkdir -p dist
-          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyMacOS -configuration Release -destination 'generic/platform=macOS' -derivedDataPath build/macos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CURRENT_PROJECT_VERSION=${{ github.run_number }} build
+          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyMacOS -configuration Release -destination 'generic/platform=macOS' -derivedDataPath build/macos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION=${{ steps.ver.outputs.marketing }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.code }} build
           ditto -c -k --keepParent build/macos/Build/Products/Release/BuluskyMacOS.app dist/Bulusky-macOS-unsigned.zip
       - name: Build and package tvOS IPA
         run: |
           mkdir -p dist build/tvos_pkg/Payload
-          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyTVOS -configuration Release -destination 'generic/platform=tvOS' -derivedDataPath build/tvos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CURRENT_PROJECT_VERSION=${{ github.run_number }} build
+          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyTVOS -configuration Release -destination 'generic/platform=tvOS' -derivedDataPath build/tvos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION=${{ steps.ver.outputs.marketing }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.code }} build
           cp -R build/tvos/Build/Products/Release-appletvos/BuluskyTVOS.app build/tvos_pkg/Payload/
           (cd build/tvos_pkg && zip -qry ../../dist/Bulusky-tvOS-unsigned.ipa Payload)
       - name: Capture simulator and macOS screenshots
@@ -71,24 +80,6 @@ jobs:
             xcrun simctl io "$TVOS_UDID" screenshot screenshots/tvos-home.png
             xcrun simctl shutdown "$TVOS_UDID" || true
           fi
-          for spec in "BuluskyIOS:com.bulusky.tv.ios:iPhone:ios-home" "BuluskyIPadOS:com.bulusky.tv.ipados:iPad:ipados-home"; do
-            SCHEME=$(echo "$spec" | cut -d: -f1)
-            BUNDLE_ID=$(echo "$spec" | cut -d: -f2)
-            DEVICE_PATTERN=$(echo "$spec" | cut -d: -f3)
-            SHOT_NAME=$(echo "$spec" | cut -d: -f4)
-            xcodebuild -project BuluskyTV.xcodeproj -scheme "$SCHEME" -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath "build/$SHOT_NAME-sim" CODE_SIGNING_ALLOWED=NO build
-            SIM_APP=$(find "build/$SHOT_NAME-sim/Build/Products" -name "$SCHEME.app" -type d | head -1)
-            SIM_UDID=$(xcrun simctl list devices available | grep -E "$DEVICE_PATTERN" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
-            if [ -n "$SIM_APP" ] && [ -n "$SIM_UDID" ]; then
-              xcrun simctl boot "$SIM_UDID" || true
-              xcrun simctl bootstatus "$SIM_UDID" -b
-              xcrun simctl install "$SIM_UDID" "$SIM_APP"
-              xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
-              sleep 8
-              xcrun simctl io "$SIM_UDID" screenshot "screenshots/$SHOT_NAME.png"
-              xcrun simctl shutdown "$SIM_UDID" || true
-            fi
-          done
           MAC_APP=$(find build/macos/Build/Products -name 'BuluskyMacOS.app' -type d | head -1)
           if [ -n "$MAC_APP" ]; then
             open "$MAC_APP"
@@ -98,8 +89,6 @@ jobs:
           fi
           ls -lh screenshots || true
           test -f screenshots/tvos-home.png && echo '[PASS] tvOS simulator screenshot captured' || echo '[WARN] tvOS screenshot missing'
-          test -f screenshots/ios-home.png && echo '[PASS] iOS simulator screenshot captured' || echo '[WARN] iOS screenshot missing'
-          test -f screenshots/ipados-home.png && echo '[PASS] iPadOS simulator screenshot captured' || echo '[WARN] iPadOS screenshot missing'
           test -f screenshots/macos-home.png && echo '[PASS] macOS screenshot captured' || echo '[WARN] macOS screenshot missing'
       - name: Upload Apple screenshots
         if: always()
@@ -121,10 +110,3 @@ jobs:
           name: bulusky-apple-unsigned-apps
           path: bulusky_apple_complete/dist/*
           if-no-files-found: error
-      - name: Publish tagged release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: bulusky_apple_complete/dist/*

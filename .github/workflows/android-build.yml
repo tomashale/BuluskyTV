@@ -31,6 +31,7 @@ jobs:
       ref_sha: ${{ steps.sync.outputs.ref_sha }}
       release_tag: ${{ steps.sync.outputs.release_tag }}
       version_name: ${{ steps.sync.outputs.version_name }}
+      version_core: ${{ steps.sync.outputs.version_core }}
       version_code: ${{ steps.sync.outputs.version_code }}
       should_release: ${{ steps.sync.outputs.should_release }}
     steps:
@@ -38,7 +39,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Apply Batch 2 (Android TV UI Rewrite + 9979 Console + Core Tests)
+      - name: Resolve unified version (tag > input > VERSION file)
         id: sync
         shell: bash
         env:
@@ -51,6 +52,7 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import os, re, subprocess
+          from pathlib import Path
 
           ref_full = os.environ.get("GITHUB_REF_FULL", "")
           ref_sha = os.environ.get("GITHUB_SHA_VAL", "")
@@ -61,17 +63,22 @@ jobs:
           if ref_full.startswith("refs/tags/"):
               release_tag = ref_full[len("refs/tags/"):]
           elif input_tag:
-              release_tag = input_tag
+              release_tag = input_tag if input_tag.startswith("v") else "v" + input_tag
           else:
-              tags_raw = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
-              valid = [t.strip() for t in tags_raw if re.match(r"^v\d+(\.\d+)*$", t.strip())]
-              if not valid:
-                  release_tag = "v1.0.0"
-              else:
-                  latest = sorted(valid, key=lambda s: tuple(int(x) for x in s[1:].split(".")))[-1]
-                  parts = [int(x) for x in latest[1:].split(".")]
-                  parts[-1] += 1
-                  release_tag = "v" + ".".join(str(x) for x in parts)
+              # Single version source: repo-root VERSION file (e.g. 2.12.39-fix84)
+              version_file = Path("VERSION")
+              if not version_file.exists():
+                  raise SystemExit("[FAIL] VERSION file missing at repo root")
+              release_tag = "v" + version_file.read_text(encoding="utf-8").strip()
+
+          version_name = release_tag.lstrip("v")
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-fix(\d+))?$", version_name)
+          if not m:
+              raise SystemExit(f"[FAIL] version '{version_name}' must match X.Y.Z or X.Y.Z-fixNN")
+          maj, minv, pat, fix = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)
+          version_core = f"{maj}.{minv}.{pat}"
+          # Monotonic, OTA-comparable incl. fix segment; run number NOT used.
+          version_code = str(((maj * 100 + minv) * 100 + pat) * 1000 + fix)
 
           event_name = os.environ.get("EVENT_NAME", "")
           input_pub = os.environ.get("INPUT_PUBLISH", "false").strip().lower()
@@ -80,13 +87,12 @@ jobs:
           else:
               should_release = "false"
 
-          version_name = release_tag.lstrip("v")
-          version_code = os.environ.get("RUN_NUMBER", "1")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"ref_sha={ref_sha}\n")
               f.write(f"release_tag={release_tag}\n")
               f.write(f"version_name={version_name}\n")
+              f.write(f"version_core={version_core}\n")
               f.write(f"version_code={version_code}\n")
               f.write(f"should_release={should_release}\n")
 
@@ -131,109 +137,94 @@ jobs:
             -PbuluskyVersionCode="$VER_CODE" \
             --no-daemon
 
-      - name: Sign & Verify Release APKs
+      - name: Sign & Verify Release APKs (8 APK gate)
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+          VER_NAME: ${{ needs.prepare-spec.outputs.version_name }}
         run: |
           python3 - <<'PYEOF'
-          import base64
-          import hashlib
-          import os
-          import re
-          import shutil
-          import subprocess
+          import base64, hashlib, os, re, subprocess
           from pathlib import Path
 
-          dist = Path("dist")
-          dist.mkdir(parents=True, exist_ok=True)
+          dist = Path("dist"); dist.mkdir(parents=True, exist_ok=True)
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
-
-          def log_summary(msg):
+          def log(msg):
               print(msg)
               if summary_path:
-                  with open(summary_path, "a", encoding="utf-8") as f:
-                      f.write(msg + "\n")
-
+                  with open(summary_path, "a", encoding="utf-8") as f: f.write(msg + "\n")
           def sha256_file(path):
               h = hashlib.sha256()
               with open(path, "rb") as f:
-                  for chunk in iter(lambda: f.read(65536), b""):
-                      h.update(chunk)
+                  for chunk in iter(lambda: f.read(65536), b""): h.update(chunk)
               return h.hexdigest()
 
-          apks = []
-          for rel_dir in ("app-mobile/build/outputs/apk/release", "app-tv/build/outputs/apk/release"):
-              d = Path(rel_dir)
-              if d.is_dir():
-                  apks.extend(sorted(d.glob("*.apk")))
+          # Gate 1: signing secrets are mandatory. No unsigned fake-green.
+          missing = [k for k in ("KEYSTORE_BASE64", "STORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
+                     if not os.environ.get(k, "").strip()]
+          if missing:
+              raise SystemExit(f"[FAIL] Android signing secrets missing: {', '.join(missing)}. "
+                               "Unsigned APKs must never be published as success.")
 
-          if not apks:
-              raise SystemExit("未找到编译产出的 Release APK")
-
-          ks_b64 = os.environ.get("KEYSTORE_BASE64", "").strip()
-          run_num = os.environ.get("GITHUB_RUN_NUMBER", "0")
-          checksum_lines = []
-
-          if not ks_b64:
-              log_summary("### Android 构建报告（未配置签名密钥，仅产出未签名归档包）")
-              for apk in apks:
-                  out_apk = dist / apk.name
-                  shutil.copy2(apk, out_apk)
-                  checksum_lines.append(f"{sha256_file(out_apk)}  {out_apk.name}")
-              (dist / "SHA256SUMS-android.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
-              raise SystemExit(0)
+          # Gate 2: exactly 8 APKs = TV/mobile x 4 ABIs.
+          abis = ["armeabi-v7a", "arm64-v8a", "x86", "x86_64"]
+          expected = {}
+          for app, label in (("app-tv", "AndroidTV"), ("app-mobile", "AndroidMobile")):
+              d = Path(app) / "build/outputs/apk/release"
+              found = sorted(d.glob("*.apk")) if d.is_dir() else []
+              for abi in abis:
+                  hits = [a for a in found if abi in a.name]
+                  if len(hits) != 1:
+                      raise SystemExit(f"[FAIL] expected exactly 1 {label} APK for {abi}, found {len(hits)}: {[h.name for h in hits]}")
+                  expected[(label, abi)] = hits[0]
+              extra = [a for a in found if not any(abi in a.name for abi in abis)]
+              if extra:
+                  raise SystemExit(f"[FAIL] unexpected extra {label} APKs: {[e.name for e in extra]}")
+          if len(expected) != 8:
+              raise SystemExit(f"[FAIL] APK gate: {len(expected)}/8")
 
           bt_root = Path(os.environ["ANDROID_HOME"]) / "build-tools"
-          def ver_key(p):
-              return tuple(int(x) for x in re.findall(r"\d+", p.parent.name))
-
+          def ver_key(p): return tuple(int(x) for x in re.findall(r"\d+", p.parent.name))
           apksigner = str(sorted(bt_root.rglob("apksigner"), key=ver_key)[-1])
-          aapt2_list = sorted(bt_root.rglob("aapt2"), key=ver_key)
-          aapt2 = str(aapt2_list[-1]) if aapt2_list else ""
 
           ks_path = Path(os.environ["RUNNER_TEMP"]) / "bulusky-release.p12"
-          ks_path.write_bytes(base64.b64decode("".join(ks_b64.split())))
-
-          log_summary("### Android 双端签名、单测与兼容性核验（Batch 2）")
+          ks_path.write_bytes(base64.b64decode("".join(os.environ["KEYSTORE_BASE64"].split())))
+          ver = os.environ.get("VER_NAME", "0.0.0")
+          fingerprints = set(); checksum_lines = []
+          log("### Android signed APK gate (8 APKs, one certificate)")
           try:
-              for apk in apks:
-                  base = apk.name.replace("-unsigned.apk", ".apk")
-                  if base.endswith(".apk"):
-                      base = base[:-4]
-                  out_apk = dist / f"BuluskyTV-{base}-{run_num}-signed.apk"
-                  subprocess.run([
-                      apksigner, "sign",
-                      "--ks-type", "PKCS12",
-                      "--ks", str(ks_path),
-                      "--ks-key-alias", os.environ["KEY_ALIAS"],
-                      "--ks-pass", "pass:" + os.environ["STORE_PASSWORD"],
-                      "--key-pass", "pass:" + os.environ["KEY_PASSWORD"],
-                      "--out", str(out_apk),
-                      str(apk),
-                  ], check=True)
-                  subprocess.run([apksigner, "verify", "--print-certs", str(out_apk)], check=True)
-                  size_mb = out_apk.stat().st_size / (1024 * 1024)
-                  info_parts = ["签名通过", f"体积 {size_mb:.2f} MB"]
-                  if "tv" in base.lower() and size_mb > 60.0:
-                      info_parts.append("超过 TV 60MB 预算")
-                  if aapt2:
-                      badging = subprocess.run([aapt2, "dump", "badging", str(out_apk)], capture_output=True, text=True).stdout
-                      for prefix in ("sdkVersion:", "targetSdkVersion:", "package:", "application-label:"):
-                          for line in badging.splitlines():
-                              if line.startswith(prefix):
-                                  info_parts.append(line.strip())
-                                  break
+              for (label, abi), apk in sorted(expected.items()):
+                  out_apk = dist / f"Bulusky-{label}-{abi}-{ver}-signed.apk"
+                  subprocess.run([apksigner, "sign", "--ks-type", "PKCS12", "--ks", str(ks_path),
+                                  "--ks-key-alias", os.environ["KEY_ALIAS"],
+                                  "--ks-pass", "pass:" + os.environ["STORE_PASSWORD"],
+                                  "--key-pass", "pass:" + os.environ["KEY_PASSWORD"],
+                                  "--out", str(out_apk), str(apk)], check=True)
+                  out = subprocess.run([apksigner, "verify", "--print-certs", str(out_apk)],
+                                       check=True, capture_output=True, text=True).stdout
+                  m = re.search(r"SHA-256 digest:\s*([0-9a-fA-F:]+)", out)
+                  if not m:
+                      raise SystemExit(f"[FAIL] no certificate fingerprint for {out_apk.name}")
+                  fp = m.group(1).replace(":", "").lower()
+                  fingerprints.add(fp)
                   digest = sha256_file(out_apk)
                   checksum_lines.append(f"{digest}  {out_apk.name}")
-                  log_summary(f"- `{out_apk.name}` — " + " / ".join(info_parts) + f" / `sha256:{digest[:16]}...`")
+                  log(f"- `{out_apk.name}` signed+verified, cert sha256:{fp[:16]}...")
           finally:
-              if ks_path.exists():
-                  ks_path.unlink()
+              if ks_path.exists(): ks_path.unlink()
 
+          # Gate 3: all 8 APKs share one certificate; optional pinned fingerprint.
+          if len(fingerprints) != 1:
+              raise SystemExit(f"[FAIL] APKs signed with {len(fingerprints)} different certificates")
+          fp = fingerprints.pop()
+          expected_fp = os.environ.get("EXPECTED_CERT_SHA256", "").replace(":", "").strip().lower()
+          if expected_fp and fp != expected_fp:
+              raise SystemExit("[FAIL] signing certificate fingerprint does not match ANDROID_CERT_SHA256 secret")
+          log(f"[PASS] 8/8 APKs signed, single certificate sha256:{fp}")
           (dist / "SHA256SUMS-android.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
           PYEOF
 
@@ -244,6 +235,7 @@ jobs:
           path: |
             bulusky_android/dist/*.apk
             bulusky_android/dist/SHA256SUMS-android.txt
+          if-no-files-found: error
 
   build-apple:
     needs: prepare-spec
@@ -263,6 +255,9 @@ jobs:
 
       - name: Build Unsigned Apple Archive Packages
         shell: bash
+        env:
+          MARKETING_VERSION: ${{ needs.prepare-spec.outputs.version_core }}
+          CURRENT_PROJECT_VERSION: ${{ needs.prepare-spec.outputs.version_code }}
         run: |
           python3 - <<'PYEOF'
           import json
@@ -319,8 +314,8 @@ jobs:
           targets = workspaces if workspaces else projects
 
           if not targets:
-              log_summary("- 当前仓库未检测到 `.xcodeproj` / `.xcworkspace` / `project.yml`，暂跳过 Apple 打包。")
-              raise SystemExit(0)
+              log_summary("- [FAIL] 未检测到 Apple 工程，禁止假绿跳过。")
+              raise SystemExit(1)
 
           built = []
           errors = []
@@ -352,7 +347,9 @@ jobs:
                       "-scheme", scheme, "-configuration", "Release",
                       "-sdk", sdk, "-derivedDataPath", str(dd),
                       "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
-                      "CODE_SIGN_IDENTITY=", "AD_HOC_CODE_SIGNING_ALLOWED=YES", "build"
+                      "CODE_SIGN_IDENTITY=", "AD_HOC_CODE_SIGNING_ALLOWED=YES",
+                      f"MARKETING_VERSION={os.environ.get('MARKETING_VERSION', '0.0.0')}",
+                      f"CURRENT_PROJECT_VERSION={os.environ.get('CURRENT_PROJECT_VERSION', '1')}", "build"
                   ])
                   if r.returncode != 0:
                       errors.append(f"{scheme} ({label}) 编译失败")
@@ -384,7 +381,7 @@ jobs:
         with:
           name: bulusky-apple-packages
           path: dist_apple/*
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   build-windows:
     needs: prepare-spec
@@ -402,59 +399,63 @@ jobs:
 
       - name: Build & Package Windows Release (x64, Unsigned)
         shell: pwsh
+        env:
+          VER_NAME: ${{ needs.prepare-spec.outputs.version_name }}
         run: |
           $ErrorActionPreference = "Stop"
           $Dist = Join-Path (Get-Location) "dist_windows"
           [void](New-Item -ItemType Directory -Force -Path $Dist)
-
-          function Add-Summary([string]$Line) {
-            Write-Host $Line
-            if ($env:GITHUB_STEP_SUMMARY) {
-              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $Line
-            }
-          }
-
-          Add-Summary "### Windows 端 Release (x64) 构建报告（未签名测试包）"
-
-          $SlnFiles = @()
-          $CsprojFiles = @()
-          $VcxprojFiles = @()
-          foreach ($f in (Get-ChildItem -Recurse -File -ErrorAction SilentlyContinue)) {
-            if ($f.FullName -match '\\(\.git|bin|obj|packages)\\') { continue }
-            if ($f.Extension -eq '.sln') { $SlnFiles += $f }
-            elseif ($f.Extension -eq '.csproj') { $CsprojFiles += $f }
-            elseif ($f.Extension -eq '.vcxproj') { $VcxprojFiles += $f }
-          }
-
-          if ($SlnFiles.Count -eq 0 -and $CsprojFiles.Count -eq 0 -and $VcxprojFiles.Count -eq 0) {
-            Add-Summary "- 当前仓库未检测到工程文件，暂跳过 Windows 打包。"
-            exit 0
-          }
-
+          $Proj = "bulusky_windows/BuluskyTV.Windows.csproj"
+          if (-not (Test-Path $Proj)) { throw "[FAIL] Windows project missing: $Proj" }
           $OutDir = Join-Path (Get-Location) "build_windows_out"
-          [void](New-Item -ItemType Directory -Force -Path $OutDir)
-
-          if ($CsprojFiles.Count -gt 0 -and $SlnFiles.Count -eq 0) {
-            dotnet publish $CsprojFiles[0].FullName -c Release -r win-x64 -p:Platform=x64 -p:WindowsPackageType=None --self-contained false -o $OutDir
-          } else {
-            $Target = if ($SlnFiles.Count -gt 0) { $SlnFiles[0].FullName } else { $VcxprojFiles[0].FullName }
-            msbuild $Target /restore /p:Configuration=Release /p:Platform=x64 /p:OutDir="$OutDir\" /m
-          }
-
-          $ZipPath = Join-Path $Dist "BuluskyTV-Windows-x64-unsigned.zip"
+          dotnet publish $Proj -c Release -r win-x64 -p:Platform=x64 -p:WindowsPackageType=None -p:BuluskyVersion=$env:VER_NAME --self-contained false -o $OutDir
+          if ($LASTEXITCODE -ne 0) { throw "[FAIL] dotnet publish failed" }
+          $Exe = Get-ChildItem $OutDir -Filter *.exe | Select-Object -First 1
+          if (-not $Exe) { throw "[FAIL] Windows exe missing in publish output" }
+          $ZipPath = Join-Path $Dist "Bulusky-Windows-x64-$env:VER_NAME-unsigned.zip"
           if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
           Compress-Archive -Path (Join-Path $OutDir "*") -DestinationPath $ZipPath
-          Add-Summary "- 已产出 `BuluskyTV-Windows-x64-unsigned.zip`（未签名）"
+          Write-Host "[PASS] Windows package: $ZipPath (exe $($Exe.Name))"
 
       - name: Upload Windows Packages
         uses: actions/upload-artifact@v4
         with:
           name: bulusky-windows-packages
           path: dist_windows/*
-          if-no-files-found: ignore
+          if-no-files-found: error
+
+  build-linux:
+    needs: prepare-spec
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        rid: [linux-x64, linux-arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-spec.outputs.ref_sha }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Run Linux unit tests
+        run: dotnet run --project bulusky_linux.Tests -c Release
+      - name: Publish Bulusky for Linux
+        env:
+          VER_NAME: ${{ needs.prepare-spec.outputs.version_name }}
+        run: |
+          dotnet publish bulusky_linux/Bulusky.Linux.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:BuluskyVersion=$VER_NAME -o dist/${{ matrix.rid }}
+          test -f dist/${{ matrix.rid }}/Bulusky.Linux || ls dist/${{ matrix.rid }}
+          tar -czf dist/Bulusky-Linux-${{ matrix.rid }}-$VER_NAME.tar.gz -C dist/${{ matrix.rid }} .
+          ls -lh dist/*.tar.gz
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulusky-linux-${{ matrix.rid }}
+          path: dist/Bulusky-Linux-${{ matrix.rid }}-*.tar.gz
+          if-no-files-found: error
 
   publish-release:
-    needs: [prepare-spec, build-android, build-apple, build-windows]
+    needs: [prepare-spec, build-android, build-apple, build-windows, build-linux]
     if: ${{ success() && needs.prepare-spec.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
@@ -464,47 +465,46 @@ jobs:
           path: release_assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt & Verify Release Assets
+      - name: Verify release asset completeness & SHA256SUMS
         id: check
         shell: bash
+        env:
+          VER_NAME: ${{ needs.prepare-spec.outputs.version_name }}
         run: |
           python3 - <<'PYEOF'
-          import hashlib
-          import os
+          import hashlib, os, re
           from pathlib import Path
-
-          assets_dir = Path("release_assets")
-          for old_sum in assets_dir.glob("SHA256SUMS*.txt"):
-              old_sum.unlink()
-
-          files = sorted([p for p in assets_dir.rglob("*") if p.is_file()]) if assets_dir.exists() else []
-          has_files = "true" if files else "false"
-          checksum_lines = []
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
-          summary_lines = ["### 本次统一发布产物与 SHA-256 校验清单"]
-          if not files:
-              summary_lines.append("- 未收集到可发布产物。")
-          else:
-              for p in files:
-                  h = hashlib.sha256()
-                  with open(p, "rb") as f:
-                      for chunk in iter(lambda: f.read(65536), b""):
-                          h.update(chunk)
-                  digest = h.hexdigest()
-                  checksum_lines.append(f"{digest}  {p.name}")
-                  summary_lines.append(f"- `{p.name}` ({p.stat().st_size / 1024 / 1024:.2f} MB) — `sha256:{digest}`")
-              (assets_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"has_files={has_files}\n")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as f:
-                  f.write("\n".join(summary_lines) + "\n")
+          assets = Path("release_assets")
+          for old in assets.glob("SHA256SUMS*.txt"): old.unlink()
+          files = sorted(p for p in assets.rglob("*") if p.is_file()) if assets.exists() else []
+          names = [p.name for p in files]
+          ver = os.environ["VER_NAME"]
+          # Expected: 8 APK + 4 Apple + 1 Windows + 2 Linux, separate files.
+          checks = [
+              ("Android APKs", [n for n in names if n.endswith("-signed.apk")], 8),
+              ("Apple packages", [n for n in names if ("BuluskyIOS" in n or "BuluskyIPadOS" in n or "BuluskyMacOS" in n or "BuluskyTVOS" in n)], 4),
+              ("Windows zip", [n for n in names if n.startswith("Bulusky-Windows-x64-") and n.endswith(".zip")], 1),
+              ("Linux tarballs", [n for n in names if n.startswith("Bulusky-Linux-") and n.endswith(".tar.gz")], 2),
+          ]
+          problems = []
+          for label, hits, want in checks:
+              print(f"{label}: {len(hits)}/{want} {hits}")
+              if len(hits) != want: problems.append(f"{label} {len(hits)}/{want}")
+          for label in ("AndroidTV", "AndroidMobile"):
+              for abi in ("armeabi-v7a", "arm64-v8a", "x86", "x86_64"):
+                  if not any(label in n and abi in n for n in names):
+                      problems.append(f"missing {label} {abi} APK")
+          if problems:
+              raise SystemExit("[FAIL] release assets incomplete, not publishing: " + "; ".join(problems))
+          lines = []
+          for p in files:
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              lines.append(f"{h}  {p.name}")
+          (assets / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(f"[PASS] release assets complete for {ver}: {len(files)} files + SHA256SUMS.txt")
           PYEOF
 
       - name: Publish to GitHub Releases
-        if: steps.check.outputs.has_files == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-spec.outputs.release_tag }}
@@ -513,5 +513,5 @@ jobs:
           generate_release_notes: true
           make_latest: 'true'
           overwrite_files: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           files: release_assets/*

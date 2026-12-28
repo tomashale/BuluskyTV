@@ -89,6 +89,19 @@ class Media3PlayerAdapter(
         .build()
 
     private var exoPlayer: ExoPlayer? = null
+    // 外部监听注册表：软/硬解重建播放器时自动把监听挂到新实例，旧实例随 release 失效，
+    // 避免重建后容错链（自动换线/死线路记录）静默丢失。
+    private val externalListeners = LinkedHashSet<Player.Listener>()
+    private var audioTrackDisabled: Boolean = false
+
+    fun addListener(listener: Player.Listener) {
+        if (externalListeners.add(listener)) exoPlayer?.addListener(listener)
+    }
+
+    fun removeListener(listener: Player.Listener) {
+        externalListeners.remove(listener)
+        exoPlayer?.removeListener(listener)
+    }
     private var currentChannel: Channel? = null
     private var softwareMode: Boolean = false
     private var softRetryDoneForUrl: String? = null
@@ -114,9 +127,11 @@ class Media3PlayerAdapter(
         return factory
     }
     private fun rebuildPlayer(softPreferred: Boolean) {
+        exoPlayer?.let { old -> externalListeners.forEach { old.removeListener(it) } }
         exoPlayer?.release()
         exoPlayer = null
         softwareMode = softPreferred
+        // getOrCreatePlayer 内恢复外部监听与播放约束（倍速/清晰度/HDR/音轨开关）
         getOrCreatePlayer()
     }
     private var autoSkipIntroOutroEnabled: Boolean = false
@@ -145,7 +160,7 @@ class Media3PlayerAdapter(
                             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
                         )
                         val ch = currentChannel
-                        if (decoderError && ch != null && !softwareMode && softRetryDoneForUrl != ch.streamUrl) {
+                        if (decoderError && ch != null && !softwareMode && decodeMode() == "smart" && softRetryDoneForUrl != ch.streamUrl) {
                             softRetryDoneForUrl = ch.streamUrl
                             decodePrefs.edit().putBoolean("soft_" + channelKey(ch), true).apply()
                             onPlaybackError("硬解失败，正在切换软解重试")
@@ -163,8 +178,30 @@ class Media3PlayerAdapter(
                         onPlaybackError(message)
                     }
                 })
+                externalListeners.forEach { player.addListener(it) }
                 exoPlayer = player
+                applyStoredPreferencesTo(player)
             }
+    }
+
+    /** 把已保存的播放约束应用到（可能刚重建的）播放器实例。 */
+    private fun applyStoredPreferencesTo(player: ExoPlayer) {
+        player.setPlaybackSpeed(preferredPlaybackSpeed)
+        val builder = player.trackSelectionParameters.buildUpon()
+        when (preferredMaxResolution) {
+            "480P" -> builder.setMaxVideoSize(854, 480)
+            "720P" -> builder.setMaxVideoSize(1280, 720)
+            "1080P" -> builder.setMaxVideoSize(1920, 1080)
+            "4K" -> builder.setMaxVideoSize(3840, 2160)
+            else -> builder.clearVideoSizeConstraints()
+        }
+        if (!hdrPassthroughEnabled) {
+            builder.setPreferredVideoMimeTypes("video/avc", "video/hevc")
+        } else {
+            builder.setPreferredVideoMimeTypes()
+        }
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, audioTrackDisabled)
+        player.trackSelectionParameters = builder.build()
     }
 
     private fun buildChannelHttpClient(streamUrl: String, headers: Map<String, String>): OkHttpClient {
@@ -192,9 +229,17 @@ class Media3PlayerAdapter(
             .build()
     }
 
+    /** 解码模式：smart=硬解优先失败自动软解并记忆；hardware=只硬解；software=只软解。设置页写入同一 prefs。 */
+    fun decodeMode(): String =
+        decodePrefs.getString("pref_decode_mode", "smart") ?: "smart"
+
     fun playChannel(channel: Channel) {
         currentChannel = channel
-        val wantSoft = decodePrefs.getBoolean("soft_" + channelKey(channel), false)
+        val wantSoft = when (decodeMode()) {
+            "software" -> true
+            "hardware" -> false
+            else -> decodePrefs.getBoolean("soft_" + channelKey(channel), false)
+        }
         if (wantSoft != softwareMode) rebuildPlayer(softPreferred = wantSoft)
         val player = getOrCreatePlayer()
         val nonSensitiveHeaders = channel.httpHeaders.filterKeys { it.lowercase() !in SENSITIVE_HEADERS }
@@ -302,12 +347,8 @@ class Media3PlayerAdapter(
     }
 
     fun selectAudioTrackDisabled(disabled: Boolean) {
-        exoPlayer?.let { player ->
-            player.trackSelectionParameters = player.trackSelectionParameters
-                .buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, disabled)
-                .build()
-        }
+        audioTrackDisabled = disabled
+        exoPlayer?.let { applyStoredPreferencesTo(it) }
     }
 
     fun setOnAutoSkipNext(callback: (() -> Unit)?) {
@@ -345,20 +386,6 @@ class Media3PlayerAdapter(
         preferredMaxResolution = maxResolution.ifBlank { "自动" }
         autoSkipIntroOutroEnabled = autoSkipIntroOutro
         hdrPassthroughEnabled = hdrPassthrough
-        exoPlayer?.let { player ->
-            player.setPlaybackSpeed(preferredPlaybackSpeed)
-            val builder = player.trackSelectionParameters.buildUpon()
-            when (preferredMaxResolution) {
-                "480P" -> builder.setMaxVideoSize(854, 480)
-                "720P" -> builder.setMaxVideoSize(1280, 720)
-                "1080P" -> builder.setMaxVideoSize(1920, 1080)
-                "4K" -> builder.setMaxVideoSize(3840, 2160)
-                else -> builder.clearVideoSizeConstraints()
-            }
-            if (!hdrPassthroughEnabled) {
-                builder.setPreferredVideoMimeTypes("video/avc", "video/hevc")
-            }
-            player.trackSelectionParameters = builder.build()
-        }
+        exoPlayer?.let { applyStoredPreferencesTo(it) }
     }
 }

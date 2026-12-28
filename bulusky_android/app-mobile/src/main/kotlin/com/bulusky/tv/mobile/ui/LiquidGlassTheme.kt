@@ -29,7 +29,13 @@ import dev.chrisbanes.haze.hazeSource
  * 外观三档：液态玻璃 / 正常（实心）/ 跟随系统（系统深色用玻璃、浅色用实心浅色）。
  * 半透明色块不冒充玻璃：SOLID 档明确是实心。
  */
-class GlassState(val mode: GlassMode, val systemDark: Boolean, val hazeState: HazeState) {
+class GlassState(
+    val mode: GlassMode,
+    val systemDark: Boolean,
+    val hazeState: HazeState,
+    /** 玻璃强度 0..1：真驱动模糊半径与染色浓度（滑杆持久化在 MobileStore）。 */
+    val strength: Float = 0.5f
+) {
     val useGlass: Boolean = when (mode) {
         GlassMode.GLASS -> true
         GlassMode.SOLID -> false
@@ -46,8 +52,8 @@ class GlassState(val mode: GlassMode, val systemDark: Boolean, val hazeState: Ha
 }
 
 @Composable
-fun rememberGlassState(mode: GlassMode, hazeState: HazeState): GlassState =
-    GlassState(mode, isSystemInDarkTheme(), hazeState)
+fun rememberGlassState(mode: GlassMode, hazeState: HazeState, strength: Float = 0.5f): GlassState =
+    GlassState(mode, isSystemInDarkTheme(), hazeState, strength.coerceIn(0f, 1f))
 
 /** 整屏连续背景：单一渐变铺满全屏并作为 Haze 采样源，不做板块分割。 */
 @Composable
@@ -83,10 +89,15 @@ fun Modifier.buluskyGlassSurface(glass: GlassState, cornerRadius: Dp = 18.dp): M
     val clipped = this.clip(RoundedCornerShape(cornerRadius))
     return if (glass.useGlass) {
         clipped.hazeEffect(glass.hazeState) {
+            // 强度真生效：0 -> 模糊 8dp/染色淡，1 -> 模糊 40dp/染色浓
+            val s = glass.strength.coerceIn(0f, 1f)
             style = HazeStyle(
                 backgroundColor = if (glass.dark) Color(0xFF101828) else Color(0xFFF4F6FA),
-                tints = listOf(HazeTint(if (glass.dark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.35f))),
-                blurRadius = 24.dp,
+                tints = listOf(HazeTint(
+                    if (glass.dark) Color.White.copy(alpha = 0.03f + 0.10f * s)
+                    else Color.White.copy(alpha = 0.18f + 0.34f * s)
+                )),
+                blurRadius = (8f + 32f * s).dp,
                 noiseFactor = 0f
             )
         }

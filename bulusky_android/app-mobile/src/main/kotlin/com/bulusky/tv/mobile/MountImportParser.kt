@@ -1,0 +1,420 @@
+package com.bulusky.tv.mobile
+
+import android.os.Build
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * 万能扫码导入解析：其他软件的挂载码形态各异，统一解析为可预览/可补填的挂载草稿。
+ * 支持：
+ *  - webdav://账号:密码@地址:端口/路径、webdavs://（转 https）
+ *  - http(s)://账号:密码@地址:端口/路径（带凭据 URL）
+ *  - emby:// / jellyfin:// 地址码；端口 8096/8920 或路径含 emby/jellyfin 自动识别媒体服务器
+ *  - JSON 对象/数组（中英键：type/类型、address/host/server/url/地址/服务器、port/端口、
+ *    path/路径、username/user/account/账号/用户名、password/pass/密码、name/名称）
+ *  - 文本键值（每行 键:值 / 键=值，中英键同上）
+ *  - 裸地址 host:port/path；订阅地址（.m3u/.m3u8/.txt 或 type=直播源）
+ * 解析不出的字段列入 missing，预览页提示并可手动补齐，绝不编造凭据。
+ */
+enum class ImportKind { WEBDAV, EMBY, JELLYFIN, SUBSCRIPTION, UNKNOWN }
+
+data class ParsedMount(
+    val kind: ImportKind,
+    val name: String = "",
+    val serverUrl: String = "",
+    val path: String = "/dav",
+    val username: String = "",
+    val password: String = "",
+    val missing: List<String> = emptyList(),
+    val note: String = ""
+)
+
+/** Bulusky 同步二维码目标：其他端主页二维码，URL 含 token（可带 pairingCode）。 */
+data class BuluskySyncTarget(
+    val baseUrl: String,
+    val token: String,
+    val pairingCode: String = "",
+    val deviceName: String = ""
+)
+
+object MountImportParser {
+
+    private val typeKeys = listOf("type", "kind", "protocol", "类型", "协议", "挂载类型")
+    private val nameKeys = listOf("name", "title", "label", "名称", "名字", "备注")
+    private val addrKeys = listOf("address", "host", "server", "serverurl", "server_url", "url", "地址", "服务器", "主机", "服务器地址")
+    private val portKeys = listOf("port", "端口")
+    private val pathKeys = listOf("path", "directory", "dir", "路径", "目录", "挂载路径")
+    private val userKeys = listOf("username", "user", "account", "账号", "用户名", "账户")
+    private val passKeys = listOf("password", "pass", "pwd", "密码")
+
+    /** 识别 Bulusky 同步 URL：bulusky:// 或 http(s) URL 带 token 参数且无 userinfo。 */
+    fun parseSyncTarget(raw: String): BuluskySyncTarget? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        val uri = runCatching { URI(text) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "bulusky" && scheme != "http" && scheme != "https") return null
+        val params = parseQuery(uri.rawQuery)
+        val token = params["token"].orEmpty()
+        if (token.isBlank()) return null
+        // 带账号密码的 http URL 是挂载码，不是同步码
+        if (scheme != "bulusky" && !uri.userInfo.isNullOrBlank()) return null
+        // http 同步码只认根路径或 sync/pair 路径（或带 pairing 参数），
+        // 避免把带 token 的挂载/订阅地址误判为同步码
+        if (scheme != "bulusky") {
+            val path = (uri.path ?: "").lowercase()
+            val hasPairing = params.containsKey("pairingcode") || params.containsKey("pairing")
+            if (!hasPairing && path.isNotBlank() && path != "/" &&
+                !path.contains("sync") && !path.contains("pair")
+            ) return null
+        }
+        val pairing = params["pairingcode"] ?: params["pairing"] ?: params["code"] ?: ""
+        val name = params["name"] ?: params["device"] ?: params["devicename"] ?: ""
+        val base = if (scheme == "bulusky") {
+            // bulusky://sync?host=192.168.1.8:8899&token=... 或 bulusky://192.168.1.8:8899/sync?token=...
+            val hostParam = params["host"] ?: params["address"] ?: ""
+            when {
+                hostParam.isNotBlank() ->
+                    if (hostParam.startsWith("http")) hostParam.trimEnd('/') else "http://${hostParam.trimEnd('/')}"
+                !uri.host.isNullOrBlank() && uri.host != "sync" ->
+                    "http://${uri.host}" + if (uri.port > 0) ":${uri.port}" else ""
+                else -> return null
+            }
+        } else {
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val pathPart = (uri.path ?: "").trimEnd('/')
+            "$scheme://${uri.host}$portPart$pathPart"
+        }
+        if (base.isBlank()) return null
+        return BuluskySyncTarget(base, token, pairing, name)
+    }
+
+    fun parse(raw: String): ParsedMount {
+        val text = raw.trim()
+        if (text.isEmpty()) {
+            return ParsedMount(ImportKind.UNKNOWN, missing = listOf("服务器地址", "账号", "密码"),
+                note = "未识别到内容，请手动填写")
+        }
+        // JSON 形态
+        if (text.startsWith("{") || text.startsWith("[")) {
+            parseJson(text)?.let { return it }
+        }
+        // 键值文本（至少命中一个已知键才按此解析）
+        parseKeyValues(text)?.let { return it }
+        // URL / 裸地址
+        return parseUrlLike(text)
+    }
+
+    private fun parseJson(text: String): ParsedMount? {
+        val obj: JSONObject = runCatching {
+            if (text.startsWith("[")) {
+                val arr = JSONArray(text)
+                (0 until arr.length()).firstNotNullOfOrNull { arr.optJSONObject(it) }
+            } else JSONObject(text)
+        }.getOrNull() ?: return null
+        // 兼容一层嵌套：{"mount": {...}} / {"data": {...}} / {"webdav": {...}}
+        val root = listOf("mount", "data", "config", "webdav", "emby", "jellyfin", "server")
+            .firstNotNullOfOrNull { obj.optJSONObject(it) } ?: obj
+        val fields = mutableMapOf<String, String>()
+        root.keys().forEach { k -> fields[k.lowercase()] = root.optString(k).trim() }
+        if (fields.isEmpty()) return null
+        return buildFromFields(fields, note = "")
+    }
+
+    private fun parseKeyValues(text: String): ParsedMount? {
+        val fields = mutableMapOf<String, String>()
+        val known = (typeKeys + nameKeys + addrKeys + portKeys + pathKeys + userKeys + passKeys).toSet()
+        for (line in text.lines()) {
+            val trimmed = line.trim().trim(',', ';', '，', '；')
+            if (trimmed.isEmpty()) continue
+            val sep = trimmed.indexOfFirst { it == ':' || it == '：' || it == '=' }
+            if (sep <= 0) continue
+            val key = trimmed.substring(0, sep).trim().lowercase()
+            // URL 行（http://...）的键是 http，不算键值
+            if (key == "http" || key == "https" || key == "webdav" || key == "webdavs") continue
+            val value = trimmed.substring(sep + 1).trim().trim('"', '\'', ',')
+            if (key in known && value.isNotEmpty()) fields[key] = value
+        }
+        if (fields.isEmpty()) return null
+        return buildFromFields(fields, note = "")
+    }
+
+    private fun pick(fields: Map<String, String>, keys: List<String>): String =
+        keys.firstNotNullOfOrNull { fields[it]?.takeIf { v -> v.isNotBlank() } }.orEmpty()
+
+    private fun buildFromFields(fields: Map<String, String>, note: String): ParsedMount {
+        val typeText = pick(fields, typeKeys).lowercase()
+        val name = pick(fields, nameKeys)
+        var address = pick(fields, addrKeys)
+        val port = pick(fields, portKeys).filter { it.isDigit() }
+        var path = pick(fields, pathKeys)
+        var username = pick(fields, userKeys)
+        var password = pick(fields, passKeys)
+
+        // 地址本身可能是完整 URL（带凭据/端口/路径），先拆解再用显式字段覆盖
+        var scheme = ""
+        var host = ""
+        var urlPort = -1
+        if (address.isNotBlank()) {
+            val withScheme = if (address.contains("://")) address else "http://$address"
+            val uri = runCatching { URI(withScheme) }.getOrNull()
+            if (uri?.host != null) {
+                scheme = when (uri.scheme?.lowercase()) {
+                    "webdav" -> "http"
+                    "webdavs" -> "https"
+                    "emby", "jellyfin" -> "http"
+                    else -> uri.scheme?.lowercase() ?: "http"
+                }
+                host = uri.host
+                urlPort = uri.port
+                if (path.isBlank() && !uri.path.isNullOrBlank() && uri.path != "/") path = uri.path
+                if (!uri.userInfo.isNullOrBlank()) {
+                    val (u, p) = splitUserInfo(uri.userInfo)
+                    if (username.isBlank()) username = u
+                    if (password.isBlank()) password = p
+                }
+            }
+        }
+        val finalPort = port.toIntOrNull() ?: urlPort
+        val kind = detectKind(typeText, address, finalPort, path)
+        val serverUrl = when {
+            host.isNotBlank() -> buildServerUrl(scheme.ifBlank { defaultScheme(kind, finalPort) }, host, finalPort)
+            address.isNotBlank() -> address.trimEnd('/')
+            else -> ""
+        }
+        return finish(kind, name, serverUrl, path, username, password, note)
+    }
+
+    private fun parseUrlLike(text: String): ParsedMount {
+        val firstLine = text.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        val hasScheme = firstLine.contains("://")
+        val candidate = if (hasScheme) firstLine else "http://$firstLine"
+        val uri = runCatching { URI(candidate) }.getOrNull()
+        if (uri?.host == null) {
+            return ParsedMount(ImportKind.UNKNOWN, missing = listOf("服务器地址", "账号", "密码"),
+                note = "未能识别该二维码内容，请手动补齐后保存")
+        }
+        val rawScheme = uri.scheme?.lowercase().orEmpty()
+        val (username, password) = splitUserInfo(uri.userInfo.orEmpty())
+        val path = uri.path.orEmpty()
+        val lowerPath = path.lowercase()
+        val isSubscription = lowerPath.endsWith(".m3u") || lowerPath.endsWith(".m3u8") ||
+            lowerPath.endsWith(".txt") || lowerPath.contains("get.php")
+        if (isSubscription && rawScheme != "webdav" && rawScheme != "webdavs") {
+            return ParsedMount(ImportKind.SUBSCRIPTION, serverUrl = firstLine,
+                username = username, password = password, note = "识别为直播订阅地址")
+        }
+        val kind = when (rawScheme) {
+            "webdav", "webdavs" -> ImportKind.WEBDAV
+            "emby" -> ImportKind.EMBY
+            "jellyfin" -> ImportKind.JELLYFIN
+            else -> detectKind("", firstLine, uri.port, path)
+        }
+        val scheme = when (rawScheme) {
+            "webdav", "emby", "jellyfin" -> "http"
+            "webdavs" -> "https"
+            "http", "https" -> rawScheme
+            else -> defaultScheme(kind, uri.port)
+        }
+        val serverUrl = buildServerUrl(scheme, uri.host, uri.port)
+        // 媒体服务器地址不带业务路径（登录接口在根路径）；WebDAV 保留路径
+        val mountPath = if (kind == ImportKind.WEBDAV) path.ifBlank { "/dav" } else "/dav"
+        val note = when {
+            kind == ImportKind.EMBY || kind == ImportKind.JELLYFIN ->
+                "按端口/路径识别为媒体服务器，可在下方切换 Emby / Jellyfin"
+            !hasScheme -> "按裸地址识别，请确认类型与端口"
+            else -> ""
+        }
+        return finish(kind, "", serverUrl, mountPath, username, password, note)
+    }
+
+    private fun detectKind(typeText: String, address: String, port: Int, path: String): ImportKind {
+        val t = typeText.lowercase()
+        val a = address.lowercase()
+        val p = path.lowercase()
+        return when {
+            t.contains("jellyfin") || a.startsWith("jellyfin://") || p.contains("/jellyfin") -> ImportKind.JELLYFIN
+            t.contains("emby") || a.startsWith("emby://") || p.contains("/emby") -> ImportKind.EMBY
+            t.contains("webdav") || t == "dav" || a.startsWith("webdav://") || a.startsWith("webdavs://") -> ImportKind.WEBDAV
+            t.contains("订阅") || t.contains("m3u") || t.contains("subscription") || t.contains("iptv") -> ImportKind.SUBSCRIPTION
+            port == 8096 || port == 8920 -> ImportKind.EMBY
+            p.contains("/dav") -> ImportKind.WEBDAV
+            else -> ImportKind.WEBDAV
+        }
+    }
+
+    private fun defaultScheme(kind: ImportKind, port: Int): String =
+        if (port == 8920 || port == 443) "https" else "http"
+
+    private fun buildServerUrl(scheme: String, host: String, port: Int): String {
+        val hostPart = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
+        val portPart = if (port > 0) ":$port" else ""
+        return "$scheme://$hostPart$portPart"
+    }
+
+    private fun splitUserInfo(userInfo: String): Pair<String, String> {
+        if (userInfo.isBlank()) return "" to ""
+        val idx = userInfo.indexOf(':')
+        val user = if (idx >= 0) userInfo.substring(0, idx) else userInfo
+        val pass = if (idx >= 0) userInfo.substring(idx + 1) else ""
+        return urlDecode(user) to urlDecode(pass)
+    }
+
+    private fun urlDecode(s: String): String =
+        runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+    private fun parseQuery(query: String?): Map<String, String> {
+        if (query.isNullOrBlank()) return emptyMap()
+        return query.split('&').mapNotNull { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) null
+            else pair.substring(0, idx).lowercase() to urlDecode(pair.substring(idx + 1))
+        }.toMap()
+    }
+
+    private fun finish(
+        kind: ImportKind, name: String, serverUrl: String, path: String,
+        username: String, password: String, note: String
+    ): ParsedMount {
+        val missing = mutableListOf<String>()
+        if (serverUrl.isBlank()) missing.add("服务器地址")
+        if (kind != ImportKind.SUBSCRIPTION) {
+            if (username.isBlank()) missing.add("账号")
+            if (password.isBlank()) missing.add("密码")
+        }
+        return ParsedMount(
+            kind = kind, name = name, serverUrl = serverUrl,
+            path = path.ifBlank { "/dav" }, username = username, password = password,
+            missing = missing, note = note
+        )
+    }
+}
+
+/**
+ * Bulusky 全量同步推送（手机 -> 其他端）：确认后加密推送
+ * 直播订阅 + 挂载（含解密后密码，仅加密传输）+ 观看记录 + 收藏 + 设置。
+ * 协议：POST {base}/sync，body {v:1, deviceId, deviceName, confirm:true, payloadEnc}，
+ * payloadEnc = Base64(IV(12) || AES-256-GCM(明文JSON))，
+ * 密钥 = SHA-256(pairingCode + token)，QR 无 pairingCode 时 pairingCode 取 token。
+ */
+object BuluskySyncClient {
+
+    data class SyncCounts(
+        val subscriptions: Int, val mounts: Int, val history: Int,
+        val favorites: Int, val settings: Int
+    )
+
+    fun counts(store: MobileStore): SyncCounts = SyncCounts(
+        subscriptions = store.subscriptions.size,
+        mounts = store.mountCount(),
+        history = store.history.size,
+        favorites = store.favoriteKeys.size + store.likedLibraryIds.size,
+        settings = 4 // 玻璃模式/强度、受保护开关、受保护分组
+    )
+
+    /** 明文载荷从 MobileStore 真实数据组装；密码哈希不外发。 */
+    fun buildPayload(store: MobileStore): JSONObject {
+        val mounts = JSONArray()
+        store.allWebDavMounts().forEach { m ->
+            mounts.put(JSONObject()
+                .put("type", "WebDAV").put("name", m.name)
+                .put("serverUrl", m.serverUrl).put("path", m.path)
+                .put("username", m.username).put("password", m.password))
+        }
+        store.allMediaServers().forEach { m ->
+            mounts.put(JSONObject()
+                .put("type", m.type).put("name", m.name)
+                .put("serverUrl", m.serverUrl)
+                .put("username", m.username).put("password", m.password))
+        }
+        return JSONObject()
+            .put("subscriptions", JSONArray().apply {
+                store.subscriptions.forEach { s ->
+                    put(JSONObject().put("name", s.name).put("url", s.url).put("enabled", s.enabled))
+                }
+            })
+            .put("mounts", mounts)
+            .put("history", JSONArray().apply {
+                store.history.forEach { h ->
+                    put(JSONObject().put("title", h.title).put("url", h.url).put("kind", h.kind)
+                        .put("ts", h.ts).put("posterUrl", h.posterUrl).put("refId", h.refId))
+                }
+            })
+            .put("favorites", JSONObject()
+                .put("live", JSONArray(store.favoriteKeys.toList()))
+                .put("library", JSONArray(store.likedLibraryIds.toList())))
+            .put("settings", JSONObject()
+                .put("glassMode", store.glassMode.name)
+                .put("glassStrength", store.glassStrength.toDouble())
+                .put("protectedEnabled", store.protectedEnabled)
+                .put("protectedGroups", JSONArray(store.protectedGroups.toList())))
+    }
+
+    fun encryptPayload(plainJson: String, pairingCode: String, token: String): String {
+        val effectivePairing = pairingCode.ifBlank { token }
+        val keyBytes = MessageDigest.getInstance("SHA-256")
+            .digest((effectivePairing + token).toByteArray(Charsets.UTF_8))
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+        val body = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(iv + body, Base64.NO_WRAP)
+    }
+
+    /** 真推送；返回 (是否成功, 可展示说明)。 */
+    suspend fun push(store: MobileStore, target: BuluskySyncTarget): Pair<Boolean, String> =
+        withContext(Dispatchers.IO) {
+            val base = target.baseUrl.trimEnd('/')
+            val endpoint = if (base.endsWith("/sync")) base else "$base/sync"
+            val payloadEnc = encryptPayload(
+                buildPayload(store).toString(), target.pairingCode, target.token
+            )
+            val body = JSONObject()
+                .put("v", 1)
+                .put("deviceId", store.deviceId)
+                .put("deviceName", Build.MODEL ?: "Android 手机")
+                .put("confirm", true)
+                .put("payloadEnc", payloadEnc)
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8_000
+                    readTimeout = 15_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Authorization", "Bearer ${target.token}")
+                }
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val responseText = runCatching {
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                }.getOrDefault("")
+                val serverMessage = runCatching {
+                    JSONObject(responseText).optString("message")
+                }.getOrDefault("")
+                when {
+                    code in 200..299 -> true to serverMessage.ifBlank { "同步成功" }
+                    code == 401 || code == 403 -> false to "配对已失效，请在对方设备重新打开二维码再扫"
+                    else -> false to serverMessage.ifBlank { "同步失败（HTTP $code），请确认两台设备在同一网络" }
+                }
+            } catch (_: Exception) {
+                false to "连接对方设备失败，请确认两台设备在同一局域网且对方同步页已打开"
+            } finally {
+                conn?.disconnect()
+            }
+        }
+}

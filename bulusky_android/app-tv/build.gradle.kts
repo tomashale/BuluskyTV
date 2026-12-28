@@ -11,8 +11,19 @@ android {
         applicationId = "com.bulusky.tv.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
-        versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        // Unified version: CI injects -PbuluskyVersionName/-PbuluskyVersionCode
+        // from the repo-root VERSION file (or v* tag); local builds read VERSION.
+        val injectedName = providers.gradleProperty("buluskyVersionName").orNull
+        val injectedCode = providers.gradleProperty("buluskyVersionCode").orNull?.toIntOrNull()
+        val versionFile = rootProject.file("../VERSION")
+        val fileVersion = if (versionFile.exists()) versionFile.readText().trim() else "0.0.0"
+        versionName = injectedName ?: fileVersion
+        versionCode = injectedCode ?: run {
+            val core = fileVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
+            val fix = Regex("fix(\d+)").find(fileVersion)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val maj = core.getOrElse(0) { 0 }; val min = core.getOrElse(1) { 0 }; val pat = core.getOrElse(2) { 0 }
+            ((maj * 100 + min) * 100 + pat) * 1000 + fix
+        }
     }
     buildFeatures { compose = true }
     compileOptions {
