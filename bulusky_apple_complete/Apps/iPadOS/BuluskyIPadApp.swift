@@ -45,6 +45,15 @@ struct IPadWorkspaceView: View {
     @State private var section: IPadSection = .live
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
+    // iOS List selection must be optional; keep the workspace section
+    // non-optional so layout switching never loses the current page.
+    private var listSelection: Binding<IPadSection?> {
+        Binding(
+            get: { section },
+            set: { if let value = $0 { section = value } }
+        )
+    }
+
     var body: some View {
         if sizeClass == .compact {
             compactLayout
@@ -55,7 +64,7 @@ struct IPadWorkspaceView: View {
 
     private var splitLayout: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(selection: $section) {
+            List(selection: listSelection) {
                 Section {
                     BuluskyLogoView(height: 36)
                         .listRowBackground(Color.clear)

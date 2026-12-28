@@ -85,7 +85,7 @@ fun Modifier.buluskyGlassSurface(glass: GlassState, cornerRadius: Dp = 18.dp): M
         clipped.hazeEffect(glass.hazeState) {
             style = HazeStyle(
                 backgroundColor = if (glass.dark) Color(0xFF101828) else Color(0xFFF4F6FA),
-                tint = HazeTint(if (glass.dark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.35f)),
+                tints = listOf(HazeTint(if (glass.dark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.35f))),
                 blurRadius = 24.dp,
                 noiseFactor = 0f
             )

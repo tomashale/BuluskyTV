@@ -12,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
@@ -30,6 +31,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -383,8 +386,7 @@ private fun TvLiveExperienceScreen(
     val uiHandler = remember { Handler(Looper.getMainLooper()) }
     val prefs = remember { context.getSharedPreferences("bulusky_tv_state", Context.MODE_PRIVATE) }
     val appVersion = remember { TvOtaInstaller.getAppVersionName(context) }
-    val imeBottom = androidx.compose.foundation.layout.WindowInsets.ime
-        .getBottom(androidx.compose.ui.platform.LocalDensity.current)
+    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
     androidx.compose.runtime.SideEffect {
         (context as? TvMainActivity)?.imeVisible = { imeBottom > 0 }
     }
@@ -1527,7 +1529,7 @@ private fun TvLiveExperienceScreen(
                                         style = HazeStyle(
                                             blurRadius = 24.dp,
                                             backgroundColor = TvBgPrimary.copy(alpha = 0.55f),
-                                            tint = HazeTint(Color.White.copy(alpha = 0.08f))
+                                            tints = listOf(HazeTint(Color.White.copy(alpha = 0.08f)))
                                         )
                                     }
                                     .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(20.dp))
