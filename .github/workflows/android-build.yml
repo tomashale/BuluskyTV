@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '指定版本号（仅在勾选发布或打标签时生效，留空自动递增�?
+        description: '指定版本号（仅在勾选发布或打标签时生效，留空自动递增）'
         required: false
         default: ''
       publish_release:
@@ -179,7 +179,7 @@ jobs:
           checksum_lines = []
 
           if not ks_b64:
-              log_summary("### Android 构建报告（未配置签名密钥，仅产出未签名归档包�?)
+              log_summary("### Android 构建报告（未配置签名密钥，仅产出未签名归档包）")
               for apk in apks:
                   out_apk = dist / apk.name
                   shutil.copy2(apk, out_apk)
@@ -198,7 +198,7 @@ jobs:
           ks_path = Path(os.environ["RUNNER_TEMP"]) / "bulusky-release.p12"
           ks_path.write_bytes(base64.b64decode("".join(ks_b64.split())))
 
-          log_summary("### Android 双端签名、单测与兼容性核验（Batch 2�?)
+          log_summary("### Android 双端签名、单测与兼容性核验（Batch 2）")
           try:
               for apk in apks:
                   base = apk.name.replace("-unsigned.apk", ".apk")
@@ -229,7 +229,7 @@ jobs:
                                   break
                   digest = sha256_file(out_apk)
                   checksum_lines.append(f"{digest}  {out_apk.name}")
-                  log_summary(f"- `{out_apk.name}` �?" + " / ".join(info_parts) + f" / `sha256:{digest[:16]}...`")
+                  log_summary(f"- `{out_apk.name}` — " + " / ".join(info_parts) + f" / `sha256:{digest[:16]}...`")
           finally:
               if ks_path.exists():
                   ks_path.unlink()
@@ -303,7 +303,7 @@ jobs:
               zip_dir(tmp, out_ipa)
               shutil.rmtree(tmp, ignore_errors=True)
 
-          log_summary("### Apple 平台构建报告（未签名归档产物 �?需自有证书/签名工具重签，不可视为通用可直装版本）")
+          log_summary("### Apple 平台构建报告（未签名归档产物 — 需自有证书/签名工具重签，不可视为通用可直装版本）")
 
           for pyml in root.rglob("project.yml"):
               if any(p in ignore_parts for p in pyml.parts):
@@ -319,7 +319,7 @@ jobs:
           targets = workspaces if workspaces else projects
 
           if not targets:
-              log_summary("- 当前仓库未检测到 `.xcodeproj` / `.xcworkspace` / `project.yml`，暂跳过 Apple 打包�?)
+              log_summary("- 当前仓库未检测到 `.xcodeproj` / `.xcworkspace` / `project.yml`，暂跳过 Apple 打包。")
               raise SystemExit(0)
 
           built = []
@@ -354,7 +354,7 @@ jobs:
                       continue
                   apps = list((dd / "Build" / "Products").rglob("*.app"))
                   if not apps:
-                      errors.append(f"{scheme} ({label}) 未产�?.app")
+                      errors.append(f"{scheme} ({label}) 未产出 .app")
                       continue
                   safe = "".join(c if (c.isalnum() or c in "-_") else "-" for c in scheme)
                   if pkg == "ipa":
@@ -364,7 +364,7 @@ jobs:
                       out = dist / f"BuluskyTV-{safe}-{label}-unsigned.zip"
                       zip_dir(apps[0], out, root_inside=apps[0].name)
                   built.append(out.name)
-                  log_summary(f"- 已产出归�?`{out.name}`（未签名�?)
+                  log_summary(f"- 已产出归档 `{out.name}`（未签名）")
 
           for err in errors:
               log_summary(f"- 构建异常：{err}")
@@ -407,7 +407,7 @@ jobs:
             }
           }
 
-          Add-Summary "### Windows �?Release (x64) 构建报告（未签名测试包）"
+          Add-Summary "### Windows 端 Release (x64) 构建报告（未签名测试包）"
 
           $SlnFiles = @()
           $CsprojFiles = @()
@@ -420,7 +420,7 @@ jobs:
           }
 
           if ($SlnFiles.Count -eq 0 -and $CsprojFiles.Count -eq 0 -and $VcxprojFiles.Count -eq 0) {
-            Add-Summary "- 当前仓库未检测到工程文件，暂跳过 Windows 打包�?
+            Add-Summary "- 当前仓库未检测到工程文件，暂跳过 Windows 打包。"
             exit 0
           }
 
@@ -437,7 +437,7 @@ jobs:
           $ZipPath = Join-Path $Dist "BuluskyTV-Windows-x64-unsigned.zip"
           if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
           Compress-Archive -Path (Join-Path $OutDir "*") -DestinationPath $ZipPath
-          Add-Summary "- 已产�?`BuluskyTV-Windows-x64-unsigned.zip`（未签名�?
+          Add-Summary "- 已产出 `BuluskyTV-Windows-x64-unsigned.zip`（未签名）"
 
       - name: Upload Windows Packages
         uses: actions/upload-artifact@v4
@@ -475,9 +475,9 @@ jobs:
           checksum_lines = []
 
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
-          summary_lines = ["### 本次统一发布产物�?SHA-256 校验清单"]
+          summary_lines = ["### 本次统一发布产物与 SHA-256 校验清单"]
           if not files:
-              summary_lines.append("- 未收集到可发布产物�?)
+              summary_lines.append("- 未收集到可发布产物。")
           else:
               for p in files:
                   h = hashlib.sha256()
@@ -486,7 +486,7 @@ jobs:
                           h.update(chunk)
                   digest = h.hexdigest()
                   checksum_lines.append(f"{digest}  {p.name}")
-                  summary_lines.append(f"- `{p.name}` ({p.stat().st_size / 1024 / 1024:.2f} MB) �?`sha256:{digest}`")
+                  summary_lines.append(f"- `{p.name}` ({p.stat().st_size / 1024 / 1024:.2f} MB) — `sha256:{digest}`")
               (assets_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
