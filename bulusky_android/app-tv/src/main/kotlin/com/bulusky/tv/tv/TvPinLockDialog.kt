@@ -43,12 +43,12 @@ object TvPinLockManager {
     private const val KEY_CUSTOM_GROUPS = "pin_locked_groups"
 
     private val defaultSensitiveRegex = Regex(
-        "(?i)(海外|成人|18\\+|福利|午夜|情色|伦理|港澳台|日本|欧美|adult|nsfw|xxx|overseas)"
+        "(?i)(成人|18\\+|福利|午夜|情色|伦理|adult|nsfw|xxx)"
     )
 
     fun isEnabled(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_SEC, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_ENABLED, false) && AdultGateHelper.hasPassword(context)
+        return prefs.getBoolean(KEY_ENABLED, false)
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
@@ -62,7 +62,6 @@ object TvPinLockManager {
         context.getSharedPreferences(PREFS_SEC, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_HASH)
-            .putBoolean(KEY_ENABLED, false)
             .apply()
     }
 
@@ -71,7 +70,6 @@ object TvPinLockManager {
         context.getSharedPreferences(PREFS_SEC, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_HASH, SecurityUtils.hashPassword(newPin))
-            .putBoolean(KEY_ENABLED, true)
             .apply()
         return true
     }
@@ -201,7 +199,6 @@ fun TvPinLockDialog(
                                         .weight(1f)
                                         .height(48.dp)
                                         .onFocusChanged { focused = it.isFocused }
-                                        .focusable()
                                         .clickable {
                                             errorMsg = null
                                             when (keyLabel) {
@@ -239,12 +236,6 @@ fun TvPinLockDialog(
                         label = "取消",
                         highlighted = false,
                         onClick = onDismiss
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    PandaPillButton(
-                        label = "确认",
-                        highlighted = true,
-                        onClick = { submitCurrent() }
                     )
                 }
             }

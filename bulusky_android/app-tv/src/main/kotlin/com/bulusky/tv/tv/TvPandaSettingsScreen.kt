@@ -1,5 +1,8 @@
 package com.bulusky.tv.tv
 
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
+
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
@@ -46,6 +49,9 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.foundation.focusable
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -95,7 +101,8 @@ data class PandaSettingsState(
     val availableGroups: List<String> = emptyList(),
     val customLockedGroups: Set<String> = emptySet(),
     val subscriptionCount: Int,
-    val channelCount: Int
+    val channelCount: Int,
+    val hasPassword: Boolean = false
 )
 
 enum class PandaSubPage {
@@ -135,7 +142,10 @@ fun TvPandaSettingsScreen(
     onOpenDiagnostics: () -> Unit,
     onRequestTogglePinLock: () -> Unit,
     onRequestChangePin: () -> Unit,
-    onToggleCustomGroup: (String) -> Unit = {},
+    onToggleCustomGroup: (String) -> Unit,
+    pairingCodeProvider: () -> Pair<String, Long> = { "" to 0L },
+    securityRevealTick: Int = 0,
+    onClearPassword: () -> Unit = {},
     onRefreshEpg: () -> Unit,
     onClearWatchHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
@@ -151,6 +161,9 @@ fun TvPandaSettingsScreen(
     var downloadProgress by remember { mutableIntStateOf(0) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var securityUnlocked by remember { mutableStateOf(false) }
+    LaunchedEffect(securityRevealTick) {
+        if (securityRevealTick > 0) securityUnlocked = true
+    }
     var versionTapCount by remember { mutableStateOf(0) }
     var lastVersionTapAt by remember { mutableStateOf(0L) }
 
@@ -170,7 +183,7 @@ fun TvPandaSettingsScreen(
                 when {
                     !res.errorMessage.isNullOrBlank() -> {
                         updatePhase = PandaUpdatePhase.ERROR
-                        Toast.makeText(context, res.errorMessage, Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "检查更新失败，请检查网络后重试", Toast.LENGTH_LONG).show()
                     }
                     res.hasUpdate -> {
                         updatePhase = PandaUpdatePhase.FOUND
@@ -209,11 +222,11 @@ fun TvPandaSettingsScreen(
                     updatePhase = PandaUpdatePhase.FOUND
                     val installRes = TvOtaInstaller.installApk(context, file)
                     installRes.onFailure { err ->
-                        Toast.makeText(context, err.message ?: "无法拉起系统安装器", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "无法拉起系统安装器", Toast.LENGTH_LONG).show()
                     }
                 }.onFailure { err ->
                     updatePhase = PandaUpdatePhase.ERROR
-                    Toast.makeText(context, "下载失败：${err.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "下载失败，请检查网络后重试", Toast.LENGTH_LONG).show()
                 }
             }
         }, "BuluskyDownloadApk").start()
@@ -244,6 +257,7 @@ fun TvPandaSettingsScreen(
             PandaSubPage.SOURCES_SPLIT -> {
                 TvPandaSourcesSplitScreen(
                     qrAccessUrl = qrAccessUrl,
+                    pairingCodeProvider = pairingCodeProvider,
                     sources = sources,
                     onToggleSource = onToggleSource,
                     onDeleteSource = onDeleteSource,
@@ -403,14 +417,24 @@ fun TvPandaSettingsScreen(
                         item {
                             PandaActionRow(
                                 title = "设置 / 修改访问密码",
-                                rightText = if (state.pinLockEnabled) "已设密码" else "未设置",
+                                rightText = if (state.hasPassword) "已设密码" else "未设置（可选）",
                                 onClick = onRequestChangePin
                             )
+                        }
+                        if (state.hasPassword) {
+                        item {
+                            PandaActionRow(
+                                title = "清除访问密码",
+                                rightText = "清除",
+                                isDanger = true,
+                                onClick = onClearPassword
+                            )
+                        }
                         }
                         item {
                             PandaActionRow(
                                 title = "自定义受保护分组",
-                                rightText = "已选  个",
+                                rightText = "已选 ${state.customLockedGroups.size} 个",
                                 onClick = { subPage = PandaSubPage.PROTECTED_GROUPS }
                             )
                         }
@@ -458,20 +482,9 @@ fun TvPandaSettingsScreen(
                                 rightText = updateRight,
                                 rightHighlightMint = updatePhase == PandaUpdatePhase.FOUND || updatePhase == PandaUpdatePhase.DOWNLOADING,
                                 onClick = {
-                                    val now = System.currentTimeMillis()
-                                    versionTapCount = if (now - lastVersionTapAt <= 1500L) versionTapCount + 1 else 1
-                                    lastVersionTapAt = now
-                                    if (versionTapCount >= 4) {
-                                        versionTapCount = 0
-                                        if (!securityUnlocked) {
-                                            securityUnlocked = true
-                                            Toast.makeText(context, "已解锁「安全与隐私」，请向上滚动查看", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            Toast.makeText(context, "「安全与隐私」已处于显示状态", Toast.LENGTH_SHORT).show()
-                                        }
-                                    } else if (updatePhase == PandaUpdatePhase.FOUND && updateResult != null) {
+                                    if (updatePhase == PandaUpdatePhase.FOUND && updateResult != null) {
                                         showUpdateDialog = true
-                                    } else if (versionTapCount == 1) {
+                                    } else {
                                         triggerCheckUpdate()
                                     }
                                 }
@@ -518,6 +531,7 @@ fun TvPandaSettingsScreen(
 @Composable
 fun TvPandaSourcesSplitScreen(
     qrAccessUrl: String,
+    pairingCodeProvider: () -> Pair<String, Long> = { "" to 0L },
     sources: List<PandaSourceEntry>,
     onToggleSource: (String) -> Unit,
     onDeleteSource: (String) -> Unit,
@@ -525,6 +539,8 @@ fun TvPandaSourcesSplitScreen(
     onBack: () -> Unit
 ) {
     val qrBitmap = remember(qrAccessUrl) { generateRealQrBitmap(qrAccessUrl, 512) }
+    var pairingState by remember { mutableStateOf(pairingCodeProvider()) }
+    LaunchedEffect(Unit) { while (true) { pairingState = pairingCodeProvider(); delay(1000L) } }
     val vodSources = sources.filter { it.isVod }
     val liveSources = sources.filter { !it.isVod }
 
@@ -670,6 +686,17 @@ fun TvPandaSourcesSplitScreen(
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(10.dp))
+                Surface(shape = RoundedCornerShape(10.dp), color = Color(0xFF151922)) {
+                    val formattedCode = pairingState.first.chunked(3).joinToString(" ")
+                    Text(
+                        text = if (pairingState.first.isBlank()) "配对服务未启动" else "配对码：$formattedCode  (${pairingState.second}s)",
+                        color = PandaMint,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
                 Text(
                     text = "同一网络下扫码添加、推送或管理线路与直播源。配对后可直接打开此地址。",
                     color = PandaTextSub,
@@ -761,9 +788,20 @@ private fun TvPandaLongTextScreen(
             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
             modifier = Modifier.fillMaxSize()
         ) {
+            val scrollScope = rememberCoroutineScope()
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .focusable()
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown && (ev.key == Key.DirectionDown || ev.key == Key.DirectionUp)) {
+                            val delta = if (ev.key == Key.DirectionDown) 320 else -320
+                            scrollScope.launch {
+                                scrollState.animateScrollTo((scrollState.value + delta).coerceIn(0, scrollState.maxValue))
+                            }
+                            true
+                        } else false
+                    }
                     .verticalScroll(scrollState)
                     .padding(28.dp)
             ) {
@@ -822,7 +860,6 @@ private fun PandaActionRow(
                     }
                 } else false
             }
-            .focusable()
             .clickable(onClick = onClick)
     ) {
         Row(
@@ -874,7 +911,6 @@ private fun PandaToggleRow(
             .fillMaxWidth()
             .height(62.dp)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onToggle)
     ) {
         Row(
@@ -933,7 +969,6 @@ private fun PandaFontSizeRow(
                     }
                 } else false
             }
-            .focusable()
             .clickable { onChange((safeIdx + 1) % labels.size) }
     ) {
         Row(
@@ -1024,7 +1059,6 @@ fun PandaPillButton(
         border = BorderStroke(if (focused) 2.dp else 1.dp, borderColor),
         modifier = Modifier
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick)
     ) {
         Text(
@@ -1088,7 +1122,7 @@ private fun PandaUpdateConfirmDialog(
 }
 
 private const val OPEN_SOURCE_LICENSE_TEXT = """
-Bulusky TV 开源软件许可与第三方组件声明
+Bulusky 开源软件许可与第三方组件声明
 
 本应用基于开源生态构建，包含并遵循以下开源组件及其对应许可证：
 
@@ -1116,7 +1150,7 @@ Bulusky TV 开源软件许可与第三方组件声明
 """
 
 private const val THIRD_PARTY_NOTICE_TEXT = """
-Bulusky TV 是一款跨平台本地与网络媒体播放器，本身不内置、不托管、不分发任何受版权保护的影视内容或直播流。
+Bulusky 是一款跨平台本地与网络媒体播放器，本身不内置、不托管、不分发任何受版权保护的影视内容或直播流。
 
 所有频道列表、EPG 电子节目单及播放链接均由用户通过局域网扫码推送、本地文件或自行配置的第三方订阅地址导入，仅用于测试播放器框架的兼容性与播放能力。
 

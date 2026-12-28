@@ -266,7 +266,7 @@ public struct VodHubView: View {
             pageCount = res.pageCount
         } catch {
             if !(error is CancellationError) {
-                errorMessage = error.localizedDescription
+                errorMessage = BuluskyChineseError.message(for: error)
             }
         }
         isLoading = false
@@ -287,7 +287,7 @@ public struct VodHubView: View {
             currentPage = next.page
             pageCount = next.pageCount
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = BuluskyChineseError.message(for: error)
         }
         isLoading = false
     }
@@ -507,7 +507,7 @@ public struct VodDetailSheet: View {
                 detail = try await MacCmsVodClient.fetchDetail(source: source, remoteId: summary.remoteId)
                 selectedLineIndex = 0
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = BuluskyChineseError.message(for: error)
             }
             isLoading = false
         }

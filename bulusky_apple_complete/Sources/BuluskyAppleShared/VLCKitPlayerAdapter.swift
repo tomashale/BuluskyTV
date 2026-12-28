@@ -6,7 +6,7 @@ import VLCKit
 
 private let buluskyDefaultAppleUserAgent = "BuluskyTV/1.0 (Apple)"
 
-private func applyVlcHttpOptions(to media: VLCMedia, headers: [String: String]) {
+private func applyVlcHttpOptions(to media: VLCMedia, headers: [String: String], softDecode: Bool = false) {
     let lowerMap = Dictionary(
         headers.map { ($0.key.lowercased(), $0.value) },
         uniquingKeysWith: { _, latest in latest }
@@ -20,7 +20,15 @@ private func applyVlcHttpOptions(to media: VLCMedia, headers: [String: String]) 
     media.addOption(":network-caching=8000")
     media.addOption(":file-caching=5000")
     media.addOption(":live-caching=3000")
-    media.addOption(":avcodec-hw=any")
+    if let auth = lowerMap["authorization"], auth.lowercased().hasPrefix("basic "),
+       let decoded = Data(base64Encoded: String(auth.dropFirst(6))),
+       let pair = String(data: decoded, encoding: .utf8),
+       let colon = pair.firstIndex(of: ":") {
+        media.addOption(":http-user=\(String(pair[..<colon]))")
+        media.addOption(":http-pwd=\(String(pair[pair.index(after: colon)...]))")
+    }
+    // Smart decode: hardware first, software on retry (remembered per channel).
+    media.addOption(softDecode ? ":avcodec-hw=none" : ":avcodec-hw=any")
 }
 
 #if os(iOS) || os(tvOS)
@@ -29,6 +37,7 @@ import UIKit
 public struct VLCVideoSurfaceView: UIViewRepresentable {
     public let url: URL
     public let httpHeaders: [String: String]
+    public var softDecode: Bool = false
     @Binding public var isPlaying: Bool
     public var onError: ((String) -> Void)?
     public var onBufferingChange: ((Bool) -> Void)?
@@ -36,12 +45,14 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
     public init(
         url: URL,
         httpHeaders: [String: String] = [:],
+        softDecode: Bool = false,
         isPlaying: Binding<Bool> = .constant(true),
         onError: ((String) -> Void)? = nil,
         onBufferingChange: ((Bool) -> Void)? = nil
     ) {
         self.url = url
         self.httpHeaders = httpHeaders
+        self.softDecode = softDecode
         self._isPlaying = isPlaying
         self.onError = onError
         self.onBufferingChange = onBufferingChange
@@ -58,14 +69,14 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
         player.drawable = view
         player.delegate = context.coordinator
         context.coordinator.player = player
-        context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        context.coordinator.load(url: url, headers: httpHeaders, softDecode: softDecode, autoPlay: isPlaying)
         return view
     }
 
     public func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.parent = self
-        if context.coordinator.currentURL != url {
-            context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        if context.coordinator.currentURL != url || context.coordinator.currentSoftDecode != softDecode {
+            context.coordinator.load(url: url, headers: httpHeaders, softDecode: softDecode, autoPlay: isPlaying)
         } else if isPlaying && context.coordinator.player?.isPlaying == false {
             context.coordinator.player?.play()
         } else if !isPlaying && context.coordinator.player?.isPlaying == true {
@@ -83,21 +94,23 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
         var parent: VLCVideoSurfaceView
         var player: VLCMediaPlayer?
         var currentURL: URL?
+        var currentSoftDecode: Bool = false
 
         init(_ parent: VLCVideoSurfaceView) {
             self.parent = parent
         }
 
-        func load(url: URL, headers: [String: String], autoPlay: Bool) {
+        func load(url: URL, headers: [String: String], softDecode: Bool = false, autoPlay: Bool) {
             currentURL = url
+            currentSoftDecode = softDecode
             guard let media = VLCMedia(url: url) else {
                 DispatchQueue.main.async {
                     self.parent.onBufferingChange?(false)
-                    self.parent.onError?("Invalid media URL for VLCKit")
+                    self.parent.onError?("播放地址无效，请切换线路重试。")
                 }
                 return
             }
-            applyVlcHttpOptions(to: media, headers: headers)
+            applyVlcHttpOptions(to: media, headers: headers, softDecode: softDecode)
             DispatchQueue.main.async {
                 self.parent.onBufferingChange?(true)
             }
@@ -116,7 +129,7 @@ public struct VLCVideoSurfaceView: UIViewRepresentable {
                     self.parent.onBufferingChange?(false)
                 case .error:
                     self.parent.onBufferingChange?(false)
-                    self.parent.onError?("VLCKit playback error")
+                    self.parent.onError?("播放失败，请稍后重试或切换线路。")
                 @unknown default:
                     break
                 }
@@ -131,6 +144,7 @@ import AppKit
 public struct VLCVideoSurfaceView: NSViewRepresentable {
     public let url: URL
     public let httpHeaders: [String: String]
+    public var softDecode: Bool = false
     @Binding public var isPlaying: Bool
     public var onError: ((String) -> Void)?
     public var onBufferingChange: ((Bool) -> Void)?
@@ -138,12 +152,14 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
     public init(
         url: URL,
         httpHeaders: [String: String] = [:],
+        softDecode: Bool = false,
         isPlaying: Binding<Bool> = .constant(true),
         onError: ((String) -> Void)? = nil,
         onBufferingChange: ((Bool) -> Void)? = nil
     ) {
         self.url = url
         self.httpHeaders = httpHeaders
+        self.softDecode = softDecode
         self._isPlaying = isPlaying
         self.onError = onError
         self.onBufferingChange = onBufferingChange
@@ -161,14 +177,14 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
         player.drawable = view
         player.delegate = context.coordinator
         context.coordinator.player = player
-        context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        context.coordinator.load(url: url, headers: httpHeaders, softDecode: softDecode, autoPlay: isPlaying)
         return view
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.parent = self
-        if context.coordinator.currentURL != url {
-            context.coordinator.load(url: url, headers: httpHeaders, autoPlay: isPlaying)
+        if context.coordinator.currentURL != url || context.coordinator.currentSoftDecode != softDecode {
+            context.coordinator.load(url: url, headers: httpHeaders, softDecode: softDecode, autoPlay: isPlaying)
         } else if isPlaying && context.coordinator.player?.isPlaying == false {
             context.coordinator.player?.play()
         } else if !isPlaying && context.coordinator.player?.isPlaying == true {
@@ -186,21 +202,23 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
         var parent: VLCVideoSurfaceView
         var player: VLCMediaPlayer?
         var currentURL: URL?
+        var currentSoftDecode: Bool = false
 
         init(_ parent: VLCVideoSurfaceView) {
             self.parent = parent
         }
 
-        func load(url: URL, headers: [String: String], autoPlay: Bool) {
+        func load(url: URL, headers: [String: String], softDecode: Bool = false, autoPlay: Bool) {
             currentURL = url
+            currentSoftDecode = softDecode
             guard let media = VLCMedia(url: url) else {
                 DispatchQueue.main.async {
                     self.parent.onBufferingChange?(false)
-                    self.parent.onError?("Invalid media URL for VLCKit")
+                    self.parent.onError?("播放地址无效，请切换线路重试。")
                 }
                 return
             }
-            applyVlcHttpOptions(to: media, headers: headers)
+            applyVlcHttpOptions(to: media, headers: headers, softDecode: softDecode)
             DispatchQueue.main.async {
                 self.parent.onBufferingChange?(true)
             }
@@ -219,7 +237,7 @@ public struct VLCVideoSurfaceView: NSViewRepresentable {
                     self.parent.onBufferingChange?(false)
                 case .error:
                     self.parent.onBufferingChange?(false)
-                    self.parent.onError?("VLCKit playback error")
+                    self.parent.onError?("播放失败，请稍后重试或切换线路。")
                 @unknown default:
                     break
                 }

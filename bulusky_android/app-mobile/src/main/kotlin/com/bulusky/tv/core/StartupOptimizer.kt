@@ -8,7 +8,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Bulusky TV 极致秒开调度器：
+ * Bulusky 极致秒开调度器：
  * - Stage 0 (onCreate): 仅保留首帧 UI 框架，禁止 IO / 网络 / ServerSocket
  * - Stage 1 (First Frame Rendered): 异步加载本地缓存并恢复上次页面
  * - Stage 2 (Idle + 800ms~1500ms): 后台线程预加载播放器核心、局域网服务与网络增量更新

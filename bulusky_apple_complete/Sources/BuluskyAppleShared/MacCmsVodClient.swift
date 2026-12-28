@@ -13,7 +13,7 @@ public enum VodClientError: LocalizedError {
         switch self {
         case .invalidUrl: return "点播接口地址无效"
         case .unsafeScheme: return "仅支持不含内嵌账号密码的 HTTP/HTTPS 地址"
-        case .httpError(let code): return "点播接口请求失败（HTTP \(code)）"
+        case .httpError: return "点播接口请求失败，请稍后重试"
         case .emptyResponse: return "点播接口返回空内容"
         case .invalidJson: return "点播接口返回的 JSON 无法解析"
         case .detailNotFound: return "未找到该影片的详情与选集"
@@ -412,7 +412,7 @@ public final class VodSourceStore: ObservableObject {
         do {
             _ = try MacCmsVodClient.validateEndpoint(trimmedUrl)
         } catch {
-            return (false, error.localizedDescription)
+            return (false, BuluskyChineseError.message(for: error))
         }
         let item = VodSourceConfig(
             id: "custom-\(UUID().uuidString.prefix(8))",
@@ -478,7 +478,7 @@ public final class VodSourceStore: ObservableObject {
             lastStatusMessage = msg
             return (true, msg)
         } catch {
-            let msg = "清单导入失败：\(error.localizedDescription)"
+            let msg = "清单导入失败，请检查清单内容后重试。"
             lastStatusMessage = msg
             return (false, msg)
         }

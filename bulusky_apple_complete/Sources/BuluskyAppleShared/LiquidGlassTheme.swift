@@ -1,52 +1,80 @@
 import SwiftUI
 
+// MARK: - Glass mode environment (liquid glass / solid / follow system)
+
+private struct BuluskyGlassModeKey: EnvironmentKey {
+    static let defaultValue: BuluskyGlassMode = .liquidGlass
+}
+
+public extension EnvironmentValues {
+    var buluskyGlassMode: BuluskyGlassMode {
+        get { self[BuluskyGlassModeKey.self] }
+        set { self[BuluskyGlassModeKey.self] = newValue }
+    }
+}
+
+public extension View {
+    func buluskyGlassMode(_ mode: BuluskyGlassMode) -> some View {
+        environment(\.buluskyGlassMode, mode)
+    }
+}
+
+/// One continuous whole-screen background: no panel segmentation, no dividers.
 public struct BuluskyAmbientBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public init() {}
+
     public var body: some View {
         ZStack {
-            Color(red: 0.04, green: 0.05, blue: 0.08).ignoresSafeArea()
+            BuluskyTheme.surface.ignoresSafeArea()
             RadialGradient(
-                colors: [Color.cyan.opacity(0.16), Color.clear],
+                colors: [Color.cyan.opacity(colorScheme == .dark ? 0.16 : 0.10), Color.clear],
                 center: .topLeading,
                 startRadius: 20,
-                endRadius: 520
+                endRadius: 560
             ).ignoresSafeArea()
             RadialGradient(
-                colors: [Color.indigo.opacity(0.18), Color.clear],
+                colors: [Color.indigo.opacity(colorScheme == .dark ? 0.18 : 0.10), Color.clear],
                 center: .bottomTrailing,
                 startRadius: 20,
-                endRadius: 540
+                endRadius: 580
             ).ignoresSafeArea()
         }
     }
 }
 
+/// Frameless native Liquid Glass (glassEffect on OS 26), real material blur on
+/// earlier systems, solid fill in solid mode or when Reduce Transparency is on.
 public struct BuluskyGlassCardModifier: ViewModifier {
     var cornerRadius: CGFloat
+    var interactive: Bool = false
 
-    public init(cornerRadius: CGFloat) {
+    @Environment(\.buluskyGlassMode) private var glassMode
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    public init(cornerRadius: CGFloat, interactive: Bool = false) {
         self.cornerRadius = cornerRadius
+        self.interactive = interactive
+    }
+
+    private var useSolid: Bool {
+        if reduceTransparency { return true }
+        return glassMode == .solid
     }
 
     public func body(content: Content) -> some View {
-        if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
-            content
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if useSolid {
+            content.background(BuluskyTheme.card, in: shape)
+        } else if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
+            if interactive {
+                content.glassEffect(.regular.interactive(), in: shape)
+            } else {
+                content.glassEffect(.regular, in: shape)
+            }
         } else {
-            content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.32), Color.white.opacity(0.06)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 6)
+            content.background(.ultraThinMaterial, in: shape)
         }
     }
 }
@@ -61,15 +89,7 @@ public struct BuluskyNativeGlassModifier: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
-            if interactive {
-                content.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            } else {
-                content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            }
-        } else {
-            content.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        }
+        content.modifier(BuluskyGlassCardModifier(cornerRadius: cornerRadius, interactive: interactive))
     }
 }
 

@@ -9,6 +9,10 @@ namespace Bulusky.Linux;
 /// </summary>
 public static class ChannelLogic
 {
+    /// <summary>Fixed live categories (final spec, same on every platform).</summary>
+    public static readonly string[] FixedCategories =
+        { "全部", "国家", "语言", "电影", "体育", "新闻", "少儿", "时尚旅游" };
+
     public static bool CategoryMatches(Channel ch, string category, IReadOnlyCollection<string> favorites)
     {
         if (category == "全部") return true;

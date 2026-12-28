@@ -6,7 +6,7 @@ import UIKit
 import AppKit
 #endif
 
-public enum BuluskyThemeMode: String, CaseIterable, Identifiable {
+public enum BuluskyThemeMode: String, CaseIterable, Identifiable, Codable {
     case followSystem = "follow_system"
     case dark = "dark"
     case light = "light"

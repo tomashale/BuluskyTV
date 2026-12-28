@@ -105,7 +105,7 @@ private struct BuluskyManagedAVSurface: View {
                     onBufferingChange(false)
                 case .failed:
                     onBufferingChange(false)
-                    onError(observed.error?.localizedDescription ?? "AVPlayer 播放失败")
+                    onError("播放失败，请稍后重试或切换线路。")
                 case .unknown:
                     onBufferingChange(true)
                 @unknown default:
@@ -122,6 +122,10 @@ private struct BuluskyManagedAVSurface: View {
 
 struct BuluskyPlayerSurface: View {
     @ObservedObject var state: BuluskyAppState
+    /// Increment to toggle play/pause from a remote / keyboard (tvOS, macOS).
+    var playPauseNonce: Int = 0
+    /// Increment to reveal the HUD from a remote / keyboard.
+    var revealHudNonce: Int = 0
 
     @State private var isPlaying: Bool = true
     @State private var showHUD: Bool = true
@@ -129,6 +133,8 @@ struct BuluskyPlayerSurface: View {
     @State private var playbackError: String?
     @State private var reloadNonce: Int = 0
     @State private var engineOverride: BuluskyEngineOverride = .auto
+    @State private var softDecode: Bool = false
+    @State private var softRetried: Bool = false
     @State private var hideTask: Task<Void, Never>?
 
     var body: some View {
@@ -172,6 +178,17 @@ struct BuluskyPlayerSurface: View {
             playbackError = nil
             isPlaying = true
             isBuffering = state.selectedChannel != nil
+            softRetried = false
+            if let channel = state.selectedChannel {
+                softDecode = state.prefersSoftDecode(channel)
+            }
+            revealHUDTemporarily()
+        }
+        .onChange(of: playPauseNonce) { _ in
+            isPlaying.toggle()
+            revealHUDTemporarily()
+        }
+        .onChange(of: revealHudNonce) { _ in
             revealHUDTemporarily()
         }
         .onAppear {
@@ -194,13 +211,16 @@ struct BuluskyPlayerSurface: View {
             VLCVideoSurfaceView(
                 url: url,
                 httpHeaders: channel.httpHeaders,
+                softDecode: softDecode,
                 isPlaying: $isPlaying,
                 onError: { msg in
-                    playbackError = msg
-                    showHUD = true
+                    handlePlaybackError(msg, channel: channel, route: route)
                 },
                 onBufferingChange: { buffering in
                     isBuffering = buffering
+                    if !buffering && playbackError == nil && isPlaying {
+                        state.recordPlaybackSuccess(channel)
+                    }
                 }
             )
             .id(playerID)
@@ -210,11 +230,13 @@ struct BuluskyPlayerSurface: View {
                 headers: channel.httpHeaders,
                 isPlaying: $isPlaying,
                 onError: { msg in
-                    playbackError = msg
-                    showHUD = true
+                    handlePlaybackError(msg, channel: channel, route: route)
                 },
                 onBufferingChange: { buffering in
                     isBuffering = buffering
+                    if !buffering && playbackError == nil && isPlaying {
+                        state.recordPlaybackSuccess(channel)
+                    }
                 }
             )
             .id(playerID)
@@ -225,8 +247,7 @@ struct BuluskyPlayerSurface: View {
             headers: channel.httpHeaders,
             isPlaying: $isPlaying,
             onError: { msg in
-                playbackError = msg
-                showHUD = true
+                handlePlaybackError(msg, channel: channel, route: route)
             },
             onBufferingChange: { buffering in
                 isBuffering = buffering
@@ -289,6 +310,24 @@ struct BuluskyPlayerSurface: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+
+                if let channel = state.selectedChannel,
+                   let group = state.group(for: channel), group.lines.count > 1 {
+                    Button {
+                        if let idx = group.lines.firstIndex(where: { $0.id == channel.id }) {
+                            state.playChannel(group.lines[(idx + 1) % group.lines.count])
+                        }
+                    } label: {
+                        Text("切换线路")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.2))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 #if canImport(VLCKit)
                 if currentRoute == .avPlayerNative {
@@ -386,6 +425,23 @@ struct BuluskyPlayerSurface: View {
 
                 Spacer()
 
+                if let group = state.group(for: channel), group.lines.count > 1 {
+                    Menu {
+                        ForEach(Array(group.lines.enumerated()), id: \.element.id) { index, line in
+                            Button("线路 \(index + 1)") { state.playChannel(line) }
+                        }
+                    } label: {
+                        Label("换线", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.16))
+                            .clipShape(Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                }
+
                 Menu {
                     ForEach(BuluskyEngineOverride.allCases) { option in
                         Button {
@@ -424,6 +480,28 @@ struct BuluskyPlayerSurface: View {
                 )
             )
         }
+    }
+
+    /// Smart decode: hardware first; on failure retry once with software
+    /// decoding (remembered per channel), then record the dead route.
+    private func handlePlaybackError(_ rawMessage: String, channel: Channel, route: BuluskyAppleEngineRoute) {
+        if !softRetried {
+            softRetried = true
+            softDecode = true
+            state.rememberSoftDecode(channel)
+            #if canImport(VLCKit)
+            if route == .avPlayerNative {
+                engineOverride = .vlcKit
+            }
+            #endif
+            playbackError = nil
+            isBuffering = true
+            reloadNonce += 1
+            return
+        }
+        state.recordPlaybackFailure(channel)
+        playbackError = BuluskyChineseError.message(forRaw: rawMessage)
+        showHUD = true
     }
 
     private func retryPlayback() {

@@ -1,7 +1,7 @@
 package com.bulusky.tv.core
 
 /**
- * Bulusky TV 商业级统一设计规范（参考网易爆米花深色影院级视觉体系）
+ * Bulusky 商业级统一设计规范（参考网易爆米花深色影院级视觉体系）
  * 统一全局色彩、圆角、间距、字号与轻量动效时长。
  */
 object BuluskyDesignTokens {

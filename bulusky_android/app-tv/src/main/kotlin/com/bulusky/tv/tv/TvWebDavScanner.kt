@@ -1,0 +1,456 @@
+﻿package com.bulusky.tv.tv
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import android.util.LruCache
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.w3c.dom.Element
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
+import java.security.MessageDigest
+import javax.net.ssl.SSLSocketFactory
+import javax.xml.parsers.DocumentBuilderFactory
+
+data class TvWebDavConfig(
+    val serverUrl: String = "",
+    val path: String = "/dav",
+    val username: String = "",
+    val password: String = ""
+) {
+    fun buildRootUrl(): String {
+        var addr = serverUrl.trim()
+        if (addr.isEmpty()) return ""
+        if (!addr.startsWith("http://", true) && !addr.startsWith("https://", true)) {
+            addr = "http://$addr"
+        }
+        val uri = runCatching { URI(addr) }.getOrNull()
+        val p = path.trim().ifEmpty { "/dav" }.let { if (it.startsWith("/")) it else "/$it" }
+        val finalUrl = if (uri != null && (uri.path.isNullOrEmpty() || uri.path == "/")) {
+            addr.trimEnd('/') + p
+        } else {
+            addr
+        }
+        return if (finalUrl.endsWith("/")) finalUrl else "$finalUrl/"
+    }
+
+    fun buildPlayableUrl(rawUrl: String): String {
+        if (username.isBlank()) return rawUrl
+        return try {
+            val uri = URI(rawUrl)
+            val userInfo = "$username:$password"
+            URI(uri.scheme, userInfo, uri.host, uri.port, uri.path, uri.query, uri.fragment).toASCIIString()
+        } catch (_: Exception) {
+            rawUrl
+        }
+    }
+}
+
+object TvWebDavScanner {
+    private const val PREF_NAME = "bulusky_tv_webdav_prefs"
+    private val videoExtRegex = Regex("\\.(mp4|mkv|avi|mov|ts|m2ts|flv|wmv|webm|rmvb|iso)$", RegexOption.IGNORE_CASE)
+    private val imageExtRegex = Regex("\\.(jpg|jpeg|png|webp)$", RegexOption.IGNORE_CASE)
+    private val yearRegex = Regex("\\b(19\\d{2}|20[0-2]\\d)\\b")
+    private val seasonEpRegex = Regex("(?:S(\\d{1,2})E(\\d{1,3})|第(\\d{1,3})[集话期]|EP?(\\d{1,3})\\b)", RegexOption.IGNORE_CASE)
+
+    private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    fun loadConfig(context: Context): TvWebDavConfig {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return runCatching { TvWebDavConfig(
+            serverUrl = sp.getString("server_url", "") ?: "",
+            path = sp.getString("path", "/dav") ?: "/dav",
+            username = sp.getString("username", "") ?: "",
+            password = sp.getString("password", "") ?: ""
+        ) }.getOrDefault(TvWebDavConfig("", "/dav", "", ""))
+    }
+
+    fun saveConfig(context: Context, cfg: TvWebDavConfig) {
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val editor = sp.edit()
+        // 保存前备份上一版，升级/误改可恢复
+        listOf("server_url", "path", "username", "password").forEach { k ->
+            sp.getString(k, null)?.let { editor.putString(k + "_backup", it) }
+        }
+        editor
+            .putString("server_url", cfg.serverUrl.trim())
+            .putString("path", cfg.path.trim().ifEmpty { "/dav" })
+            .putString("username", cfg.username.trim())
+            .putString("password", cfg.password)
+            .commit()
+    }
+
+    suspend fun testConnection(cfg: TvWebDavConfig): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val root = cfg.buildRootUrl()
+        if (root.isBlank()) return@withContext false to "请输入服务器地址"
+        try {
+            val (code, _) = sendPropfind(root, cfg.username, cfg.password, depth = "0")
+            when {
+                code in 200..299 -> true to "WebDAV 连通成功"
+                code == 401 -> false to "鉴权失败，请检查账号密码"
+                else -> false to "服务器响应异常，请检查地址与路径"
+            }
+        } catch (e: Exception) {
+            false to "连接失败，请检查网络与地址"
+        }
+    }
+
+    suspend fun scanRecursive(
+        cfg: TvWebDavConfig,
+        maxDepth: Int = 3,
+        maxVideos: Int = 300
+    ): Pair<List<TvMediaItem>, String?> = withContext(Dispatchers.IO) {
+        val rootUrl = cfg.buildRootUrl()
+        if (rootUrl.isBlank()) return@withContext emptyList<TvMediaItem>() to "尚未配置 WebDAV 地址"
+
+        val queue = ArrayDeque<Pair<String, Int>>()
+        val visited = HashSet<String>()
+        queue.add(rootUrl to 0)
+        visited.add(rootUrl.lowercase())
+
+        val folderVideos = LinkedHashMap<String, MutableList<RawDavFile>>()
+        val folderPosters = HashMap<String, String>()
+        var totalVideos = 0
+        var firstError: String? = null
+
+        while (queue.isNotEmpty() && totalVideos < maxVideos) {
+            val (currentUrl, depth) = queue.removeFirst()
+            val (code, body) = try {
+                sendPropfind(currentUrl, cfg.username, cfg.password, depth = "1")
+            } catch (e: Exception) {
+                if (depth == 0) firstError = "连接失败，请检查网络与地址"
+                continue
+            }
+
+            if (code == 401) {
+                if (depth == 0) return@withContext emptyList<TvMediaItem>() to "读取目录失败，鉴权未通过，请检查账号密码"
+                continue
+            }
+            if (code !in 200..299 || body.isBlank()) {
+                if (depth == 0) firstError = "读取目录失败，请检查地址与路径"
+                continue
+            }
+
+            val entries = parseDavXml(currentUrl, body)
+            for (entry in entries) {
+                if (entry.isDir) {
+                    if (depth < maxDepth) {
+                        val nextUrl = if (entry.fullUrl.endsWith("/")) entry.fullUrl else "${entry.fullUrl}/"
+                        if (visited.add(nextUrl.lowercase())) {
+                            queue.add(nextUrl to (depth + 1))
+                        }
+                    }
+                } else if (imageExtRegex.containsMatchIn(entry.name)) {
+                    val lower = entry.name.lowercase()
+                    if (!folderPosters.containsKey(currentUrl) ||
+                        lower.contains("poster") || lower.contains("cover") || lower.contains("folder")
+                    ) {
+                        folderPosters[currentUrl] = entry.fullUrl
+                    }
+                } else if (videoExtRegex.containsMatchIn(entry.name)) {
+                    folderVideos.getOrPut(currentUrl) { mutableListOf() }.add(entry)
+                    totalVideos++
+                    if (totalVideos >= maxVideos) break
+                }
+            }
+        }
+
+        val items = buildCatalog(cfg, folderVideos, folderPosters)
+        items to firstError
+    }
+
+    suspend fun loadPosterBitmap(context: Context, posterUrl: String, cfg: TvWebDavConfig): Bitmap? = withContext(Dispatchers.IO) {
+        if (posterUrl.isBlank()) return@withContext null
+        memoryCache.get(posterUrl)?.let { return@withContext it }
+
+        val cacheDir = File(context.cacheDir, "bulusky_posters").apply { mkdirs() }
+        val file = File(cacheDir, sha256Short(posterUrl) + ".img")
+
+        val bytes: ByteArray? = if (file.exists() && file.length() > 0) {
+            runCatching { file.readBytes() }.getOrNull()
+        } else {
+            runCatching {
+                val conn = (URL(posterUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    instanceFollowRedirects = true
+                    if (cfg.username.isNotBlank()) {
+                        val token = Base64.encodeToString("${cfg.username}:${cfg.password}".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                        setRequestProperty("Authorization", "Basic $token")
+                    }
+                }
+                try {
+                    if (conn.responseCode in 200..299) {
+                        conn.inputStream.readBytes().also { data ->
+                            if (data.isNotEmpty()) file.writeBytes(data)
+                        }
+                    } else null
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+        }
+
+        if (bytes == null || bytes.isEmpty()) return@withContext null
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 420 || bounds.outHeight / sample > 630) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        if (bmp != null) memoryCache.put(posterUrl, bmp)
+        bmp
+    }
+
+    private data class RawDavFile(
+        val name: String,
+        val fullUrl: String,
+        val isDir: Boolean,
+        val updatedAt: Long
+    )
+
+    private fun sendPropfind(targetUrl: String, user: String, pass: String, depth: String, redirectsLeft: Int = 3): Pair<Int, String> {
+        val uri = URI(targetUrl)
+        val isHttps = uri.scheme.equals("https", true)
+        val host = uri.host ?: throw IllegalArgumentException("无效地址")
+        val port = if (uri.port > 0) uri.port else if (isHttps) 443 else 80
+        val rawPath = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
+
+        val socket: Socket = if (isHttps) {
+            SSLSocketFactory.getDefault().createSocket()
+        } else {
+            Socket()
+        }
+        socket.connect(InetSocketAddress(host, port), 8000)
+        socket.soTimeout = 10000
+
+        socket.use { sock ->
+            val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) host else "$host:$port"
+            val req = StringBuilder()
+                .append("PROPFIND ").append(rawPath).append(" HTTP/1.1\r\n")
+                .append("Host: ").append(hostHeader).append("\r\n")
+                .append("User-Agent: BuluskyTV-AndroidTV/1.0\r\n")
+                .append("Depth: ").append(depth).append("\r\n")
+                .append("Connection: close\r\n")
+            if (user.isNotBlank()) {
+                val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                req.append("Authorization: Basic ").append(token).append("\r\n")
+            }
+            req.append("Content-Length: 0\r\n\r\n")
+
+            val out = sock.getOutputStream()
+            out.write(req.toString().toByteArray(Charsets.UTF_8))
+            out.flush()
+
+            val raw = sock.getInputStream().readBytes()
+            val sep = findHeaderEnd(raw)
+            if (sep < 0) return 0 to ""
+
+            val headerText = String(raw, 0, sep, Charsets.ISO_8859_1)
+            val lines = headerText.split("\r\n")
+            val statusCode = lines.firstOrNull()?.split(" ")?.getOrNull(1)?.toIntOrNull() ?: 0
+            val headers = HashMap<String, String>()
+            for (i in 1 until lines.size) {
+                val idx = lines[i].indexOf(':')
+                if (idx > 0) {
+                    headers[lines[i].substring(0, idx).trim().lowercase()] = lines[i].substring(idx + 1).trim()
+                }
+            }
+
+            if (statusCode in listOf(301, 302, 307, 308) && redirectsLeft > 0) {
+                val loc = headers["location"]
+                if (!loc.isNullOrBlank()) {
+                    val next = uri.resolve(loc).toASCIIString()
+                    return sendPropfind(next, user, pass, depth, redirectsLeft - 1)
+                }
+            }
+
+            val bodyStart = sep + 4
+            val bodyBytes = if (bodyStart < raw.size) raw.copyOfRange(bodyStart, raw.size) else ByteArray(0)
+            val decoded = if (headers["transfer-encoding"]?.contains("chunked", true) == true) {
+                decodeChunked(bodyBytes)
+            } else {
+                bodyBytes
+            }
+            return statusCode to String(decoded, Charsets.UTF_8)
+        }
+    }
+
+    private fun findHeaderEnd(bytes: ByteArray): Int {
+        for (i in 0 until bytes.size - 3) {
+            if (bytes[i] == 13.toByte() && bytes[i + 1] == 10.toByte() &&
+                bytes[i + 2] == 13.toByte() && bytes[i + 3] == 10.toByte()
+            ) return i
+        }
+        return -1
+    }
+
+    private fun decodeChunked(input: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var pos = 0
+        while (pos < input.size) {
+            var lineEnd = pos
+            while (lineEnd < input.size - 1 && !(input[lineEnd] == 13.toByte() && input[lineEnd + 1] == 10.toByte())) {
+                lineEnd++
+            }
+            if (lineEnd >= input.size - 1) break
+            val sizeHex = String(input, pos, lineEnd - pos, Charsets.US_ASCII).trim().substringBefore(';')
+            val chunkSize = sizeHex.toIntOrNull(16) ?: break
+            pos = lineEnd + 2
+            if (chunkSize <= 0 || pos + chunkSize > input.size) break
+            out.write(input, pos, chunkSize)
+            pos += chunkSize + 2
+        }
+        return out.toByteArray()
+    }
+
+    private fun parseDavXml(dirUrl: String, xml: String): List<RawDavFile> {
+        val list = mutableListOf<RawDavFile>()
+        try {
+            val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            val doc = factory.newDocumentBuilder().parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+            val baseUri = URI(if (dirUrl.endsWith("/")) dirUrl else "$dirUrl/")
+            val responses = doc.getElementsByTagNameNS("*", "response")
+
+            for (i in 0 until responses.length) {
+                val el = responses.item(i) as? Element ?: continue
+                val href = el.getElementsByTagNameNS("*", "href").item(0)?.textContent?.trim() ?: continue
+                if (href.isBlank()) continue
+
+                val fullUri = runCatching { baseUri.resolve(href) }.getOrNull() ?: continue
+                if (fullUri.path.trimEnd('/').equals(baseUri.path.trimEnd('/'), true)) continue
+
+                val isDir = el.getElementsByTagNameNS("*", "collection").length > 0 || href.endsWith("/")
+                val rawName = fullUri.rawPath.trimEnd('/').substringAfterLast('/')
+                val name = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+                if (name.isBlank() || name.startsWith(".")) continue
+
+                list.add(RawDavFile(name, fullUri.toASCIIString(), isDir, System.currentTimeMillis() - i * 1000L))
+            }
+        } catch (_: Exception) {
+        }
+        return list
+    }
+
+    private fun buildCatalog(
+        cfg: TvWebDavConfig,
+        folderVideos: Map<String, List<RawDavFile>>,
+        folderPosters: Map<String, String>
+    ): List<TvMediaItem> {
+        val result = mutableListOf<TvMediaItem>()
+        for ((dirUrl, rawList) in folderVideos) {
+            val videos = rawList.sortedBy { it.name.lowercase() }
+            val poster = folderPosters[dirUrl] ?: ""
+            val segs = runCatching { URI(dirUrl).rawPath }.getOrDefault("")
+                .trim('/').split('/').filter { it.isNotBlank() }
+                .map { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            val folderTitle = segs.lastOrNull() ?: "影视资源"
+            val pathText = segs.joinToString("/")
+
+            val looksLikeSeries = videos.size >= 2 && videos.any { seasonEpRegex.containsMatchIn(it.name) }
+            if (looksLikeSeries) {
+                val year = extractYear(folderTitle) ?: extractYear(videos.first().name) ?: ""
+                result.add(
+                    TvMediaItem(
+                        id = dirUrl,
+                        title = cleanTitle(folderTitle),
+                        category = inferCategory(pathText, true),
+                        genre = inferGenre(pathText),
+                        region = inferRegion(pathText),
+                        year = year,
+                        rating = "",
+                        subText = "共 ${videos.size} 集",
+                        posterUrl = poster,
+                        playUrl = cfg.buildPlayableUrl(videos.first().fullUrl),
+                        updatedAt = videos.maxOf { it.updatedAt }
+                    )
+                )
+            } else {
+                for (v in videos) {
+                    val baseName = v.name.substringBeforeLast('.')
+                    val year = extractYear(baseName) ?: extractYear(folderTitle) ?: ""
+                    val quality = inferQuality(baseName)
+                    result.add(
+                        TvMediaItem(
+                            id = v.fullUrl,
+                            title = cleanTitle(baseName),
+                            category = inferCategory("$pathText/$baseName", seasonEpRegex.containsMatchIn(baseName)),
+                            genre = inferGenre("$pathText/$baseName"),
+                            region = inferRegion("$pathText/$baseName"),
+                            year = year,
+                            rating = "",
+                            subText = listOf(year, quality).filter { it.isNotBlank() }.joinToString(" · "),
+                            posterUrl = poster,
+                            playUrl = cfg.buildPlayableUrl(v.fullUrl),
+                            updatedAt = v.updatedAt
+                        )
+                    )
+                }
+            }
+        }
+        return result.sortedByDescending { it.updatedAt }
+    }
+
+    private fun cleanTitle(raw: String): String {
+        var s = raw.replace(Regex("\\.(mp4|mkv|avi|mov|ts|m2ts|flv|wmv)$", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("(2160p|1080p|720p|4K|HDR|HEVC|x265|x264|REMUX|WEB-DL|BluRay|国语|中字|双语).*$", RegexOption.IGNORE_CASE), "")
+        s = s.replace('.', ' ').replace('_', ' ').trim(' ', '-', '[', ']')
+        return s.ifBlank { raw }
+    }
+
+    private fun extractYear(t: String): String? = yearRegex.find(t)?.groupValues?.getOrNull(1)
+
+    private fun inferQuality(name: String): String = when {
+        Regex("2160p|4K|UHD", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "4K"
+        Regex("1080p|REMUX|BluRay", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "1080P"
+        else -> "未知"
+    }
+
+    private fun inferCategory(t: String, isSeries: Boolean): String = when {
+        Regex("动漫|动画|番剧|Anime", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "动漫"
+        Regex("综艺|真人秀", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "综艺"
+        Regex("纪录片|BBC|探索", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "纪录片"
+        Regex("演唱会|音乐会|Live", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "演唱会"
+        isSeries || Regex("剧集|电视剧|连续剧|国剧|美剧|韩剧|日剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "电视剧"
+        else -> "未知"
+    }
+
+    private fun inferGenre(t: String): String = when {
+        Regex("科幻|Sci-Fi", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "科幻"
+        Regex("喜剧|搞笑|哈哈", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "喜剧"
+        Regex("动作|武侠|功夫", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "动作"
+        Regex("悬疑|犯罪|推理", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "悬疑"
+        Regex("爱情|浪漫", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "爱情"
+        Regex("动画|动漫|番剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "动画"
+        Regex("战争", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "战争"
+        else -> "未知"
+    }
+
+    private fun inferRegion(t: String): String = when {
+        Regex("香港|港剧|TVB", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "中国香港"
+        Regex("台湾|台剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "中国台湾"
+        Regex("日本|日剧|日漫", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "日本"
+        Regex("韩国|韩剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "韩国"
+        Regex("美国|欧美|美剧|好莱坞", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "欧美"
+        else -> "未知"
+    }
+
+    private fun sha256Short(s: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
+        return bytes.take(8).joinToString("") { "%02x".format(it) }
+    }
+}

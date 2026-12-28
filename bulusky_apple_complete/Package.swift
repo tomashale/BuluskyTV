@@ -5,7 +5,8 @@ let package = Package(
     name: "BuluskyTVApple",
     platforms: [
         .iOS(.v17),
-        .macOS(.v14)
+        .macOS(.v14),
+        .tvOS(.v17)
     ],
     products: [
         .library(name: "BuluskyCore", targets: ["BuluskyCore"]),

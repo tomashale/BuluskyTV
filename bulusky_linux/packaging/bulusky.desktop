@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Bulusky
+Comment=Local and network video / IPTV player
+Exec=/usr/lib/bulusky/Bulusky
+Icon=bulusky
+Terminal=false
+Categories=AudioVideo;Video;Player;
+StartupWMClass=Bulusky

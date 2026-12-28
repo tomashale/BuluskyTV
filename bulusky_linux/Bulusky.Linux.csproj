@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Bulusky</AssemblyName>
     <RootNamespace>Bulusky.Linux</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="11.2.3" />
@@ -14,7 +14,13 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.2.3" />
     <PackageReference Include="Avalonia.Fonts.Inter" Version="11.2.3" />
     <PackageReference Include="LibVLCSharp.Avalonia" Version="3.9.3" />
+    <!-- Same QR library/version as the Windows client; pure managed. -->
+    <PackageReference Include="QRCoder" Version="1.10.0" />
     <!-- Linux has no VideoLAN.LibVLC.* NuGet package; LibVLCSharp loads the
-         system libvlc at runtime (Ubuntu: sudo apt install vlc). -->
+         system libvlc at runtime (Ubuntu: sudo apt install vlc).
+         Do not add VideoLAN.LibVLC.Linux back: it does not exist. -->
+  </ItemGroup>
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\**" />
   </ItemGroup>
 </Project>

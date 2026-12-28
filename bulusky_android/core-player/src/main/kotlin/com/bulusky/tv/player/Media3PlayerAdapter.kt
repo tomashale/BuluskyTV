@@ -16,7 +16,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.bulusky.tv.core.Channel
 import com.bulusky.tv.core.DiagnosticsEngine
@@ -86,6 +89,36 @@ class Media3PlayerAdapter(
         .build()
 
     private var exoPlayer: ExoPlayer? = null
+    private var currentChannel: Channel? = null
+    private var softwareMode: Boolean = false
+    private var softRetryDoneForUrl: String? = null
+    private val decodePrefs by lazy { context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE) }
+    private fun channelKey(ch: Channel): String = ch.tvgId?.ifBlank { null } ?: ch.name
+    private fun renderersFactory(softPreferred: Boolean): DefaultRenderersFactory {
+        val factory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(
+                if (softPreferred) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+            )
+        if (softPreferred) {
+            factory.setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                val all = MediaCodecUtil.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+                val soft = all.filter {
+                    val n = it.name.lowercase()
+                    n.startsWith("c2.android.") || n.startsWith("omx.google.") || n.contains("ffmpeg")
+                }
+                if (soft.isNotEmpty()) soft + all.filter { it !in soft } else all
+            }
+        }
+        return factory
+    }
+    private fun rebuildPlayer(softPreferred: Boolean) {
+        exoPlayer?.release()
+        exoPlayer = null
+        softwareMode = softPreferred
+        getOrCreatePlayer()
+    }
     private var autoSkipIntroOutroEnabled: Boolean = false
     private var hdrPassthroughEnabled: Boolean = true
     private var onAutoSkipNextCallback: (() -> Unit)? = null
@@ -94,7 +127,7 @@ class Media3PlayerAdapter(
     var dolbyVisionMode: DolbyVisionMode = DolbyVisionMode.AUTO
 
     fun getOrCreatePlayer(): ExoPlayer {
-        return exoPlayer ?: ExoPlayer.Builder(context)
+        return exoPlayer ?: ExoPlayer.Builder(context, renderersFactory(softwareMode))
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(15_000, 60_000, 2_500, 5_000)
@@ -104,6 +137,24 @@ class Media3PlayerAdapter(
             .also { player ->
                 player.addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
+                        val decoderError = error.errorCode in listOf(
+                            PlaybackException.ERROR_CODE_DECODING_FAILED,
+                            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+                            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                        )
+                        val ch = currentChannel
+                        if (decoderError && ch != null && !softwareMode && softRetryDoneForUrl != ch.streamUrl) {
+                            softRetryDoneForUrl = ch.streamUrl
+                            decodePrefs.edit().putBoolean("soft_" + channelKey(ch), true).apply()
+                            onPlaybackError("硬解失败，正在切换软解重试")
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                rebuildPlayer(softPreferred = true)
+                                playChannel(ch)
+                            }
+                            return
+                        }
                         val httpStatus = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                         val (_, message) = DiagnosticsEngine.classifyHttpFailure(
                             httpStatus = httpStatus,
@@ -142,6 +193,9 @@ class Media3PlayerAdapter(
     }
 
     fun playChannel(channel: Channel) {
+        currentChannel = channel
+        val wantSoft = decodePrefs.getBoolean("soft_" + channelKey(channel), false)
+        if (wantSoft != softwareMode) rebuildPlayer(softPreferred = wantSoft)
         val player = getOrCreatePlayer()
         val nonSensitiveHeaders = channel.httpHeaders.filterKeys { it.lowercase() !in SENSITIVE_HEADERS }
         val userAgent = nonSensitiveHeaders.entries

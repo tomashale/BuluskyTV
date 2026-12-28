@@ -14,7 +14,7 @@ public struct SubscriptionRefreshState: Codable, Equatable, Identifiable {
         id: String = UUID().uuidString,
         name: String,
         url: String,
-        refreshIntervalHours: Int = 12,
+        refreshIntervalHours: Int = 6,
         lastUpdatedTs: TimeInterval = 0,
         etag: String? = nil,
         lastModified: String? = nil,
@@ -86,7 +86,7 @@ public enum SubscriptionAutoRefresh {
             }
             guard (200...299).contains(http.statusCode),
                   let content = String(data: data, encoding: .utf8), !content.isEmpty else {
-                return .failedKeepExisting(reason: "HTTP \(http.statusCode)，已保留旧列表。", state: state)
+                return .failedKeepExisting(reason: "订阅更新失败，已保留旧列表。", state: state)
             }
             next.lastUpdatedTs = Date().timeIntervalSince1970
             next.etag = http.value(forHTTPHeaderField: "ETag") ?? next.etag

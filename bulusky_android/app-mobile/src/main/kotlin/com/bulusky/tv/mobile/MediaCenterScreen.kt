@@ -1,123 +1,211 @@
 package com.bulusky.tv.mobile
 
-import com.bulusky.tv.mobile.i18n.BuluskyL10n
-import androidx.compose.ui.platform.LocalContext
-
-import com.bulusky.tv.mobile.ui.buluskyGlassCard
-
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.bulusky.tv.data.LibraryItem
-import com.bulusky.tv.data.LibrarySortMode
-import com.bulusky.tv.data.MediaLibraryHelper
+import androidx.compose.ui.unit.sp
+import com.bulusky.tv.mobile.ui.GlassState
+import com.bulusky.tv.mobile.ui.buluskyGlassSurface
+
+/** 真实海报：只加载挂载源/NFO 给出的海报地址，无海报时显示标题占位，不造假海报。 */
+@Composable
+fun PosterImage(entry: LibraryEntry, glass: GlassState, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var bitmap by remember(entry.posterUrl) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(entry.posterUrl) {
+        if (entry.posterUrl.isNotBlank()) {
+            bitmap = MobilePosterLoader.load(context, entry.posterUrl, entry.posterHeaders)
+        }
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (glass.dark) Color(0xFF1C2331) else Color(0xFFDCE3EE)),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = entry.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = entry.title,
+                color = glass.textSecondary,
+                fontSize = 13.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(8.dp)
+            )
+        }
+        if (entry.ratingText.isNotBlank()) {
+            Text(
+                text = entry.ratingText,
+                color = Color.White,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+                    .background(Color(0xAA000000), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
 
 @Composable
-fun MediaCenterScreen(
-    items: List<LibraryItem> = emptyList(),
-    onPlay: (LibraryItem) -> Unit = {},
-    onOpenSources: () -> Unit = {}
+fun LibraryPosterGrid(
+    items: List<LibraryEntry>,
+    columns: Int,
+    glass: GlassState,
+    selectedId: String?,
+    onSelect: (LibraryEntry) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var searchQuery by remember { mutableStateOf("") }
-    var sortMode by remember { mutableStateOf(LibrarySortMode.YEAR_DESC) }
-    var selectedCategory by remember { mutableStateOf("全部") }
-    var selectedYear by remember { mutableStateOf("全部") }
-
-    val categories = listOf("全部", BuluskyL10n.t(LocalContext.current, "movies"), "电视剧", "动漫", "综艺", "纪录片")
-    val years = listOf("全部", "2026", "2025", "2024", "2023")
-
-    val filtered = remember(items, searchQuery, sortMode, selectedYear) {
-        MediaLibraryHelper.filterAndSort(items, searchQuery, sortMode)
-            .filter { selectedYear == "全部" || it.year?.toString() == selectedYear }
-    }
-
-    Scaffold(
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(selected = selectedTab == 0, onClick = { selectedTab = 0 }, icon = {}, label = { Text(BuluskyL10n.t(LocalContext.current, "library")) })
-                NavigationBarItem(selected = selectedTab == 1, onClick = { selectedTab = 1; onOpenSources() }, icon = {}, label = { Text("资源库") })
-                NavigationBarItem(selected = selectedTab == 2, onClick = { selectedTab = 2 }, icon = {}, label = { Text("我的") })
+    val gridState = rememberLazyGridState()
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns.coerceAtLeast(2)),
+        state = gridState,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = modifier
+    ) {
+        items(items, key = { it.id }) { entry ->
+            Column(modifier = Modifier.clickable { onSelect(entry) }) {
+                PosterImage(
+                    entry = entry,
+                    glass = glass,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(2f / 3f)
+                        .then(
+                            if (entry.id == selectedId) {
+                                Modifier.background(glass.accent.copy(alpha = 0.25f), RoundedCornerShape(12.dp)).padding(2.dp)
+                            } else Modifier
+                        )
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    entry.title,
+                    color = glass.textPrimary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = listOf(entry.year, entry.sourceLabel).filter { it.isNotBlank() }.joinToString(" · ")
+                if (meta.isNotBlank()) {
+                    Text(meta, color = glass.textSecondary, fontSize = 11.sp, maxLines = 1)
+                }
             }
         }
-    ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp)) {
-            Text("bulusky TV 媒体库", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("输入影片名称搜索") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(8.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(categories) { cat ->
-                    FilterChip(selected = selectedCategory == cat, onClick = { selectedCategory = cat }, label = { Text(cat) })
-                }
-            }
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(years) { y ->
-                    FilterChip(selected = selectedYear == y, onClick = { selectedYear = y }, label = { Text(y) })
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            if (filtered.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("暂无影视资源", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(6.dp))
-                        Button(onClick = onOpenSources) { Text("前往资源库挂载 WebDAV / M3U") }
+    }
+}
+
+/** 影视详情：双栏时在右栏、单列时全屏；播放/选集/喜欢都真实接线。 */
+@Composable
+fun LibraryDetailPane(
+    entry: LibraryEntry,
+    glass: GlassState,
+    liked: Boolean,
+    onToggleLike: () -> Unit,
+    onPlay: (url: String, title: String, headers: Map<String, String>) -> Unit,
+    onClose: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(modifier = modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                PosterImage(
+                    entry = entry,
+                    glass = glass,
+                    modifier = Modifier
+                        .fillMaxWidth(0.36f)
+                        .aspectRatio(2f / 3f)
+                )
+                Column(modifier = Modifier.padding(start = 14.dp)) {
+                    Text(entry.title, color = glass.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    val meta = listOf(entry.year, entry.subText, entry.sourceLabel)
+                        .filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                    if (meta.isNotBlank()) Text(meta, color = glass.textSecondary, fontSize = 13.sp)
+                    if (entry.ratingText.isNotBlank()) {
+                        Text("评分 ${entry.ratingText}", color = glass.textSecondary, fontSize = 13.sp)
                     }
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 140.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(filtered, key = { it.id }) { item ->
-                        Column(modifier = Modifier.clickable { onPlay(item) }) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(2f / 3f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF1F2430)),
-                                contentAlignment = Alignment.BottomEnd
-                            ) {
-                                if (item.rating > 0) {
-                                    Text(
-                                        text = "${String.format("%.1f", item.rating)}分",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(6.dp).background(Color(0xAA000000), RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 2.dp)
-                                    )
-                                }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (entry.playUrl.isNotBlank()) {
+                            Button(onClick = { onPlay(entry.playUrl, entry.title, entry.headers) }) {
+                                Text(if (entry.episodes.isNotEmpty()) "播放第一集" else "播放")
                             }
-                            Spacer(Modifier.height(4.dp))
-                            Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                            Text(item.year?.toString() ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = onToggleLike) {
+                            Text(if (liked) "已喜欢" else "喜欢", color = glass.accent)
+                        }
+                        if (onClose != null) {
+                            TextButton(onClick = onClose) { Text("返回", color = glass.textSecondary) }
                         }
                     }
+                }
+            }
+        }
+        if (entry.overview.isNotBlank()) {
+            item {
+                Box(modifier = Modifier.fillMaxWidth().buluskyGlassSurface(glass, 16.dp).padding(14.dp)) {
+                    Text(entry.overview, color = glass.textPrimary, fontSize = 14.sp, lineHeight = 20.sp)
+                }
+            }
+        }
+        if (entry.episodes.isNotEmpty()) {
+            item { Text("选集", color = glass.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+            itemsIndexed(entry.episodes, key = { index, it -> "$index-${it.url}" }) { _, episode ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .buluskyGlassSurface(glass, 12.dp)
+                        .clickable { onPlay(episode.url, "${entry.title} ${episode.title}", episode.headers) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Text(episode.title, color = glass.textPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

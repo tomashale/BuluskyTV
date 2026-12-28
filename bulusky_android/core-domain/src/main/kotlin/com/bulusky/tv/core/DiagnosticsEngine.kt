@@ -67,13 +67,13 @@ object DiagnosticsEngine {
         val low = errorMessage.lowercase()
         return when {
             httpStatus == 401 || httpStatus == 403 ->
-                ChannelStatus.AUTH_FAILED to "HTTP $httpStatus: 认证失败或被拒绝访问（检查账号密码、UA/Referer/Cookie）。"
+                ChannelStatus.AUTH_FAILED to "源站拒绝访问，线路暂时不可用。"
             httpStatus == 404 ->
-                ChannelStatus.CHECK_FAILED to "HTTP 404: 地址不存在。"
+                ChannelStatus.CHECK_FAILED to "线路地址已失效。"
             httpStatus == 429 ->
-                ChannelStatus.TEMPORARILY_UNREACHABLE to "HTTP 429: 源站限流，稍后重试。"
+                ChannelStatus.TEMPORARILY_UNREACHABLE to "源站繁忙，稍后重试。"
             httpStatus != null && httpStatus in 500..599 ->
-                ChannelStatus.TEMPORARILY_UNREACHABLE to "HTTP $httpStatus: 源站服务器异常。"
+                ChannelStatus.TEMPORARILY_UNREACHABLE to "源站暂时异常，稍后重试。"
             "dns" in low || "nxdomain" in low ->
                 ChannelStatus.NETWORK_ERROR to "DNS 解析失败。"
             "ssl" in low || "tls" in low || "certificate" in low ->

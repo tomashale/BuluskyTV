@@ -65,6 +65,40 @@ public struct Channel: Identifiable, Codable, Hashable {
     public var statusMessage: String?
     public var httpHeaders: [String: String]
     public var detectedFormat: String?
+
+    public init(
+        id: String,
+        channelKey: String,
+        subscriptionId: String,
+        name: String,
+        streamUrl: String,
+        tvgId: String?,
+        tvgName: String?,
+        logoUrl: String?,
+        rawGroup: String?,
+        category: ChannelCategory,
+        categoryManualOverride: Bool,
+        status: ChannelStatus,
+        statusMessage: String?,
+        httpHeaders: [String: String],
+        detectedFormat: String?
+    ) {
+        self.id = id
+        self.channelKey = channelKey
+        self.subscriptionId = subscriptionId
+        self.name = name
+        self.streamUrl = streamUrl
+        self.tvgId = tvgId
+        self.tvgName = tvgName
+        self.logoUrl = logoUrl
+        self.rawGroup = rawGroup
+        self.category = category
+        self.categoryManualOverride = categoryManualOverride
+        self.status = status
+        self.statusMessage = statusMessage
+        self.httpHeaders = httpHeaders
+        self.detectedFormat = detectedFormat
+    }
 }
 
 public struct ImportIssue: Codable {

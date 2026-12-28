@@ -36,7 +36,7 @@ fun BuluskyAmbientBackground(content: @Composable BoxScope.() -> Unit) {
     )
 }
 
-/** 统一液态玻璃卡片容器（TV/低配端自动走高性能半透明高光玻璃） */
+/** 实心高光卡片（降级样式，非真实模糊；真模糊走 Haze hazeEffect，见顶栏） */
 fun Modifier.buluskyGlassCard(
     cornerRadius: Dp = 16.dp,
     isFocused: Boolean = false
@@ -61,7 +61,7 @@ fun Modifier.buluskyGlassCard(
         shape = RoundedCornerShape(cornerRadius)
     )
 
-/** 统一液态玻璃按钮 */
+/** 实心按钮（降级样式） */
 @Composable
 fun BuluskyGlassButton(
     onClick: () -> Unit,

@@ -201,8 +201,7 @@ public final class AVPlayerAdapter: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if observed.status == .failed {
-                    let rawMsg = observed.error?.localizedDescription ?? "未知播放错误"
-                    self.emitSanitizedError("播放失败：\(rawMsg)")
+                    self.emitSanitizedError("播放失败，请稍后重试或切换线路。")
                     self.scheduleExponentialReconnect()
                 } else if observed.status == .readyToPlay {
                     self.reconnectAttempt = 0

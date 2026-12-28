@@ -43,7 +43,7 @@ object BuluskyAdvancedAIClient {
     fun chat(
         context: Context,
         prompt: String,
-        system: String = "你是 Bulusky TV 影音助手，请简短精准回答。"
+        system: String = "你是 Bulusky 影音助手，请简短精准回答。"
     ): String? {
         val cfg = BuluskyAIConfig.load(context)
         if (!cfg.enabled || cfg.apiKey.isBlank()) return null

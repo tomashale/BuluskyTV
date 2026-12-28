@@ -5,174 +5,234 @@ import BuluskyAppleShared
 @main
 struct BuluskyTVApp: App {
     @StateObject private var appState = BuluskyAppState()
+    @StateObject private var vodStore = VodSourceStore()
 
     var body: some Scene {
         WindowGroup {
-            TvRootTabView()
-                .environmentObject(appState)
+            BuluskyRootContainer(state: appState) {
+                TvRootTabView()
+            }
+            .environmentObject(appState)
+            .environmentObject(vodStore)
         }
     }
 }
 
+/// tvOS layout: far-distance large type, focus navigation with a clear focus
+/// ring, bottom channel cards, layered back (fullscreen -> browse -> tabs),
+/// play/pause and digit keys where the remote provides them.
 struct TvRootTabView: View {
     @EnvironmentObject var appState: BuluskyAppState
+    @EnvironmentObject var vodStore: VodSourceStore
 
     var body: some View {
         TabView {
-            TvLiveChannelsView()
-                .tabItem { Label("直播", systemImage: "tv") }
-            TvSearchView()
-                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
-            TvImportAndSettingsView()
-                .tabItem { Label("订阅与设置", systemImage: "gearshape") }
+            TvLiveView()
+                .tabItem { Label("直播", systemImage: "play.tv.fill") }
+            NavigationStack { VodHubView(store: vodStore) }
+                .tabItem { Label("点播", systemImage: "film.stack.fill") }
+            NavigationStack {
+                BuluskyMyView(state: appState, large: true)
+                    .navigationTitle("我的")
+            }
+            .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
+            NavigationStack { BuluskySettingsView(state: appState) }
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
     }
 }
 
-struct TvLiveChannelsView: View {
-    @EnvironmentObject var appState: BuluskyAppState
-    @State private var pinInput: String = ""
-    @State private var unlockMessage: String = ""
+private enum TvFocus: Hashable {
+    case category(FixedLiveCategory)
+    case channel(String)
+}
 
-    private let columns = [GridItem(.adaptive(minimum: 320, maximum: 420), spacing: 36)]
+struct TvLiveView: View {
+    @EnvironmentObject var appState: BuluskyAppState
+    @FocusState private var focus: TvFocus?
+    @State private var isFullscreen = false
+    @State private var playPauseNonce = 0
+    @State private var revealHudNonce = 0
+    @State private var digitBuffer = ""
+    @State private var digitTask: Task<Void, Never>?
 
     var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 24) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 18) {
-                        Button("全部频道") { appState.selectAllChannels() }
-                            .buttonStyle(.borderedProminent)
-                        ForEach(appState.visibleCategories, id: \.self) { category in
-                            Button(String(describing: category)) {
-                                appState.selectCategory(category)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                    .padding(.horizontal, 48)
-                }
+        Group {
+            if isFullscreen {
+                fullscreenView
+            } else {
+                browseView
+            }
+        }
+        .background(BuluskyAmbientBackground())
+        .onPlayPauseCommand {
+            playPauseNonce += 1
+        }
+        .onKeyPress { press in
+            handleKey(press)
+        }
+    }
 
-                if let current = appState.selectedChannel {
-                    HStack(spacing: 20) {
-                        Text("正在播放：\(current.name)")
-                            .font(.headline)
-                        Spacer()
-                        Button("上一台") { appState.stepChannel(offset: -1) }
-                        Button("下一台") { appState.stepChannel(offset: 1) }
-                        Button("收藏/取消") { appState.toggleFavorite(current) }
-                    }
-                    .padding(.horizontal, 48)
-                }
+    // MARK: Browse (player preview + categories + bottom channel cards)
 
-                if !appState.showAllChannels && appState.isCategoryLocked(appState.selectedCategory) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text("当前分类已锁定，请输入 PIN 解锁")
-                            .font(.title3)
-                        SecureField("输入 PIN", text: $pinInput)
-                        Button("验证解锁") {
-                            let ok = appState.verifyUnlock(category: appState.selectedCategory, inputPassword: pinInput)
-                            unlockMessage = ok ? "已解锁" : "密码错误"
-                            pinInput = ""
-                        }
-                        if !unlockMessage.isEmpty { Text(unlockMessage).foregroundStyle(.secondary) }
-                    }
-                    .padding(48)
-                } else if appState.filteredChannels.isEmpty {
-                    Text("暂无频道，请前往“订阅与设置”导入 M3U 订阅源")
+    private var browseView: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            HStack(spacing: 24) {
+                BuluskyLogoView(height: 54)
+                Text(appState.selectedChannel?.name ?? "直播")
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                if appState.selectedChannel != nil {
+                    Button("全屏播放") { isFullscreen = true }
                         .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .padding(48)
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 32) {
-                            ForEach(appState.filteredChannels) { channel in
-                                Button {
-                                    appState.playChannel(channel)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        Text(channel.name)
-                                            .font(.headline)
-                                            .lineLimit(1)
-                                        Text("点击遥控器确认键播放")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(24)
-                                }
-                                .buttonStyle(.card)
-                            }
-                        }
-                        .padding(.horizontal, 48)
+                }
+            }
+            .padding(.horizontal, 64)
+            .padding(.top, 36)
+
+            BuluskyPlayerSurface(state: appState, playPauseNonce: playPauseNonce,
+                                 revealHudNonce: revealHudNonce)
+                .frame(maxWidth: .infinity)
+                .frame(height: 430)
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .padding(.horizontal, 64)
+
+            categoryRow
+
+            if appState.channels.isEmpty {
+                Text("暂无频道，请前往“设置”添加订阅，或扫码同步。")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 64)
+            } else if appState.filteredGroups.isEmpty {
+                Text("该分类暂无频道")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 64)
+            } else {
+                channelCardBar
+            }
+            Spacer(minLength: 0)
+        }
+        .defaultFocus($focus, .category(.all))
+    }
+
+    private var categoryRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 20) {
+                ForEach(FixedLiveCategory.allCases) { category in
+                    let selected = appState.selectedFixedCategory == category
+                    Button {
+                        appState.selectFixedCategory(category)
+                    } label: {
+                        Label(category.displayName, systemImage: category.systemImage)
+                            .font(.title3.weight(.semibold))
+                            .padding(.horizontal, 26)
+                            .padding(.vertical, 14)
                     }
+                    .buttonStyle(.bordered)
+                    .tint(selected ? BuluskyTheme.accent : nil)
+                    .focused($focus, equals: .category(category))
                 }
             }
-            .onMoveCommand { dir in
-                if dir == .up { appState.stepChannel(offset: -1) }
-                else if dir == .down { appState.stepChannel(offset: 1) }
-            }
+            .padding(.horizontal, 64)
+            .padding(.vertical, 12)
         }
+        .focusSection()
     }
-}
 
-struct TvSearchView: View {
-    @EnvironmentObject var appState: BuluskyAppState
-
-    var body: some View {
-        NavigationStack {
-            List(appState.filteredChannels) { channel in
-                Button(channel.name) { appState.playChannel(channel) }
-            }
-            .searchable(text: $appState.searchText, prompt: "搜索频道名称")
-            .navigationTitle("频道搜索")
-        }
-    }
-}
-
-struct TvImportAndSettingsView: View {
-    @EnvironmentObject var appState: BuluskyAppState
-    @State private var m3uUrl: String = ""
-    @State private var isLoading: Bool = false
-    @State private var statusText: String = ""
-
-    var body: some View {
-        Form {
-            Section("导入 M3U 订阅链接") {
-                TextField("https://example.com/playlist.m3u", text: $m3uUrl)
-                Button(isLoading ? "正在拉取..." : "立即导入") {
-                    Task { await fetchAndImport() }
+    private var channelCardBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 28) {
+                ForEach(Array(appState.filteredGroups.enumerated()), id: \.element.id) { index, group in
+                    Button {
+                        play(group, fullscreen: true)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) {
+                                Text("\(index + 1)")
+                                    .font(.callout.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                                CachedPosterImage(urlString: group.logoUrl)
+                                    .frame(width: 56, height: 56)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            Text(group.name)
+                                .font(.title3.weight(.semibold))
+                                .lineLimit(1)
+                            Text(group.lines.count > 1 ? "\(group.lines.count) 条线路" : "直播")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(width: 300, alignment: .leading)
+                        .padding(22)
+                    }
+                    .buttonStyle(.card)
+                    .focused($focus, equals: .channel(group.key))
                 }
-                .disabled(isLoading || m3uUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if !statusText.isEmpty { Text(statusText).foregroundStyle(.secondary) }
             }
-            Section("播放状态") {
-                Text("当前已加载频道数：\(appState.channels.count)")
-                Text("当前画质预设：\(appState.qualityPreset.rawValue)")
+            .padding(.horizontal, 64)
+            .padding(.vertical, 16)
+        }
+        .focusSection()
+    }
+
+    // MARK: Fullscreen immersive (exit returns to browse, HUD idle-hides)
+
+    private var fullscreenView: some View {
+        ZStack(alignment: .bottom) {
+            BuluskyPlayerSurface(state: appState, playPauseNonce: playPauseNonce,
+                                 revealHudNonce: revealHudNonce)
+                .ignoresSafeArea()
+            channelCardBar
+                .background(
+                    LinearGradient(colors: [Color.clear, Color.black.opacity(0.72)],
+                                   startPoint: .top, endPoint: .bottom)
+                )
+        }
+        .onExitCommand {
+            // Layered back: fullscreen -> browse (tabs handled by the system).
+            isFullscreen = false
+            if let current = appState.selectedChannel {
+                focus = .channel(ChannelMerger.normalizedKey(current.name))
             }
         }
     }
 
-    private func fetchAndImport() async {
-        let trimmed = m3uUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed) else {
-            statusText = "无效的 URL"
-            return
+    private func play(_ group: ChannelGroup, fullscreen: Bool) {
+        if let first = group.lines.first {
+            appState.playChannel(first)
+            if fullscreen { isFullscreen = true }
         }
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), let text = String(data: data, encoding: .utf8) else {
-                statusText = "下载失败，请检查链接或网络"
-                return
-            }
-            await MainActor.run {
-                appState.importM3uText(text)
-                statusText = "导入完成，当前共 \(appState.channels.count) 个频道"
-            }
-        } catch {
-            statusText = "网络异常：\(error.localizedDescription)"
+    }
+
+    /// Digit keys jump to a channel number; arrows are left to the focus
+    /// engine (no onMoveCommand hijack).
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        let characters = press.characters
+        guard characters.count == 1, let digit = characters.first, digit.isNumber else {
+            return .ignored
         }
+        digitBuffer.append(digit)
+        if digitBuffer.count >= 3 {
+            jumpToDigitChannel()
+            return .handled
+        }
+        digitTask?.cancel()
+        digitTask = Task {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { jumpToDigitChannel() }
+        }
+        revealHudNonce += 1
+        return .handled
+    }
+
+    private func jumpToDigitChannel() {
+        defer { digitBuffer = "" }
+        guard let number = Int(digitBuffer), number >= 1,
+              number <= appState.filteredGroups.count else { return }
+        play(appState.filteredGroups[number - 1], fullscreen: true)
     }
 }

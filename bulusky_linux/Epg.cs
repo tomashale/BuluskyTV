@@ -7,6 +7,18 @@ public sealed record Programme(string ChannelId, string Title, DateTimeOffset St
 
 public static class EpgParser
 {
+    /// <summary>Now/next for a channel, matched by tvg-id first, then name.</summary>
+    public static (Programme? Now, Programme? Next) NowNext(
+        IReadOnlyList<Programme> programmes, string tvgId, string channelName, DateTimeOffset now)
+    {
+        var mine = programmes.Where(p =>
+            (tvgId.Length > 0 && string.Equals(p.ChannelId, tvgId, StringComparison.OrdinalIgnoreCase)) ||
+            string.Equals(p.ChannelId, channelName, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(p => p.Start).ToList();
+        return (mine.FirstOrDefault(p => p.Start <= now && p.Stop > now),
+                mine.FirstOrDefault(p => p.Start > now));
+    }
+
     public static IReadOnlyList<Programme> Parse(string xml)
     {
         var doc = XDocument.Parse(xml);

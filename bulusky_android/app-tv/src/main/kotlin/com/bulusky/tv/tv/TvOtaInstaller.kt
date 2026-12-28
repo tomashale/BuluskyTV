@@ -54,7 +54,7 @@ object TvOtaInstaller {
             require(apkFile.exists() && apkFile.length() > 100 * 1024L) { "安装包不存在或不完整" }
             if (!canInstallPackages(context)) {
                 openInstallPermissionSettings(context)
-                throw IllegalStateException("请先在系统设置中允许 Bulusky TV 安装未知来源应用，授权后再点击安装")
+                throw IllegalStateException("请先在系统设置中允许 Bulusky 安装未知来源应用，授权后再点击安装")
             }
             val uri = FileProvider.getUriForFile(
                 context,

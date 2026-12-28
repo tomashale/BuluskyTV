@@ -71,6 +71,24 @@ jobs:
             xcrun simctl io "$TVOS_UDID" screenshot screenshots/tvos-home.png
             xcrun simctl shutdown "$TVOS_UDID" || true
           fi
+          for spec in "BuluskyIOS:com.bulusky.tv.ios:iPhone:ios-home" "BuluskyIPadOS:com.bulusky.tv.ipados:iPad:ipados-home"; do
+            SCHEME=$(echo "$spec" | cut -d: -f1)
+            BUNDLE_ID=$(echo "$spec" | cut -d: -f2)
+            DEVICE_PATTERN=$(echo "$spec" | cut -d: -f3)
+            SHOT_NAME=$(echo "$spec" | cut -d: -f4)
+            xcodebuild -project BuluskyTV.xcodeproj -scheme "$SCHEME" -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath "build/$SHOT_NAME-sim" CODE_SIGNING_ALLOWED=NO build
+            SIM_APP=$(find "build/$SHOT_NAME-sim/Build/Products" -name "$SCHEME.app" -type d | head -1)
+            SIM_UDID=$(xcrun simctl list devices available | grep -E "$DEVICE_PATTERN" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+            if [ -n "$SIM_APP" ] && [ -n "$SIM_UDID" ]; then
+              xcrun simctl boot "$SIM_UDID" || true
+              xcrun simctl bootstatus "$SIM_UDID" -b
+              xcrun simctl install "$SIM_UDID" "$SIM_APP"
+              xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+              sleep 8
+              xcrun simctl io "$SIM_UDID" screenshot "screenshots/$SHOT_NAME.png"
+              xcrun simctl shutdown "$SIM_UDID" || true
+            fi
+          done
           MAC_APP=$(find build/macos/Build/Products -name 'BuluskyMacOS.app' -type d | head -1)
           if [ -n "$MAC_APP" ]; then
             open "$MAC_APP"
@@ -80,6 +98,8 @@ jobs:
           fi
           ls -lh screenshots || true
           test -f screenshots/tvos-home.png && echo '[PASS] tvOS simulator screenshot captured' || echo '[WARN] tvOS screenshot missing'
+          test -f screenshots/ios-home.png && echo '[PASS] iOS simulator screenshot captured' || echo '[WARN] iOS screenshot missing'
+          test -f screenshots/ipados-home.png && echo '[PASS] iPadOS simulator screenshot captured' || echo '[WARN] iPadOS screenshot missing'
           test -f screenshots/macos-home.png && echo '[PASS] macOS screenshot captured' || echo '[WARN] macOS screenshot missing'
       - name: Upload Apple screenshots
         if: always()

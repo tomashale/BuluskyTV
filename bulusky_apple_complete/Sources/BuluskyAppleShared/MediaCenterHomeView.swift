@@ -220,7 +220,7 @@ public struct MediaCenterHomeView: View {
                             .foregroundStyle(.secondary)
                         Text("媒体库暂无影视资源")
                             .font(.headline)
-                        Text("前往「资源库」挂载 WebDAV、Xtream 点播、Jellyfin/Emby 或导入 M3U 即可自动分类整理。")
+                        Text("前往「设置」挂载 WebDAV 或导入订阅即可自动分类整理。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -426,12 +426,6 @@ public struct MediaResourcesHubView: View {
                 } label: {
                     Label("WebDAV（支持智能粘贴）", systemImage: "externaldrive.connected.to.line.below")
                 }
-                Label("Xtream Codes 点播（VOD / 剧集）", systemImage: "play.tv")
-                Label("Jellyfin / Emby 媒体服务器", systemImage: "server.rack")
-                Label("SMB 局域网共享（smb://）", systemImage: "network")
-            }
-            Section("直播与聚合") {
-                Label("M3U / M3U8 列表与分集聚合", systemImage: "list.bullet.rectangle")
             }
         }
         .navigationTitle("资源库")
