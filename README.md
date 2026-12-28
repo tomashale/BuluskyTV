@@ -1,18 +1,18 @@
 <div align="center">
 
-# Bulusky TV
+# Bulusky
 
-**跨平台极简 IPTV 直播与媒体播放器**
+**跨平台 IPTV 直播与媒体库播放器**
 
-覆盖 Android、Android TV、iOS、iPadOS、macOS 与 Windows。  
-聚焦沉浸式 IPTV 直播体验、遥控器快捷交互、局域网扫码推源与本地隐私存储。
+覆盖 Windows、Android 手机/平板、Android TV、iPhone、iPad、macOS、Apple TV（tvOS）与 Linux / Ubuntu，共 8 个平台。
+沉浸式直播、影视库海报墙、局域网扫码同步，无云端账号，数据只存在本机。
 
 [![Release](https://img.shields.io/github/v/release/tomashale/BuluskyTV?style=flat-square&color=4DA3FF)](https://github.com/tomashale/BuluskyTV/releases)
 [![Apple CI](https://img.shields.io/github/actions/workflow/status/tomashale/BuluskyTV/apple-build.yml?style=flat-square&label=Apple%20Build)](https://github.com/tomashale/BuluskyTV/actions/workflows/apple-build.yml)
-[![Android CI](https://img.shields.io/github/actions/workflow/status/tomashale/BuluskyTV/android-build.yml?style=flat-square&label=Android%20Build)](https://github.com/tomashale/BuluskyTV/actions/workflows/android-build.yml)
-[![Windows CI](https://img.shields.io/github/actions/workflow/status/tomashale/BuluskyTV/windows-build.yml?style=flat-square&label=Windows%20Build)](https://github.com/tomashale/BuluskyTV/actions/workflows/windows-build.yml)
+[![Multi CI](https://img.shields.io/github/actions/workflow/status/tomashale/BuluskyTV/android-build.yml?style=flat-square&label=Multi%20Build)](https://github.com/tomashale/BuluskyTV/actions/workflows/android-build.yml)
+[![Linux CI](https://img.shields.io/github/actions/workflow/status/tomashale/BuluskyTV/linux-build.yml?style=flat-square&label=Linux%20Build)](https://github.com/tomashale/BuluskyTV/actions/workflows/linux-build.yml)
 
-[下载安装包](https://github.com/tomashale/BuluskyTV/releases) · [核心设计](#核心设计) · [扫码推源](#扫码推源) · [界面预览](#界面预览) · [免责声明](#免责声明)
+[下载安装包](https://github.com/tomashale/BuluskyTV/releases) · [支持平台](#支持平台与获取方式) · [功能](#功能) · [扫码同步](#扫码同步与推源) · [界面预览](#界面预览) · [免责声明](#免责声明)
 
 </div>
 
@@ -20,35 +20,40 @@
 
 ## 支持平台与获取方式
 
-前往 [Releases](https://github.com/tomashale/BuluskyTV/releases) 或 [Actions](https://github.com/tomashale/BuluskyTV/actions) 获取对应构建产物：
+前往 [Releases](https://github.com/tomashale/BuluskyTV/releases) 或 [Actions](https://github.com/tomashale/BuluskyTV/actions) 获取对应构建产物。各端进度不同，Windows 端最完整，其余平台持续补齐中：
 
 | 平台 | 安装包形态 | 安装与使用说明 |
 | :--- | :--- | :--- |
-| **Android** | Release APK | 直接安装使用，适配手机与平板横竖屏 |
-| **Android TV** | Release APK | 支持电视遥控器方向键、确认键与菜单键操作，可通过局域网扫码推送订阅 |
-| **iOS** | 未签名 IPA | 使用个人自签/侧载工具签名安装 |
-| **iPadOS** | 未签名 IPA | 同上，支持宽屏分栏与快捷切换 |
-| **macOS** | 桌面应用包 | 拖入「应用程序」使用；首次打开若被拦截，可在「系统设置 → 隐私与安全性」中允许 |
-| **Windows** | 桌面构建包 | 解压或按构建产物说明运行 |
+| **Windows** | 桌面构建包 | 解压运行，支持应用内检查更新 |
+| **Android 手机/平板** | Release APK（4 种架构） | 直接安装；适配手机、平板横竖屏与折叠屏展开/合拢，宽屏自动切换分栏布局 |
+| **Android TV** | Release APK（4 种架构） | 遥控器方向键/确认键/菜单键操作，局域网扫码推送订阅 |
+| **iPhone（iOS）** | 未签名 IPA | 个人自签/侧载安装；适配 iPhone Duo 等折叠形态与大屏宽幅布局，展开后自动切换宽屏分栏 |
+| **iPad（iPadOS）** | 未签名 IPA | 同上，宽屏分栏与快捷切换 |
+| **macOS** | 桌面应用包 | 拖入「应用程序」；首次打开若被拦截，在「系统设置 → 隐私与安全性」中允许 |
+| **Apple TV（tvOS）** | 未签名 IPA | 自签安装，遥控器焦点导航 |
+| **Linux / Ubuntu** | linux-x64 / linux-arm64 压缩包 | 解压运行，需系统安装 libvlc（`sudo apt install vlc`） |
 
 ---
 
-## 核心设计
+## 功能
 
-* **默认「全部频道」直达**：导入 M3U / M3U8 订阅后直接展示全部可用频道，无需先在分类里逐个翻找。
-* **沉浸式直播与遥控器交互**：电视端以全屏播放为核心，支持方向键切台、确认键呼出半透明频道列表与播放控制、菜单键直达设置与扫码推源，前台不常驻技术调试参数。
-* **左右分栏「扫码推源」**：电视端通过局域网地址与二维码接收手机推送的订阅链接，左侧管理已导入订阅源，右侧常驻展示扫码与访问地址。
-* **统一深海蓝/电光青视觉**：全端收敛至深海暗色与电光蓝/青高亮体系，硬件能力、HDR/杜比开关、遥测指标与诊断日志统一收拢进「设置 → 高级与诊断」二级页面。
+* **直播订阅**：导入 M3U / M3U8 / TXT / JSON / Xtream 订阅，多源合并、同名频道多线路切换与自动故障转移；固定分类（全部 / 国家 / 语言 / 电影 / 体育 / 新闻 / 少儿 / 时尚旅游）自动归类，EPG 节目单与频道台标，订阅可跟随发布者自动更新，失效线路自动清理。
+* **媒体库挂载**：支持挂载 **WebDAV、Emby、Jellyfin** 等媒体服务器与网络存储，扫描生成海报墙与详情页；优先使用挂载目录内的 NFO / 海报 / 剧照，刮削结果本地缓存、离线可见。海报与评分只来自你的真实资源，不造假数据。
+* **沉浸式播放**：全屏播放时界面全部隐藏，点按/移动鼠标唤出液态玻璃控制层；硬件解码优先、失败自动软解重试；直播全屏画面上浮动分类胶囊与频道卡片。
+* **液态玻璃界面**：整屏连续背景、无面板分割，真实背景模糊的液态玻璃（Apple 原生 glassEffect、Windows Acrylic/折射、Android 实时模糊），可调节强度，并提供实心「正常」模式与跟随系统。
+* **折叠屏与宽屏适配**：iPhone Duo、安卓阔折叠等折叠设备展开/合拢时布局自适应，宽屏自动切换分栏与海报墙密度，平板与桌面同理。
+* **无云端、本地隐私**：没有 Bulusky 账号与云端服务器；订阅、挂载凭据（本机加密）、观看记录、收藏与设置只存在设备本地。
+* **纯播放器**：不内置、不销售任何直播或影视内容，无第三方统计/崩溃 SDK。
 
 ---
 
-## 扫码推源
+## 扫码同步与推源
 
-> Bulusky TV 为纯播放器工具，**不内置任何直播或影视源**，所有频道与订阅均由用户自行添加。
+> Bulusky 为纯播放器工具，**不内置任何直播或影视源**，所有频道、订阅与媒体库均由用户自行添加。
 
-1. 确保手机与电视处于同一局域网。
-2. 在电视端进入 **设置 → 扫码推源**（或通过遥控器菜单键呼出），查看右侧显示的局域网地址与二维码。
-3. 手机扫码或用浏览器打开该地址，填写订阅名称与 M3U / 订阅链接后推送即可。
+1. 手机先导入订阅或挂载媒体库，本地档案自动创建，观看记录与收藏存在手机上。
+2. 电视 / Windows / Apple / Linux 端显示二维码，手机扫码确认首次配对。
+3. 配对后订阅、挂载、观看记录、收藏与设置经局域网同步；已配对设备在同一局域网内自动同步新记录，无需云端账号。
 
 ---
 
@@ -66,4 +71,4 @@
 
 ## 免责声明
 
-本项目仅作为开源跨平台媒体播放器技术实现与个人学习交流使用，不提供、不存储、不分发任何音视频流媒体节目或第三方源地址。用户导入的任何订阅源及外部链接均由第三方提供，相关可用性、内容合规性与安全风险由用户自行判断与承担。
+本项目仅作为跨平台媒体播放器技术实现与个人学习交流使用，不提供、不存储、不分发任何音视频流媒体节目或第三方源地址。用户导入的任何订阅源、挂载地址及外部链接均由第三方提供，相关可用性、内容合规性与安全风险由用户自行判断与承担。
