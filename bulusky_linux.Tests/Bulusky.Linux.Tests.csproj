@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Bulusky.Linux.Tests</RootNamespace>
+    <!-- Plain console harness: no test-framework NuGet dependency, so CI
+         restore stays small and a failure is a non-zero exit code. -->
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\bulusky_linux\M3uParser.cs" Link="M3uParser.cs" />
+    <Compile Include="..\bulusky_linux\Epg.cs" Link="Epg.cs" />
+    <Compile Include="..\bulusky_linux\Settings.cs" Link="Settings.cs" />
+    <Compile Include="..\bulusky_linux\ChannelLogic.cs" Link="ChannelLogic.cs" />
+  </ItemGroup>
+</Project>

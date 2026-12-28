@@ -19,8 +19,20 @@ public sealed class AppSettings
 
 public static class SettingsStore
 {
-    private static readonly string Dir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Bulusky");
+    private static readonly string Dir = Path.Combine(ConfigRoot(), "Bulusky");
+
+    private static string ConfigRoot()
+    {
+        var xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (!string.IsNullOrWhiteSpace(xdg)) return xdg;
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(appData)) return appData;
+        // GetFolderPath can return "" when ~/.config does not exist yet.
+        var home = Environment.GetEnvironmentVariable("HOME");
+        return string.IsNullOrWhiteSpace(home)
+            ? AppContext.BaseDirectory
+            : Path.Combine(home, ".config");
+    }
     private static readonly string FilePath = Path.Combine(Dir, "settings.json");
 
     public static AppSettings Load()

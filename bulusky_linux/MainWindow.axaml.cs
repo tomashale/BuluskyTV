@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -20,7 +18,6 @@ public partial class MainWindow : Window
     private List<Channel> _visibleChannels = new();
     private List<Programme> _programmes = new();
     private Channel? _current;
-    private int _routeIndex;
 
     public MainWindow()
     {
@@ -79,7 +76,7 @@ public partial class MainWindow : Window
                     var text = await _http.GetStringAsync(url);
                     foreach (var ch in M3uParser.Parse(text))
                     {
-                        if (IsPruned(ch.Url)) continue;
+                        if (ChannelLogic.IsPruned(_settings, ch.Url, DateTime.UtcNow)) continue;
                         var key = ch.Name.Trim().ToLowerInvariant();
                         if (!merged.ContainsKey(key)) merged[key] = ch;
                     }
@@ -116,38 +113,17 @@ public partial class MainWindow : Window
         var category = (CategoryBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "全部";
         _visibleChannels = _allChannels.Where(ch =>
             (query.Length == 0 || ch.Name.Contains(query, StringComparison.OrdinalIgnoreCase)) &&
-            CategoryMatches(ch, category)).ToList();
+            ChannelLogic.CategoryMatches(ch, category, _settings.FavoriteChannels)).ToList();
         ChannelList.ItemsSource = _visibleChannels.Select(ch =>
             (_settings.FavoriteChannels.Contains(ch.Name) ? "★ " : "") +
             (string.IsNullOrWhiteSpace(ch.Group) ? ch.Name : $"{ch.Name}  ·  {ch.Group}")).ToList();
     }
-
-    private bool CategoryMatches(Channel ch, string category)
-    {
-        if (category == "全部") return true;
-        if (category == "喜欢") return _settings.FavoriteChannels.Contains(ch.Name);
-        var text = (ch.Name + " " + ch.Group).ToLowerInvariant();
-        return category switch
-        {
-            "电影" => ContainsAny(text, "movie", "电影", "影院", "cinema", "film"),
-            "体育" => ContainsAny(text, "sport", "体育", "足球", "篮球", "cctv5"),
-            "新闻" => ContainsAny(text, "news", "新闻", "cgtn", "cctv13"),
-            "少儿" => ContainsAny(text, "kids", "少儿", "儿童", "卡通", "cctv14"),
-            "时尚旅游" => ContainsAny(text, "fashion", "travel", "时尚", "旅游", "生活"),
-            "国家" => ContainsAny(text, "cctv", "cgtn", "中国", "china"),
-            "语言" => ContainsAny(text, "english", "中文", "français", "español", "العربية"),
-            _ => true
-        };
-    }
-
-    private static bool ContainsAny(string text, params string[] keys) => keys.Any(text.Contains);
 
     private void PlaySelected(object? sender, SelectionChangedEventArgs e)
     {
         var index = ChannelList.SelectedIndex;
         if (index < 0 || index >= _visibleChannels.Count) return;
         _current = _visibleChannels[index];
-        _routeIndex = 0;
         PlayCurrent();
     }
 
@@ -164,7 +140,7 @@ public partial class MainWindow : Window
     private void OnPlaybackStarted()
     {
         if (_current is null) return;
-        _settings.RouteFailCounts.Remove(RouteKey(_current.Url));
+        ChannelLogic.MarkSuccess(_settings, _current.Url);
         _settings.WatchHistory.Remove(_current.Name);
         _settings.WatchHistory.Insert(0, _current.Name);
         _settings.WatchHistory = _settings.WatchHistory.Take(100).ToList();
@@ -177,25 +153,13 @@ public partial class MainWindow : Window
         if (_current is null) return;
         if (_settings.AutoPruneDeadRoutes)
         {
-            var key = RouteKey(_current.Url);
-            var count = _settings.RouteFailCounts.GetValueOrDefault(key) + 1;
-            _settings.RouteFailCounts[key] = count;
-            if (count >= 3)
-            {
-                _settings.PrunedRoutes[key] = DateTime.UtcNow.AddDays(7);
-                StatusText.Text = "一条挂掉的线路已自动剔除，7 天后恢复重试";
-            }
-            else StatusText.Text = $"播放失败：{_current.Name}（{count}/3）";
+            var count = ChannelLogic.RegisterFailure(_settings, _current.Url, DateTime.UtcNow);
+            StatusText.Text = count >= 3
+                ? "一条挂掉的线路已自动剔除，7 天后恢复重试"
+                : $"播放失败：{_current.Name}（{count}/3）";
             SettingsStore.Save(_settings);
         }
     }
-
-    private bool IsPruned(string url) =>
-        _settings.AutoPruneDeadRoutes &&
-        _settings.PrunedRoutes.TryGetValue(RouteKey(url), out var until) && until > DateTime.UtcNow;
-
-    private static string RouteKey(string url) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url)))[..16];
 
     private void ToggleFavorite(object? sender, RoutedEventArgs e)
     {

@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - bulusky_linux/**
+      - bulusky_linux.Tests/**
       - .github/workflows/linux-build.yml
     tags:
       - 'v*'
@@ -24,6 +25,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - name: Run Linux unit tests
+        run: dotnet run --project bulusky_linux.Tests -c Release
       - name: Publish Bulusky for Linux
         run: |
           dotnet publish bulusky_linux/Bulusky.Linux.csproj -c Release -r ${{ matrix.rid }} --self-contained true -o dist/${{ matrix.rid }}

@@ -11,3 +11,18 @@ Build on Ubuntu:
 ```bash
 dotnet publish Bulusky.Linux.csproj -c Release -r linux-x64 --self-contained true
 ```
+
+## Runtime dependency
+
+Linux has no VideoLAN.LibVLC NuGet package; LibVLCSharp loads the system
+libvlc at runtime. On Ubuntu install it first:
+
+    sudo apt install vlc
+
+## Tests
+
+Headless unit tests (M3U/EPG parsing, settings persistence, fixed
+categories, dead-route pruning) live in `bulusky_linux.Tests` and run in
+CI before packaging:
+
+    dotnet run --project bulusky_linux.Tests -c Release
