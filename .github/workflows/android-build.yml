@@ -332,7 +332,12 @@ jobs:
                   continue
               info = json.loads(res.stdout)
               container = info.get("workspace") or info.get("project") or {}
-              schemes = [s for s in container.get("schemes", []) if "Test" not in s and "UITest" not in s]
+              app_schemes = ["BuluskyIOS", "BuluskyIPadOS", "BuluskyMacOS", "BuluskyTVOS"]
+              available = container.get("schemes", [])
+              schemes = [s for s in app_schemes if s in available]
+              missing = [s for s in app_schemes if s not in available]
+              if missing:
+                  errors.append(f"{proj.name} missing app schemes: {', '.join(missing)}")
               for scheme in schemes:
                   low = scheme.lower()
                   if "tv" in low and "ios" not in low and "mobile" not in low:
@@ -366,6 +371,8 @@ jobs:
                   built.append(out.name)
                   log_summary(f"- 已产出归档 `{out.name}`（未签名）")
 
+          if len(built) != 4:
+              errors.append(f"Apple app packages incomplete: {len(built)}/4")
           for err in errors:
               log_summary(f"- 构建异常：{err}")
           if errors:
