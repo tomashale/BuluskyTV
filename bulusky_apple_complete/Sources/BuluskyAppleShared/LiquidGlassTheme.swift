@@ -25,7 +25,7 @@ public struct BuluskyGlassCardModifier: ViewModifier {
     var cornerRadius: CGFloat
 
     public func body(content: Content) -> some View {
-        if #available(iOS 26.0, iPadOS 26.0, macOS 26.0, tvOS 26.0, *) {
+        if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
             content
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         } else {
@@ -51,7 +51,7 @@ public struct BuluskyNativeGlassModifier: ViewModifier {
     var cornerRadius: CGFloat
     var interactive: Bool = false
     public func body(content: Content) -> some View {
-        if #available(iOS 26.0, iPadOS 26.0, macOS 26.0, tvOS 26.0, *) {
+        if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
             if interactive {
                 content.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             } else {
