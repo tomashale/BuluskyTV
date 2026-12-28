@@ -23,7 +23,7 @@ private func applyVlcHttpOptions(to media: VLCMedia, headers: [String: String]) 
     media.addOption(":avcodec-hw=any")
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 
 public struct VLCVideoSurfaceView: UIViewRepresentable {
