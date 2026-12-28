@@ -20,7 +20,7 @@ android {
         versionName = injectedName ?: fileVersion
         versionCode = injectedCode ?: run {
             val core = fileVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
-            val fix = Regex("fix(\d+)").find(fileVersion)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val fix = Regex("fix(\\d+)").find(fileVersion)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val maj = core.getOrElse(0) { 0 }; val min = core.getOrElse(1) { 0 }; val pat = core.getOrElse(2) { 0 }
             ((maj * 100 + min) * 100 + pat) * 1000 + fix
         }
