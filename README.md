@@ -61,11 +61,21 @@
 
 > 以下为 8 个平台的界面**效果图**（统一整屏极光背景、液态玻璃与横排导航设计），不是实机截图；各端实机或模拟器验收截图完成后将逐张替换为真实截图。
 
-<table>
-<tr><td align="center"><img src="docs/screenshots/preview-windows.svg" width="480" alt="Windows 界面效果图"><br><sub>Windows</sub></td><td align="center"><img src="docs/screenshots/preview-android-mobile.svg" width="240" alt="Android 手机/平板界面效果图"><br><sub>Android 手机/平板</sub></td><td align="center"><img src="docs/screenshots/preview-android-tv.svg" width="480" alt="Android TV 界面效果图"><br><sub>Android TV</sub></td></tr>
-<tr><td align="center"><img src="docs/screenshots/preview-iphone.svg" width="240" alt="iPhone 界面效果图"><br><sub>iPhone（iOS）</sub></td><td align="center"><img src="docs/screenshots/preview-ipad.svg" width="440" alt="iPad 界面效果图"><br><sub>iPad（iPadOS）</sub></td><td align="center"><img src="docs/screenshots/preview-macos.svg" width="480" alt="macOS 界面效果图"><br><sub>macOS</sub></td></tr>
-<tr><td align="center"><img src="docs/screenshots/preview-tvos.svg" width="480" alt="Apple TV 界面效果图"><br><sub>Apple TV（tvOS）</sub></td><td align="center"><img src="docs/screenshots/preview-linux.svg" width="480" alt="Linux 界面效果图"><br><sub>Linux / Ubuntu</sub></td><td align="center"><img src="docs/screenshots/preview-logo.svg" width="480" alt="Bulusky 品牌 Logo"><br><sub>Bulusky</sub></td></tr>
-</table>
+<p align="center"><img src="docs/screenshots/preview-windows.svg" width="960" alt="Windows 界面效果图"><br><sub>Windows</sub></p>
+
+<p align="center"><img src="docs/screenshots/preview-macos.svg" width="960" alt="macOS 界面效果图"><br><sub>macOS</sub></p>
+
+<p align="center"><img src="docs/screenshots/preview-android-tv.svg" width="960" alt="Android TV 界面效果图"><br><sub>Android TV</sub></p>
+
+<p align="center"><img src="docs/screenshots/preview-tvos.svg" width="960" alt="Apple TV（tvOS） 界面效果图"><br><sub>Apple TV（tvOS）</sub></p>
+
+<p align="center"><img src="docs/screenshots/preview-linux.svg" width="960" alt="Linux / Ubuntu 界面效果图"><br><sub>Linux / Ubuntu</sub></p>
+
+<p align="center"><img src="docs/screenshots/preview-ipad.svg" width="880" alt="iPad（iPadOS） 界面效果图"><br><sub>iPad（iPadOS）</sub></p>
+
+<p align="center"><img src="docs/screenshots/preview-android-mobile.svg" width="420" alt="Android 手机/平板 界面效果图"><br><sub>Android 手机/平板</sub></p>
+
+<p align="center"><img src="docs/screenshots/preview-iphone.svg" width="420" alt="iPhone（iOS） 界面效果图"><br><sub>iPhone（iOS）</sub></p>
 
 ---
 
