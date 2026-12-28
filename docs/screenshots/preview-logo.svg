@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-label="Bulusky 品牌 Logo">
+<title>Bulusky 品牌 Logo</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#071426"/><stop offset="0.45" stop-color="#0a1e3a"/><stop offset="1" stop-color="#050b18"/></linearGradient>
+<linearGradient id="aurora" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#19d3c5" stop-opacity="0"/><stop offset="0.35" stop-color="#19d3c5" stop-opacity="0.55"/><stop offset="0.65" stop-color="#4da3ff" stop-opacity="0.5"/><stop offset="1" stop-color="#8e6cc8" stop-opacity="0"/></linearGradient>
+<linearGradient id="hero" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f6c177"/><stop offset="0.45" stop-color="#c65d3b"/><stop offset="1" stop-color="#2b1b4d"/></linearGradient>
+<linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.07"/></linearGradient>
+<linearGradient id="logo" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7ef0e2"/><stop offset="0.5" stop-color="#22b8e6"/><stop offset="1" stop-color="#2f6bff"/></linearGradient>
+<filter id="blur60" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="60"/></filter>
+<filter id="blur30" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="30"/></filter>
+<filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/></filter>
+<linearGradient id="p0" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#f2a65a"/><stop offset="1" stop-color="#7a2e4d"/></linearGradient><linearGradient id="p1" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#2ec4b6"/><stop offset="1" stop-color="#0b3b5e"/></linearGradient><linearGradient id="p2" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#8e6cc8"/><stop offset="1" stop-color="#241447"/></linearGradient><linearGradient id="p3" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#e4572e"/><stop offset="1" stop-color="#4a1030"/></linearGradient><linearGradient id="p4" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4da3ff"/><stop offset="1" stop-color="#0a2456"/></linearGradient><linearGradient id="p5" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#37b24d"/><stop offset="1" stop-color="#0b3524"/></linearGradient><linearGradient id="p6" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#f06595"/><stop offset="1" stop-color="#4d1030"/></linearGradient><linearGradient id="p7" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#fab005"/><stop offset="1" stop-color="#5c2e04"/></linearGradient></defs>
+<rect width="1600" height="900" fill="url(#bg)"/>
+<ellipse cx="1248.0" cy="72.0" rx="880.0000000000001" ry="306.0" fill="#1450a0" opacity="0.55" filter="url(#blur60)"/>
+<ellipse cx="192.0" cy="828.0" rx="800.0" ry="324.0" fill="#0a6b66" opacity="0.45" filter="url(#blur60)"/>
+<path d="M-160.0 270.0 C 400.0 45.0, 880.0000000000001 378.0, 1760.0000000000002 108.0 L 1760.0000000000002 -45.0 L -160.0 -45.0 Z" fill="url(#aurora)" opacity="0.5" filter="url(#blur30)"/>
+<path d="M-160.0 342.0 C 480.0 144.0, 960.0 432.0, 1760.0000000000002 198.0" fill="none" stroke="#5eead4" stroke-opacity="0.35" stroke-width="3.2" filter="url(#blur30)"/><ellipse cx="800.0" cy="700.0" rx="520" ry="54" fill="#000000" opacity="0.4" filter="url(#blur30)"/>
+<rect x="258.0" y="292.0" width="300" height="300" rx="84" fill="#0b2a6b" opacity="0.85"/>
+<rect x="249.0" y="281.0" width="300" height="300" rx="84" fill="#155e9e" opacity="0.9"/>
+<rect x="240.0" y="270.0" width="300" height="300" rx="84" fill="url(#logo)"/>
+<rect x="266.0" y="292.0" width="248" height="102.00000000000001" rx="52" fill="#ffffff" opacity="0.32"/>
+<path d="M354.0 351.0 L462.0 420.0 L354.0 489.0 Z" fill="#ffffff"/>
+<path d="M354.0 351.0 L462.0 420.0 L354.0 489.0 Z" fill="none" stroke="#ffffff" stroke-opacity="0.6" stroke-width="3"/><text x="624.0" y="538.0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="190" font-weight="800" letter-spacing="2" fill="#0b2a6b" opacity="0.9">Bulusky</text><text x="617.0" y="530.0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="190" font-weight="800" letter-spacing="2" fill="#155e9e" opacity="0.95">Bulusky</text><text x="610.0" y="522.0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="190" font-weight="800" letter-spacing="2" fill="#ffffff" opacity="1">Bulusky</text><rect x="616.0" y="566.0" width="620" height="8" rx="4" fill="url(#aurora)"/>
+</svg>

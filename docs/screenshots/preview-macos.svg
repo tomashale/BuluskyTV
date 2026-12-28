@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-label="Bulusky macos 界面效果图">
+<title>Bulusky macos 界面效果图</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#071426"/><stop offset="0.45" stop-color="#0a1e3a"/><stop offset="1" stop-color="#050b18"/></linearGradient>
+<linearGradient id="aurora" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#19d3c5" stop-opacity="0"/><stop offset="0.35" stop-color="#19d3c5" stop-opacity="0.55"/><stop offset="0.65" stop-color="#4da3ff" stop-opacity="0.5"/><stop offset="1" stop-color="#8e6cc8" stop-opacity="0"/></linearGradient>
+<linearGradient id="hero" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f6c177"/><stop offset="0.45" stop-color="#c65d3b"/><stop offset="1" stop-color="#2b1b4d"/></linearGradient>
+<linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.07"/></linearGradient>
+<linearGradient id="logo" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7ef0e2"/><stop offset="0.5" stop-color="#22b8e6"/><stop offset="1" stop-color="#2f6bff"/></linearGradient>
+<filter id="blur60" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="60"/></filter>
+<filter id="blur30" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="30"/></filter>
+<filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/></filter>
+<linearGradient id="p0" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#f2a65a"/><stop offset="1" stop-color="#7a2e4d"/></linearGradient><linearGradient id="p1" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#2ec4b6"/><stop offset="1" stop-color="#0b3b5e"/></linearGradient><linearGradient id="p2" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#8e6cc8"/><stop offset="1" stop-color="#241447"/></linearGradient><linearGradient id="p3" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#e4572e"/><stop offset="1" stop-color="#4a1030"/></linearGradient><linearGradient id="p4" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4da3ff"/><stop offset="1" stop-color="#0a2456"/></linearGradient><linearGradient id="p5" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#37b24d"/><stop offset="1" stop-color="#0b3524"/></linearGradient><linearGradient id="p6" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#f06595"/><stop offset="1" stop-color="#4d1030"/></linearGradient><linearGradient id="p7" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#fab005"/><stop offset="1" stop-color="#5c2e04"/></linearGradient></defs>
+<rect width="1600" height="900" fill="url(#bg)"/>
+<ellipse cx="1248.0" cy="72.0" rx="880.0000000000001" ry="306.0" fill="#1450a0" opacity="0.55" filter="url(#blur60)"/>
+<ellipse cx="192.0" cy="828.0" rx="800.0" ry="324.0" fill="#0a6b66" opacity="0.45" filter="url(#blur60)"/>
+<path d="M-160.0 270.0 C 400.0 45.0, 880.0000000000001 378.0, 1760.0000000000002 108.0 L 1760.0000000000002 -45.0 L -160.0 -45.0 Z" fill="url(#aurora)" opacity="0.5" filter="url(#blur30)"/>
+<path d="M-160.0 342.0 C 480.0 144.0, 960.0 432.0, 1760.0000000000002 198.0" fill="none" stroke="#5eead4" stroke-opacity="0.35" stroke-width="3.2" filter="url(#blur30)"/><circle cx="44" cy="40" r="11" fill="#ff5f57"/><circle cx="80" cy="40" r="11" fill="#febc2e"/><circle cx="116" cy="40" r="11" fill="#28c840"/><g transform="translate(64,90.1)">
+<rect x="0" y="-31.449049999999993" width="38.35249999999999" height="38.35249999999999" rx="11.505749999999997" fill="url(#logo)" filter="url(#shadow)"/>
+<path d="M14.573949999999996 -22.244449999999993 L27.613799999999994 -12.272799999999998 L14.573949999999996 -2.3011499999999994 Z" fill="#ffffff"/>
+<rect x="5.369349999999999" y="-28.380849999999995" width="27.613799999999994" height="6.136399999999999" rx="3.0681999999999996" fill="#ffffff" opacity="0.35"/>
+<text x="50.02499999999999" y="0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="33.349999999999994" font-weight="700" fill="#ffffff" letter-spacing="0.5">Bulusky</text></g><text x="968.9000000000001" y="90.1" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="500" fill="#c7d6ee">直播</text><text x="1085.9" y="90.1" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="700" fill="#ffffff">影视库</text><rect x="1059.9" y="104.1" width="52" height="5" rx="2.5" fill="#2dd4ee"/><text x="1202.9" y="90.1" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="500" fill="#c7d6ee">收藏</text><text x="1308.3000000000002" y="90.1" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="29" font-weight="500" fill="#c7d6ee">搜索</text><rect x="1366" y="58" width="170" height="55.099999999999994" rx="27.549999999999997" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="1372" y="61" width="158" height="23.141999999999996" rx="11.570999999999998" fill="#ffffff" opacity="0.14"/>
+<text x="1451.0" y="95.1548" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26.68" font-weight="500" fill="#ffffff">⚙ 设置</text><rect x="470.0" y="816" width="660" height="68" rx="22" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.3"/><rect x="500.0" y="826" width="52" height="52" rx="14" fill="url(#p0)"/><rect x="578.0" y="826" width="52" height="52" rx="14" fill="url(#p1)"/><rect x="656.0" y="826" width="52" height="52" rx="14" fill="url(#p2)"/><rect x="734.0" y="826" width="52" height="52" rx="14" fill="url(#p3)"/><rect x="812.0" y="826" width="52" height="52" rx="14" fill="url(#p4)"/><rect x="890.0" y="826" width="52" height="52" rx="14" fill="url(#p5)"/><rect x="968.0" y="826" width="52" height="52" rx="14" fill="url(#p6)"/><rect x="1046.0" y="826" width="52" height="52" rx="14" fill="url(#p7)"/><clipPath id="hero64_124"><rect x="64" y="124" width="1472" height="262" rx="28"/></clipPath>
+<g clip-path="url(#hero64_124)"><rect x="64" y="124" width="1472" height="262" fill="url(#hero)"/>
+<circle cx="1123.84" cy="223.56" r="78.6" fill="#ffe3b3" opacity="0.95"/>
+<circle cx="1123.84" cy="223.56" r="136.24" fill="#ffd9a0" opacity="0.25"/>
+<path d="M64 338.84 L505.59999999999997 244.52 L829.44 312.64 L1153.28 255.0 L1536 328.36 L1536 386 L64 386 Z" fill="#1c1033" opacity="0.72"/>
+<path d="M64 370.28 C 505.59999999999997 338.84, 1020.8000000000001 391.24, 1536 354.56 L1536 386 L64 386 Z" fill="#0b0720" opacity="0.85"/>
+<rect x="64" y="124" width="912.64" height="262" fill="#050b18" opacity="0.28"/></g>
+<rect x="64" y="124" width="1472" height="262" rx="28" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/><text x="116" y="188" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="25" letter-spacing="6" fill="#a5f3fc">精选推荐</text>
+<text x="114" y="262" font-family="Songti SC, STSong, SimSun, serif" font-size="76" font-weight="700" fill="#ffffff">山海之间</text>
+<text x="116" y="308" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" fill="#e2e8f0">来自你的影视库 · 继续上次观看</text><rect x="116" y="320" width="190" height="56" rx="28.0" fill="url(#logo)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.5"/>
+<rect x="122" y="323" width="178" height="23.52" rx="11.76" fill="#ffffff" opacity="0.28"/>
+<text x="211.0" y="357.72" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="700" fill="#ffffff">▶ 播放</text><rect x="326" y="320" width="190" height="56" rx="28.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="332" y="323" width="178" height="23.52" rx="11.76" fill="#ffffff" opacity="0.14"/>
+<text x="421.0" y="357.72" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27" font-weight="500" fill="#ffffff">＋ 收藏</text><rect x="64" y="420" width="84.0" height="50" rx="25.0" fill="url(#logo)" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.5"/>
+<rect x="70" y="423" width="72.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.28"/>
+<text x="106.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="700" fill="#ffffff">全部</text><rect x="164.0" y="420" width="84.0" height="50" rx="25.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="170.0" y="423" width="72.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.14"/>
+<text x="206.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="500" fill="#ffffff">国家</text><rect x="264.0" y="420" width="84.0" height="50" rx="25.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="270.0" y="423" width="72.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.14"/>
+<text x="306.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="500" fill="#ffffff">语言</text><rect x="364.0" y="420" width="84.0" height="50" rx="25.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="370.0" y="423" width="72.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.14"/>
+<text x="406.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="500" fill="#ffffff">电影</text><rect x="464.0" y="420" width="84.0" height="50" rx="25.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="470.0" y="423" width="72.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.14"/>
+<text x="506.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="500" fill="#ffffff">体育</text><rect x="564.0" y="420" width="84.0" height="50" rx="25.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="570.0" y="423" width="72.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.14"/>
+<text x="606.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="500" fill="#ffffff">新闻</text><rect x="664.0" y="420" width="84.0" height="50" rx="25.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="670.0" y="423" width="72.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.14"/>
+<text x="706.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="500" fill="#ffffff">少儿</text><rect x="764.0" y="420" width="132.0" height="50" rx="25.0" fill="url(#glass)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/>
+<rect x="770.0" y="423" width="120.0" height="21.0" rx="10.5" fill="#ffffff" opacity="0.14"/>
+<text x="830.0" y="453.64" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24" font-weight="500" fill="#ffffff">时尚旅游</text><clipPath id="clip0_64_492"><rect x="64.0" y="492" width="173.16" height="259.74" rx="18"/></clipPath>
+<g clip-path="url(#clip0_64_492)"><rect x="64.0" y="492" width="173.16" height="259.74" fill="url(#p0)"/><circle cx="115.94800000000001" cy="580.3116" r="34.632" fill="#ffd9a0" opacity="0.9"/>
+<circle cx="115.94800000000001" cy="580.3116" r="58.874399999999994" fill="#ffd9a0" opacity="0.22"/>
+<path d="M64.0 694.5972 L129.80079999999998 616.6752 L171.3592 673.818 L205.9912 634.857 L237.16 679.0128 L237.16 751.74 L64.0 751.74 Z" fill="#000000" opacity="0.34"/>
+<path d="M64.0 720.5712 C 115.94800000000001 694.5972, 167.89600000000002 741.3504, 237.16 710.1816 L237.16 751.74 L64.0 751.74 Z" fill="#000000" opacity="0.42"/>
+<rect x="64.0" y="668.6232" width="173.16" height="83.1168" fill="#000000" opacity="0.18"/></g>
+<rect x="64.0" y="492" width="173.16" height="259.74" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+<text x="68.0" y="780.49" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="600" fill="#ffffff">山海之间</text>
+<text x="68.0" y="801.19" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17.94" fill="#9fb4d8">剧情 · 电影</text><clipPath id="clip1_314_492"><rect x="314.0" y="492" width="173.16" height="259.74" rx="18"/></clipPath>
+<g clip-path="url(#clip1_314_492)"><rect x="314.0" y="492" width="173.16" height="259.74" fill="url(#p1)"/><circle cx="386.7272" cy="580.3116" r="34.632" fill="#b8fff4" opacity="0.9"/>
+<circle cx="386.7272" cy="580.3116" r="58.874399999999994" fill="#b8fff4" opacity="0.22"/>
+<path d="M314.0 694.5972 L379.8008 616.6752 L421.3592 673.818 L455.9912 634.857 L487.15999999999997 679.0128 L487.15999999999997 751.74 L314.0 751.74 Z" fill="#000000" opacity="0.34"/>
+<path d="M314.0 720.5712 C 365.948 694.5972, 417.896 741.3504, 487.15999999999997 710.1816 L487.15999999999997 751.74 L314.0 751.74 Z" fill="#000000" opacity="0.42"/>
+<rect x="314.0" y="668.6232" width="173.16" height="83.1168" fill="#000000" opacity="0.18"/></g>
+<rect x="314.0" y="492" width="173.16" height="259.74" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+<text x="318.0" y="780.49" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="600" fill="#ffffff">深蓝回声</text>
+<text x="318.0" y="801.19" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17.94" fill="#9fb4d8">悬疑 · 剧集</text><clipPath id="clip2_564_492"><rect x="564.0" y="492" width="173.16" height="259.74" rx="18"/></clipPath>
+<g clip-path="url(#clip2_564_492)"><rect x="564.0" y="492" width="173.16" height="259.74" fill="url(#p2)"/><circle cx="657.5064" cy="580.3116" r="34.632" fill="#e3d4ff" opacity="0.9"/>
+<circle cx="657.5064" cy="580.3116" r="58.874399999999994" fill="#e3d4ff" opacity="0.22"/>
+<path d="M564.0 694.5972 L629.8008 616.6752 L671.3592 673.818 L705.9911999999999 634.857 L737.16 679.0128 L737.16 751.74 L564.0 751.74 Z" fill="#000000" opacity="0.34"/>
+<path d="M564.0 720.5712 C 615.948 694.5972, 667.896 741.3504, 737.16 710.1816 L737.16 751.74 L564.0 751.74 Z" fill="#000000" opacity="0.42"/>
+<rect x="564.0" y="668.6232" width="173.16" height="83.1168" fill="#000000" opacity="0.18"/></g>
+<rect x="564.0" y="492" width="173.16" height="259.74" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+<text x="568.0" y="780.49" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="600" fill="#ffffff">星尘旅人</text>
+<text x="568.0" y="801.19" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17.94" fill="#9fb4d8">科幻 · 电影</text><clipPath id="clip3_814_492"><rect x="814.0" y="492" width="173.16" height="259.74" rx="18"/></clipPath>
+<g clip-path="url(#clip3_814_492)"><rect x="814.0" y="492" width="173.16" height="259.74" fill="url(#p3)"/><circle cx="928.2855999999999" cy="580.3116" r="34.632" fill="#ffc4a3" opacity="0.9"/>
+<circle cx="928.2855999999999" cy="580.3116" r="58.874399999999994" fill="#ffc4a3" opacity="0.22"/>
+<path d="M814.0 694.5972 L879.8008 616.6752 L921.3592 673.818 L955.9911999999999 634.857 L987.16 679.0128 L987.16 751.74 L814.0 751.74 Z" fill="#000000" opacity="0.34"/>
+<path d="M814.0 720.5712 C 865.948 694.5972, 917.896 741.3504, 987.16 710.1816 L987.16 751.74 L814.0 751.74 Z" fill="#000000" opacity="0.42"/>
+<rect x="814.0" y="668.6232" width="173.16" height="83.1168" fill="#000000" opacity="0.18"/></g>
+<rect x="814.0" y="492" width="173.16" height="259.74" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+<text x="818.0" y="780.49" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="600" fill="#ffffff">烈日长街</text>
+<text x="818.0" y="801.19" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17.94" fill="#9fb4d8">动作 · 电影</text><clipPath id="clip4_1064_492"><rect x="1064.0" y="492" width="173.16" height="259.74" rx="18"/></clipPath>
+<g clip-path="url(#clip4_1064_492)"><rect x="1064.0" y="492" width="173.16" height="259.74" fill="url(#p4)"/><circle cx="1115.948" cy="580.3116" r="34.632" fill="#cfe8ff" opacity="0.9"/>
+<circle cx="1115.948" cy="580.3116" r="58.874399999999994" fill="#cfe8ff" opacity="0.22"/>
+<path d="M1064.0 694.5972 L1129.8008 616.6752 L1171.3592 673.818 L1205.9912 634.857 L1237.16 679.0128 L1237.16 751.74 L1064.0 751.74 Z" fill="#000000" opacity="0.34"/>
+<path d="M1064.0 720.5712 C 1115.948 694.5972, 1167.896 741.3504, 1237.16 710.1816 L1237.16 751.74 L1064.0 751.74 Z" fill="#000000" opacity="0.42"/>
+<rect x="1064.0" y="668.6232" width="173.16" height="83.1168" fill="#000000" opacity="0.18"/></g>
+<rect x="1064.0" y="492" width="173.16" height="259.74" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+<text x="1068.0" y="780.49" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="600" fill="#ffffff">云端信件</text>
+<text x="1068.0" y="801.19" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17.94" fill="#9fb4d8">爱情 · 剧集</text><clipPath id="clip5_1314_492"><rect x="1314.0" y="492" width="173.16" height="259.74" rx="18"/></clipPath>
+<g clip-path="url(#clip5_1314_492)"><rect x="1314.0" y="492" width="173.16" height="259.74" fill="url(#p5)"/><circle cx="1386.7272" cy="580.3116" r="34.632" fill="#c3f7d4" opacity="0.9"/>
+<circle cx="1386.7272" cy="580.3116" r="58.874399999999994" fill="#c3f7d4" opacity="0.22"/>
+<path d="M1314.0 694.5972 L1379.8008 616.6752 L1421.3592 673.818 L1455.9912 634.857 L1487.16 679.0128 L1487.16 751.74 L1314.0 751.74 Z" fill="#000000" opacity="0.34"/>
+<path d="M1314.0 720.5712 C 1365.948 694.5972, 1417.896 741.3504, 1487.16 710.1816 L1487.16 751.74 L1314.0 751.74 Z" fill="#000000" opacity="0.42"/>
+<rect x="1314.0" y="668.6232" width="173.16" height="83.1168" fill="#000000" opacity="0.18"/></g>
+<rect x="1314.0" y="492" width="173.16" height="259.74" rx="18" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1.5"/>
+<text x="1318.0" y="780.49" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="600" fill="#ffffff">林间四季</text>
+<text x="1318.0" y="801.19" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17.94" fill="#9fb4d8">纪录片</text>
+</svg>
