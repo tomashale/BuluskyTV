@@ -104,7 +104,9 @@ import com.bulusky.tv.data.MultiSourceChannelAggregator
 import com.bulusky.tv.player.AndroidDeviceDetector
 import com.bulusky.tv.player.Media3PlayerAdapter
 import com.bulusky.tv.tv.ui.BuluskyAmbientBackground
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -1977,9 +1979,9 @@ private fun TvSplashIntroOverlay(onFinished: () -> Unit) {
     val overlayAlpha = remember { Animatable(1f) }
     LaunchedEffect(Unit) {
         val easeOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-        kotlinx.coroutines.coroutineScope {
-            kotlinx.coroutines.launch { logoAlpha.animateTo(1f, tween(600, easing = easeOut)) }
-            kotlinx.coroutines.launch { logoScale.animateTo(1f, tween(600, easing = easeOut)) }
+        coroutineScope {
+            launch { logoAlpha.animateTo(1f, tween(600, easing = easeOut)) }
+            launch { logoScale.animateTo(1f, tween(600, easing = easeOut)) }
         }
         delay(900L)
         overlayAlpha.animateTo(0f, tween(500, easing = CubicBezierEasing(0.55f, 0f, 0.55f, 0.2f)))
