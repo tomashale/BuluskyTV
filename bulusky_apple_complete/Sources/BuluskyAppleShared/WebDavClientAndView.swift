@@ -153,7 +153,17 @@ public struct WebDavImportView: View {
             }
 
             Section {
-                DisclosureGroup("智能粘贴", isExpanded: $showSmartPaste) {
+                Button {
+                    withAnimation { showSmartPaste.toggle() }
+                } label: {
+                    HStack {
+                        Text("智能粘贴")
+                        Spacer()
+                        Image(systemName: showSmartPaste ? "chevron.up" : "chevron.down")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if showSmartPaste {
                     TextField("粘贴 http://user:pass@host:port/dav", text: $smartPasteText)
                     Button("解析并自动填充") {
                         config.applySmartPaste(smartPasteText)

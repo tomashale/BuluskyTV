@@ -731,9 +731,16 @@ public struct VodSourceManagerView: View {
             }
 
             Section("导入 JSON 清单（兼容 play-sources.json）") {
+                #if os(tvOS)
+                TextField("粘贴 JSON 清单", text: $manifestInput, axis: .vertical)
+                    .font(.caption.monospaced())
+                    .lineLimit(4...8)
+                    .frame(minHeight: 84)
+                #else
                 TextEditor(text: $manifestInput)
                     .font(.caption.monospaced())
                     .frame(minHeight: 84)
+                #endif
                 Button {
                     isImporting = true
                     Task {

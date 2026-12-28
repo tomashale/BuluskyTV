@@ -78,7 +78,7 @@ public struct ProtectionGateView: View {
                 case .unlock:
                     VStack(spacing: 10) {
                         SecureField("请输入解锁密码", text: $passwordInput)
-                            .textFieldStyle(.roundedBorder)
+                            .buluskyRoundedTextField()
                             .frame(maxWidth: 260)
 
                         Button("验证解锁") {
@@ -109,14 +109,14 @@ public struct ProtectionGateView: View {
                     VStack(spacing: 10) {
                         if hasExistingPassword {
                             SecureField("原密码", text: $currentPassword)
-                                .textFieldStyle(.roundedBorder)
+                                .buluskyRoundedTextField()
                                 .frame(maxWidth: 260)
                         }
                         SecureField("新密码（至少 4 位）", text: $newPassword)
-                            .textFieldStyle(.roundedBorder)
+                            .buluskyRoundedTextField()
                             .frame(maxWidth: 260)
                         SecureField("确认新密码", text: $confirmPassword)
-                            .textFieldStyle(.roundedBorder)
+                            .buluskyRoundedTextField()
                             .frame(maxWidth: 260)
 
                         Button(hasExistingPassword ? "保存新密码" : "创建保护密码") {
@@ -137,13 +137,13 @@ public struct ProtectionGateView: View {
                 case .reset:
                     VStack(spacing: 10) {
                         TextField("输入 8 位恢复码（如 XXXX-XXXX）", text: $recoveryCodeInput)
-                            .textFieldStyle(.roundedBorder)
+                            .buluskyRoundedTextField()
                             .frame(maxWidth: 260)
                         SecureField("新密码（至少 4 位）", text: $newPassword)
-                            .textFieldStyle(.roundedBorder)
+                            .buluskyRoundedTextField()
                             .frame(maxWidth: 260)
                         SecureField("确认新密码", text: $confirmPassword)
-                            .textFieldStyle(.roundedBorder)
+                            .buluskyRoundedTextField()
                             .frame(maxWidth: 260)
 
                         Button("验证恢复码并重置") {
@@ -169,7 +169,7 @@ public struct ProtectionGateView: View {
                             .foregroundStyle(BuluskyTheme.dolbyGold)
                         Text(issuedRecoveryCode)
                             .font(.title3.monospaced().bold())
-                            .textSelection(.enabled)
+                            .buluskyTextSelectionEnabled()
                     }
                     .padding(12)
                     .background(BuluskyTheme.card)
@@ -207,5 +207,29 @@ public struct ProtectionGateView: View {
         case .reset:
             return "重置\(category.displayName)密码"
         }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func buluskyRoundedTextField() -> some View {
+        #if os(tvOS)
+        self
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        #else
+        self.textFieldStyle(.roundedBorder)
+        #endif
+    }
+
+    @ViewBuilder
+    func buluskyTextSelectionEnabled() -> some View {
+        #if os(tvOS)
+        self
+        #else
+        self.textSelection(.enabled)
+        #endif
     }
 }
