@@ -24,6 +24,10 @@ public struct BuluskyAmbientBackground: View {
 public struct BuluskyGlassCardModifier: ViewModifier {
     var cornerRadius: CGFloat
 
+    public init(cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+    }
+
     public func body(content: Content) -> some View {
         if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
             content
@@ -50,6 +54,12 @@ public struct BuluskyGlassCardModifier: ViewModifier {
 public struct BuluskyNativeGlassModifier: ViewModifier {
     var cornerRadius: CGFloat
     var interactive: Bool = false
+
+    public init(cornerRadius: CGFloat, interactive: Bool = false) {
+        self.cornerRadius = cornerRadius
+        self.interactive = interactive
+    }
+
     public func body(content: Content) -> some View {
         if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
             if interactive {
