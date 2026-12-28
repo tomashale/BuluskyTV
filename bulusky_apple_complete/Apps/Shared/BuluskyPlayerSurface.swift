@@ -260,8 +260,7 @@ struct BuluskyPlayerSurface: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
-        .background(.ultraThinMaterial.opacity(0.85))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .modifier(BuluskyNativeGlassModifier(cornerRadius: 12))
     }
 
     private func errorOverlay(message: String, currentRoute: BuluskyAppleEngineRoute) -> some View {

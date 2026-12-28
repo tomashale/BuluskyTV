@@ -47,17 +47,29 @@ public struct BuluskyGlassCardModifier: ViewModifier {
     }
 }
 
+public struct BuluskyNativeGlassModifier: ViewModifier {
+    var cornerRadius: CGFloat
+    var interactive: Bool = false
+    public func body(content: Content) -> some View {
+        if #available(iOS 26.0, iPadOS 26.0, macOS 26.0, tvOS 26.0, *) {
+            if interactive {
+                content.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else {
+                content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            }
+        } else {
+            content.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+    }
+}
+
 public struct BuluskyGlassButtonStyle: ButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.white.opacity(configuration.isPressed ? 0.45 : 0.22), lineWidth: 1)
-            )
+            .modifier(BuluskyNativeGlassModifier(cornerRadius: 14, interactive: true))
             .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
             .animation(.spring(response: 0.25, dampingFraction: 0.72), value: configuration.isPressed)
     }

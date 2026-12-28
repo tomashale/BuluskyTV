@@ -1,6 +1,7 @@
 name: Linux Ubuntu Build
 on:
   push:
+    branches: [main]
     paths:
       - bulusky_linux/**
       - .github/workflows/linux-build.yml

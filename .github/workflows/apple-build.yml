@@ -1,6 +1,7 @@
 name: Apple 4-Platform Unsigned Build
 on:
   push:
+    branches: [main]
     paths:
       - bulusky_apple_complete/**
       - .github/workflows/apple-build.yml
@@ -47,6 +48,39 @@ jobs:
           xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyTVOS -configuration Release -destination 'generic/platform=tvOS' -derivedDataPath build/tvos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CURRENT_PROJECT_VERSION=${{ github.run_number }} build
           cp -R build/tvos/Build/Products/Release-appletvos/BuluskyTVOS.app build/tvos_pkg/Payload/
           (cd build/tvos_pkg && zip -qry ../../dist/Bulusky-tvOS-unsigned.ipa Payload)
+      - name: Capture simulator and macOS screenshots
+        run: |
+          mkdir -p screenshots
+          set +e
+          xcodebuild -project BuluskyTV.xcodeproj -scheme BuluskyTVOS -configuration Debug -destination 'generic/platform=tvOS Simulator' -derivedDataPath build/tvos-sim CODE_SIGNING_ALLOWED=NO build
+          TVOS_APP=$(find build/tvos-sim/Build/Products -name 'BuluskyTVOS.app' -type d | head -1)
+          TVOS_UDID=$(xcrun simctl list devices available | grep -E 'Apple TV' | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          if [ -n "$TVOS_APP" ] && [ -n "$TVOS_UDID" ]; then
+            xcrun simctl boot "$TVOS_UDID" || true
+            xcrun simctl bootstatus "$TVOS_UDID" -b
+            xcrun simctl install "$TVOS_UDID" "$TVOS_APP"
+            xcrun simctl launch "$TVOS_UDID" com.bulusky.tv.tvos
+            sleep 8
+            xcrun simctl io "$TVOS_UDID" screenshot screenshots/tvos-home.png
+            xcrun simctl shutdown "$TVOS_UDID" || true
+          fi
+          MAC_APP=$(find build/macos/Build/Products -name 'BuluskyMacOS.app' -type d | head -1)
+          if [ -n "$MAC_APP" ]; then
+            open "$MAC_APP"
+            sleep 8
+            screencapture -x screenshots/macos-home.png || true
+            pkill -f BuluskyMacOS || true
+          fi
+          ls -lh screenshots || true
+          test -f screenshots/tvos-home.png && echo '[PASS] tvOS simulator screenshot captured' || echo '[WARN] tvOS screenshot missing'
+          test -f screenshots/macos-home.png && echo '[PASS] macOS screenshot captured' || echo '[WARN] macOS screenshot missing'
+      - name: Upload Apple screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulusky-apple-screenshots
+          path: bulusky_apple_complete/screenshots/*
+          if-no-files-found: warn
       - name: Verify Apple packages
         run: |
           ls -lh dist

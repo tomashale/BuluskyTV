@@ -77,46 +77,6 @@ public enum BuluskyTheme {
     public static let warningOrange = Color(red: 0.96, green: 0.55, blue: 0.18)
 }
 
-/// 分级液态玻璃卡片容器（尊重系统「降低透明度」，全版本 Xcode 编译安全）
-public struct BuluskyGlassCardModifier: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var colorScheme
-    let cornerRadius: CGFloat
-
-    public func body(content: Content) -> some View {
-        content
-            .background {
-                if reduceTransparency {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(BuluskyTheme.card)
-                } else {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [
-                                            Color.white.opacity(colorScheme == .dark ? 0.22 : 0.65),
-                                            BuluskyDesignTokens.borderSubtle.opacity(0.35)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 1
-                                )
-                        )
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-    }
-}
-
-public extension View {
-    func buluskyGlassCard(cornerRadius: CGFloat = BuluskyDesignTokens.radiusCard) -> some View {
-        modifier(BuluskyGlassCardModifier(cornerRadius: cornerRadius))
-    }
-}
 
 public extension ChannelCategory {
     var displayName: String {
