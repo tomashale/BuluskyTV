@@ -259,12 +259,14 @@ jobs:
           curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
           rm -rf /tmp/xcodegen /tmp/xcodegen-prefix
           unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
-          PREFIX=/tmp/xcodegen-prefix sh "$(find /tmp/xcodegen -name install.sh | head -1)" || true
-          if [ ! -x /tmp/xcodegen-prefix/bin/xcodegen ]; then
-            mkdir -p /tmp/xcodegen-prefix/bin
-            cp "$(find /tmp/xcodegen -type f -name xcodegen | head -1)" /tmp/xcodegen-prefix/bin/xcodegen
-            chmod +x /tmp/xcodegen-prefix/bin/xcodegen
+          INSTALL_SH="$(find /tmp/xcodegen -name install.sh | head -1)"
+          (cd "$(dirname "$INSTALL_SH")" && PREFIX=/tmp/xcodegen-prefix sh ./install.sh)
+          if [ ! -d /tmp/xcodegen-prefix/share/xcodegen/SettingPresets ]; then
+            mkdir -p /tmp/xcodegen-prefix/share/xcodegen
+            cp -R "$(dirname "$INSTALL_SH")/share/SettingPresets" /tmp/xcodegen-prefix/share/xcodegen/
           fi
+          test -x /tmp/xcodegen-prefix/bin/xcodegen
+          test -d /tmp/xcodegen-prefix/share/xcodegen/SettingPresets
           echo "/tmp/xcodegen-prefix/bin" >> "$GITHUB_PATH"
           /tmp/xcodegen-prefix/bin/xcodegen --version
       - name: Build Unsigned Apple Archive Packages
@@ -321,7 +323,12 @@ jobs:
                   if shutil.which("xcodegen") is None:
                       log_summary("- [FAIL] xcodegen not found in PATH (prebuilt install step failed)")
                   if shutil.which("xcodegen"):
-                      subprocess.run(["xcodegen", "generate"], cwd=pyml.parent)
+                      gen = subprocess.run(["xcodegen", "generate"], cwd=pyml.parent)
+                      pbx = next(pyml.parent.glob("*.xcodeproj/project.pbxproj"), None)
+                      pbx_text = pbx.read_text(encoding="utf-8", errors="ignore") if pbx else ""
+                      if gen.returncode != 0 or "SDKROOT = iphoneos" not in pbx_text or "SDKROOT = appletvos" not in pbx_text:
+                          log_summary("- [FAIL] xcodegen generate produced wrong-platform project (SettingPresets not loaded)")
+                          raise SystemExit(1)
 
           workspaces = [p for p in root.rglob("*.xcworkspace") if "xcodeproj" not in p.as_posix() and not any(x in ignore_parts for x in p.parts)]
           projects = [p for p in root.rglob("*.xcodeproj") if not any(x in ignore_parts for x in p.parts)]
