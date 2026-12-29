@@ -239,6 +239,7 @@ jobs:
 
   build-apple:
     needs: prepare-spec
+    if: ${{ needs.prepare-spec.outputs.should_release == 'true' }}
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
@@ -253,6 +254,19 @@ jobs:
           xcodebuild -version
           xcodebuild -version | grep -q 'Xcode 26' || { echo '[FAIL] Xcode is not 26'; exit 1; }
 
+      - name: Install XcodeGen (prebuilt, no Homebrew source build)
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          rm -rf /tmp/xcodegen /tmp/xcodegen-prefix
+          unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+          PREFIX=/tmp/xcodegen-prefix sh "$(find /tmp/xcodegen -name install.sh | head -1)" || true
+          if [ ! -x /tmp/xcodegen-prefix/bin/xcodegen ]; then
+            mkdir -p /tmp/xcodegen-prefix/bin
+            cp "$(find /tmp/xcodegen -type f -name xcodegen | head -1)" /tmp/xcodegen-prefix/bin/xcodegen
+            chmod +x /tmp/xcodegen-prefix/bin/xcodegen
+          fi
+          echo "/tmp/xcodegen-prefix/bin" >> "$GITHUB_PATH"
+          /tmp/xcodegen-prefix/bin/xcodegen --version
       - name: Build Unsigned Apple Archive Packages
         shell: bash
         env:
@@ -305,7 +319,7 @@ jobs:
                   continue
               if not list(pyml.parent.glob("*.xcodeproj")):
                   if shutil.which("xcodegen") is None:
-                      subprocess.run(["brew", "install", "xcodegen"])
+                      log_summary("- [FAIL] xcodegen not found in PATH (prebuilt install step failed)")
                   if shutil.which("xcodegen"):
                       subprocess.run(["xcodegen", "generate"], cwd=pyml.parent)
 
@@ -445,13 +459,13 @@ jobs:
         run: |
           dotnet publish bulusky_linux/Bulusky.Linux.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:BuluskyVersion=$VER_NAME -o dist/${{ matrix.rid }}
           test -f dist/${{ matrix.rid }}/Bulusky.Linux || ls dist/${{ matrix.rid }}
-          tar -czf dist/Bulusky-Ubuntu-Linux-${{ matrix.rid }}-$VER_NAME.tar.gz -C dist/${{ matrix.rid }} .
+          tar -czf dist/Bulusky-Ubuntu-${{ matrix.rid }}-$VER_NAME.tar.gz -C dist/${{ matrix.rid }} .
           ls -lh dist/*.tar.gz
       - name: Upload Linux package
         uses: actions/upload-artifact@v4
         with:
-          name: bulusky-ubuntu-linux-${{ matrix.rid }}
-          path: dist/Bulusky-Ubuntu-Linux-${{ matrix.rid }}-*.tar.gz
+          name: bulusky-ubuntu-${{ matrix.rid }}
+          path: dist/Bulusky-Ubuntu-${{ matrix.rid }}-*.tar.gz
           if-no-files-found: error
 
   publish-release:
@@ -484,7 +498,7 @@ jobs:
               ("Android APKs", [n for n in names if n.endswith("-signed.apk")], 8),
               ("Apple packages", [n for n in names if ("BuluskyIOS" in n or "BuluskyIPadOS" in n or "BuluskyMacOS" in n or "BuluskyTVOS" in n)], 4),
               ("Windows zip", [n for n in names if n.startswith("Bulusky-Windows-x64-") and n.endswith(".zip")], 1),
-              ("Linux tarballs", [n for n in names if n.startswith("Bulusky-Ubuntu-Linux-") and n.endswith(".tar.gz")], 2),
+              ("Linux tarballs", [n for n in names if n.startswith("Bulusky-Ubuntu-linux-") and n.endswith(".tar.gz")], 2),
           ]
           problems = []
           for label, hits, want in checks:
