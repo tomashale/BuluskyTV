@@ -14,7 +14,7 @@
         android:banner="@drawable/tv_banner"
         android:label="Bulusky"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:theme="@style/Theme.Bulusky.Splash"
         android:usesCleartextTraffic="true">
         <activity
             android:name=".TvMainActivity"

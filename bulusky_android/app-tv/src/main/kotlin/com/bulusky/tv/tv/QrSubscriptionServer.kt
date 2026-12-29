@@ -1,6 +1,7 @@
 package com.bulusky.tv.tv
 
 import android.content.Context
+import android.util.Log
 import android.util.Base64
 import com.bulusky.tv.core.PairResult
 import com.bulusky.tv.core.PairingManager
@@ -23,6 +24,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
@@ -35,46 +37,61 @@ data class TrustedSyncDevice(
 )
 
 /**
- * 局域网扫码服务：保留原订阅推送（GET / 表单、POST /submit、POST /api/pair、POST /api/push），
- * 新增手机全量同步 POST /sync。
+ * 局域网扫码服务：订阅推送（GET / 表单、POST /submit、POST /api/pair、POST /api/push）
+ * 与手机全量同步 POST /sync（协议 v2，见下）。
  *
  * 二维码 URL（[currentUrl]，服务启动后取）：
  *   http://<电视局域网IP>:<port>/?token=<同步令牌>&pairing=<配对码>&pairingCode=<配对码>
- * token 与 pairing 是与本服务实例绑定的快照：配对码在 PairingManager 内每 5 分钟轮换、
- * 手动配对后也会轮换，但已展示二维码里的 pairing 在服务重启（stop 后再 start）前始终有效，
- * 避免扫码后因配对码轮换导致同步解密失败。pairing 与 pairingCode 为同一值的两个参数名，
- * 分别供手机端与电视端现有解析代码读取。
+ * token/pairing 只经二维码光学通道交给手机 Bulusky 扫码解析；本服务不再接受
+ * URL 查询参数里的 token/pairing（GET /、/api/push、/submit、/sync 均忽略 query 凭据），
+ * 同步请求中 token/pairing 永不以明文出现。残留风险（诚实说明）：若用户用通用相机
+ * 把二维码当普通网址打开，浏览器仍会把完整 URL（含 token）以明文 HTTP 发出；
+ * 本服务对此不自动认证（仍要求手输电视屏幕 6 位配对码），但该次请求本身可被局域网
+ * 嗅探。彻底消除需把二维码改为 bulusky:// 专用 scheme 并同步改设置页地址展示，
+ * 属 TvMainActivity/设置页接线，未在本文件范围内擅自变更。
+ * token 与 pairing 是与本服务实例绑定的快照，30 分钟过期轮换后旧二维码失效。
  *
- * POST /sync 协议（手机端须严格按此实现）：
- *   请求头：Authorization: Bearer <token>（也接受 X-Bulusky-Token 头、?token= 查询参数或 JSON token 字段）
- *   请求体 JSON：{"v":1,"deviceId":"...","deviceName":"...","confirm":true,"payloadEnc":"<Base64>"}
- *   payloadEnc = Base64( IV(12 字节) || AES-256-GCM 密文(含 16 字节标签) )
- *   密钥 = SHA-256( (pairingCode + token) 的 UTF-8 字节 )，字符串直接拼接、无分隔符。
- *   明文 JSON：{"subscriptions":[{"name","url","enabled"}],
- *              "mounts":[{"type","name","address","port","path","username","password","enabled"}],
- *              "history":[{"title","url","positionMs","updatedAt"}],
- *              "favorites":[{"title","url"}],"settings":{}}
- *   首次同步必须 confirm=true；成功后设备记为可信（deviceId + token 的 SHA-256 哈希 +
- *   配对码 + lastSeen 持久化，令牌本身不落盘），之后同一 deviceId 带同一 token 可
- *   confirm=false/缺省自动同步，即使电视端重启后二维码 token 已轮换。
- *   成功返回 {"ok":true,...计数}；失败返回 {"ok":false,"code":"...","error":"<中文原因>"}，
- *   错误信息不包含令牌、配对码或载荷内容。
+ * POST /sync 协议 v2（手机端 BuluskySyncClient 严格按此实现）：
+ *   请求体 JSON：{"v":2,"deviceId":"...","deviceName":"...","confirm":true,
+ *                 "salt":"<Base64 16 字节>","payloadEnc":"<Base64>"}
+ *   不带 Authorization/token/pairing 任何字段或请求头。
+ *   PSK 材料 = "bulusky-sync-v2\n" + token + "\n" + pairingCode
+ *     （token 为二维码同步令牌或已可信设备保存的令牌；pairingCode 缺失时手机端取 token）。
+ *   密钥 = HKDF-SHA256(IKM=PSK 材料, salt=随机16字节,
+ *           info="bulusky-sync-v2/request", 32 字节) -> AES-256-GCM，
+ *   payloadEnc = Base64( IV(12) || 密文+标签 )，AAD="bulusky-sync-v2|<deviceId>|<confirm 1/0>"。
+ *   明文 JSON 含 subscriptions/mounts/history/favorites/settings 及 sentAt（毫秒，
+ *   与电视时间相差超过 10 分钟拒绝）；salt+payloadEnc 摘要在内存中防重放 15 分钟。
+ *   服务端依次用「该 deviceId 可信记录保存的令牌（KeyStore 加密落盘）」与
+ *   「当前未过期二维码令牌」试解密，GCM 标签通过即证明对方持有配对秘密。
+ *   成功响应同样加密：{"v":2,"ok":true,"responseEnc":Base64(IV||AES-256-GCM(结果JSON))}，
+ *   密钥 info="bulusky-sync-v2/response"，AAD="bulusky-sync-v2/response|<deviceId>"，
+ *   手机端验不过不报成功。错误响应为明文中文原因（不含凭据/载荷），中间人至多伪造失败。
+ *   v1（明文 Bearer token + SHA-256(pairing+token)）已停用：收到 v1 直接回
+ *   code=upgrade_required 明示升级，绝不静默降级。旧版可信记录只存 token 哈希、
+ *   无令牌密文，无法做 v2 认证，该设备需重新扫码一次，之后自动同步恢复。
+ *   首次同步 confirm=true 且必须电视端遥控确认；可信设备（30 天、未撤销）
+ *   confirm=false 免确认自动同步。apply 真完成才回成功并记可信。
  *
- * 回调：校验与解密全部通过后在客户端线程调用 [onSyncPayload]（调用方需自行切主线程，
- * 与原 onSubscriptionReceived 一致）。入参为明文 JSON 字段与信封字段合并后的 JSON：
- * 顶层直接含 subscriptions/mounts/history/favorites/settings 明文字段，同时含
- * v/deviceId/deviceName/confirm=true/payloadEnc 及服务端已验证的 token/pairingCode，
- * 兼容 TvMainActivity 现有 applySyncPayload 的信封解密入口；只读明文字段的调用方忽略多余字段即可。
+ * /api/push 与 /submit（浏览器/局域网订阅推送）：token 只认请求头或表单字段、
+ * 不认 URL query；无论 token 或配对码认证通过，应用订阅前都必须电视端遥控确认
+ * （与同步同一确认弹窗：初始焦点拒绝、60 秒超时拒绝），无确认回调或被拒绝
+ * 一律不应用、不假报成功。/api/pair 仍以明文 HTTP 返回配对 token（浏览器流程
+ * 无共享秘密可用），但仅凭嗅探到的 token 已不能静默推送——电视确认是硬门槛。
  *
- * 可信设备持久化：构造时可传 [initialTrustedDevicesFile]，或在 Activity.onCreate 调用
- * [attachContext]（推荐，存 SharedPreferences）/ [attachTrustedDevicesFile]。
- * 两者都未接时可信记录只存内存，进程重启后需重新扫码确认——接线方不要漏掉这一步。
+ * 回调：校验与解密全部通过后在客户端线程调用 [onSyncPayload]（调用方自行切主线程）。
+ * 为兼容 TvMainActivity.applySyncPayload 现有「v1 信封再解密」入口，服务端在进程内
+ * 把明文重新封装为 v1 信封（一次性内部 token/pairing + payloadEnc）再回调；
+ * 该信封永不离开本进程、永不上网。待 applySyncPayload 改为直接接受明文字段后，
+ * 应删除此桥接封装（见 handleSync 内注释）。
  *
- * 安全边界（诚实说明）：本服务是局域网明文 HTTP（电视端无可用证书做 HTTPS），
- * 同一局域网内的攻击者可截获请求；payloadEnc 本身为 AES-GCM 加密、token 有过期
- * 并轮换、首次同步必须电视端遥控确认、可信设备可在设置中撤销，但传输层元数据
- * 与 token 仍可能被局域网嗅探。只应在可信家庭局域网使用，不要端口转发到公网。
- * 二维码内容含 token 仅供手机扫码，电视屏幕上不以明文文字展示 token/pairing。
+ * 安全等级（诚实说明）：v2 对局域网被动嗅探提供保密与完整性——嗅探者得不到
+ * token/pairing，载荷（含挂载密码）与成功响应均为 AES-256-GCM 密文，重放被拒。
+ * 不防主动中间人冒充电视：首次扫码时手机信任二维码里的地址+秘密，攻击者若能
+ * 抢先冒充该 IP:端口并诱导扫码其二维码，仍可骗取同步；电视端确认弹窗与
+ * 二维码 30 分钟轮换降低但不消除此风险。元数据（deviceId/deviceName/包大小/时序）
+ * 仍明文。只应在可信家庭局域网使用，不要端口转发到公网。
+ * 电视屏幕上不以明文文字展示 token/pairing。
  */
 /** 未可信设备同步时电视端确认请求（不含 token/pairing/载荷内容）。 */
 data class SyncConfirmationRequest(
@@ -112,11 +129,16 @@ class QrSubscriptionServer(
     private var syncPairingCode: String = pairingManager.getActiveCode().first
     // 同步串行锁：确认弹窗与 apply 一次只处理一台设备，避免并发确认互相覆盖。
     private val syncLock = Any()
+    // v2 防重放：已接受请求的 salt+payloadEnc 摘要 -> 过期时间（仅内存）。
+    private val seenSyncNonces = LinkedHashMap<String, Long>()
 
     private data class TrustedDeviceRecord(
         val deviceId: String,
         val deviceName: String,
         val tokenHash: String,
+        // v2 认证需要令牌本身做 PSK：只以 TvCrypto(KeyStore) 密文落盘（tokenEnc），
+        // 内存中为明文；旧记录无此字段时为空，该设备需重新扫码一次。
+        val token: String = "",
         val pairingCode: String,
         val lastSeen: Long,
         val expiresAt: Long = 0L
@@ -256,14 +278,12 @@ class QrSubscriptionServer(
             val method = parts.getOrNull(0)?.uppercase().orEmpty()
             val rawPath = parts.getOrNull(1).orEmpty().ifEmpty { "/" }
             val path = rawPath.substringBefore("?")
-            val queryParams = parseFormUrlEncoded(rawPath.substringAfter("?", ""))
 
             var contentLength = 0
             var chunked = false
             var expectContinue = false
             var authorizationHeader: String? = null
             var tokenHeader: String? = null
-            var pairingHeader: String? = null
             while (true) {
                 val header = readAsciiLine(input) ?: break
                 if (header.isEmpty()) break
@@ -280,7 +300,6 @@ class QrSubscriptionServer(
                         if (value.contains("100-continue", ignoreCase = true)) expectContinue = true
                     "authorization" -> authorizationHeader = value
                     "x-bulusky-token", "x-token" -> tokenHeader = value
-                    "x-bulusky-pairing", "x-pairing-code" -> pairingHeader = value
                 }
             }
 
@@ -298,7 +317,7 @@ class QrSubscriptionServer(
             }
 
             if (method == "GET" && path == "/health") {
-                val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":$port,"authRequired":true,"sync":true,"syncPath":"/sync"}""".toByteArray(Charsets.UTF_8)
+                val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":$port,"authRequired":true,"sync":true,"syncPath":"/sync","syncVersion":2}""".toByteArray(Charsets.UTF_8)
                 sendRawResponse(socket, 200, "OK", "application/json; charset=utf-8", okBytes)
                 return
             }
@@ -327,7 +346,7 @@ class QrSubscriptionServer(
             }
 
             if (method == "POST" && path == "/sync") {
-                handleSync(socket, body, authorizationHeader, tokenHeader, pairingHeader, queryParams)
+                handleSync(socket, body)
                 return
             }
 
@@ -351,7 +370,8 @@ class QrSubscriptionServer(
             }
 
             if (method == "POST" && path == "/api/push") {
-                val token = extractToken(authorizationHeader, tokenHeader, queryParams, null)
+                // token 只认请求头，URL query 中的 token 一律忽略（防日志/嗅探扩散）。
+                val token = extractToken(authorizationHeader, tokenHeader, null)
                 if (!isTokenAuthorized(token)) {
                     val json = """{"ok":false,"error":"unauthorized"}""".toByteArray(Charsets.UTF_8)
                     sendRawResponse(socket, 401, "Unauthorized", "application/json; charset=utf-8", json)
@@ -366,7 +386,12 @@ class QrSubscriptionServer(
                     sendRawResponse(socket, 400, "Bad Request", "application/json; charset=utf-8", json)
                     return
                 }
-                onSubscriptionReceived(name, url, replaceAll)
+                // 与全量同步同一电视确认门槛：嗅探到的 token 不能静默推送/替换订阅。
+                if (!confirmPushFromTv(name, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
+                    val json = """{"ok":false,"error":"tv_rejected"}""".toByteArray(Charsets.UTF_8)
+                    sendRawResponse(socket, 403, "Forbidden", "application/json; charset=utf-8", json)
+                    return
+                }
                 val json = """{"ok":true}""".toByteArray(Charsets.UTF_8)
                 sendRawResponse(socket, 200, "OK", "application/json; charset=utf-8", json)
                 return
@@ -376,9 +401,8 @@ class QrSubscriptionServer(
                 val params = parseFormUrlEncoded(body)
                 val formToken = params["token"].orEmpty().trim()
                 val presentedToken = formToken.ifBlank {
-                    extractToken(authorizationHeader, tokenHeader, queryParams, null)
+                    extractToken(authorizationHeader, tokenHeader, null)
                 }
-                var activeToken = presentedToken
 
                 if (!isTokenAuthorized(presentedToken)) {
                     val code = params["code"].orEmpty().trim()
@@ -388,7 +412,7 @@ class QrSubscriptionServer(
                         return
                     }
                     when (val res = pairingManager.verifyAndPair(code)) {
-                        is PairResult.Success -> activeToken = res.token
+                        is PairResult.Success -> Unit // 配对成功；token 不回填进页面，避免明文扩散
                         is PairResult.InvalidCode -> {
                             val html = indexHtml("配对码错误，还剩 ${res.remainingAttempts} 次机会", isError = true)
                             sendRawResponse(socket, 401, "Unauthorized", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
@@ -405,111 +429,141 @@ class QrSubscriptionServer(
                 val name = params["name"].orEmpty().trim().ifEmpty { "扫码订阅" }
                 val url = params["url"].orEmpty().trim()
                 val replaceAll = params["replace"] == "1" || params["replace"].equals("true", ignoreCase = true)
-                val html = if (url.isNotEmpty()) {
-                    onSubscriptionReceived(name, url, replaceAll)
-                    val actionLabel = if (replaceAll) "已替换并推送" else "推送成功"
-                    indexHtml("$actionLabel：$name，电视端正在刷新频道列表", token = activeToken)
-                } else {
-                    indexHtml("请输入有效的 M3U / M3U8 / 订阅链接", isError = true, token = activeToken)
+                if (url.isEmpty()) {
+                    val html = indexHtml("请输入有效的 M3U / M3U8 / 订阅链接", isError = true)
+                    sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                    return
                 }
+                // 与全量同步同一电视确认门槛（初始焦点拒绝、超时拒绝）后才应用。
+                if (!confirmPushFromTv(name, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
+                    val html = indexHtml("电视端已拒绝或确认超时，未推送任何订阅", isError = true)
+                    sendRawResponse(socket, 403, "Forbidden", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                    return
+                }
+                val actionLabel = if (replaceAll) "已替换并推送" else "推送成功"
+                val html = indexHtml("$actionLabel：$name，电视端正在刷新频道列表")
                 sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                 return
             }
 
-            // 浏览器扫码打开根路径：URL 带有效 token 时直接进入已配对推送表单。
-            val queryToken = queryParams["token"].orEmpty().trim()
-            val html = if (isTokenAuthorized(queryToken)) indexHtml(null, token = queryToken) else indexHtml(null)
+            // 浏览器打开根路径：不认 URL query token（二维码 token 只供 Bulusky 扫码解析，
+            // 永不作为请求凭据），一律手输电视屏幕 6 位配对码。
+            val html = indexHtml(null)
             sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
         }
     }
 
     /**
-     * POST /sync：校验协议版本/deviceId/token/confirm，解密后回调明文（合并信封字段）。
+     * POST /sync v2：token/pairing 永不上网，GCM 解密成功即认证（见类注释）。
      * 任一步失败都返回中文错误且不回调、不记录可信设备、不泄漏凭据细节。
      */
-    private fun handleSync(
-        socket: Socket,
-        body: String,
-        authorizationHeader: String?,
-        tokenHeader: String?,
-        pairingHeader: String?,
-        queryParams: Map<String, String>
-    ) {
+    private fun handleSync(socket: Socket, body: String) {
         val root = runCatching { JSONObject(body) }.getOrNull()
         if (root == null) {
             sendJsonError(socket, 400, "Bad Request", "bad_json", "同步请求格式不正确，请在手机端重试")
             return
         }
-        if (root.optInt("v", 0) != 1) {
-            sendJsonError(socket, 400, "Bad Request", "bad_version", "同步协议版本不支持，请升级手机端后重试")
-            return
+        when (val version = root.optInt("v", 0)) {
+            2 -> Unit
+            1 -> {
+                // v1 明文令牌协议已停用，明示升级，绝不静默降级接受。
+                sendJsonError(socket, 400, "Bad Request", "upgrade_required",
+                    "手机端同步协议过旧（旧版明文令牌已停用），请升级手机端后重新扫码")
+                return
+            }
+            else -> {
+                sendJsonError(socket, 400, "Bad Request", "bad_version",
+                    "同步协议版本不支持（v$version），请升级两端后重试")
+                return
+            }
         }
         val deviceId = root.optString("deviceId", "").trim()
         val deviceName = root.optString("deviceName", "").trim().take(128)
         val confirm = root.optBoolean("confirm", false)
+        val saltB64 = root.optString("salt", "").trim()
         val payloadEnc = root.optString("payloadEnc", "").trim()
         if (deviceId.isEmpty() || deviceId.length > 128) {
             sendJsonError(socket, 400, "Bad Request", "bad_device", "设备标识无效，请在手机端重试")
             return
         }
-        if (payloadEnc.isEmpty()) {
-            sendJsonError(socket, 400, "Bad Request", "empty_payload", "同步数据为空，请在手机端重试")
+        val salt = decodeBase64(saltB64)
+        if (salt == null || salt.size != 16 || payloadEnc.isEmpty()) {
+            sendJsonError(socket, 400, "Bad Request", "empty_payload", "同步数据为空或不完整，请在手机端重试")
             return
         }
 
-        val token = extractToken(authorizationHeader, tokenHeader, queryParams, root)
-        if (token.isEmpty()) {
-            sendJsonError(socket, 401, "Unauthorized", "missing_token", "未授权：缺少同步令牌，请重新扫描电视二维码")
-            return
-        }
         val trustedRecord = synchronized(trustedLock) {
             val rec = trustedDevices[deviceId]
             if (rec != null && rec.expiresAt in 1..System.currentTimeMillis()) {
-                // 可信 token 过期：立即失效并删除记录，须重新扫码+电视确认。
                 trustedDevices.remove(deviceId)
                 persistTrustedDevicesLocked()
                 null
             } else rec
         }
-        val tokenMatchesTrusted = trustedRecord != null &&
-            constantTimeEquals(sha256Hex(token), trustedRecord.tokenHash)
-        val tokenValid = isTokenAuthorized(token) || tokenMatchesTrusted
-        if (!tokenValid) {
-            sendJsonError(socket, 401, "Unauthorized", "invalid_token", "令牌无效或已过期，请重新扫描电视二维码")
+        // 候选秘密：可信记录令牌（自动同步）与当前二维码令牌（首次/重新扫码）。
+        // pairing 候选含 token 本身，兼容二维码无 pairing 时手机端以 token 充当 pairing。
+        data class SecretCandidate(val token: String, val pairing: String, val fromTrusted: Boolean)
+        val candidates = mutableListOf<SecretCandidate>()
+        if (trustedRecord != null && trustedRecord.token.isNotBlank()) {
+            candidates.add(SecretCandidate(trustedRecord.token, trustedRecord.pairingCode, true))
+            candidates.add(SecretCandidate(trustedRecord.token, trustedRecord.token, true))
+        }
+        if (System.currentTimeMillis() < syncTokenExpiresAt) {
+            candidates.add(SecretCandidate(syncToken, syncPairingCode, false))
+            candidates.add(SecretCandidate(syncToken, syncToken, false))
+        }
+        var plaintext: String? = null
+        var used: SecretCandidate? = null
+        for (candidate in candidates.distinctBy { it.token to it.pairing }) {
+            val plain = decryptSyncPayloadV2(payloadEnc, salt, candidate.token, candidate.pairing, deviceId, confirm)
+            if (plain != null) {
+                plaintext = plain
+                used = candidate
+                break
+            }
+        }
+        val usedSecret = used
+        if (plaintext == null || usedSecret == null) {
+            // 含旧版可信记录（只有哈希、无令牌密文）无法 v2 认证的情形：明示重新扫码。
+            sendJsonError(socket, 401, "Unauthorized", "decrypt_failed",
+                "同步认证失败：配对已失效或版本不兼容，请重新扫描电视二维码")
             return
         }
-        // 首次同步必须经手机确认；已可信设备带同一 token 可免 confirm 自动同步。
+        val plainText = plaintext
+        val payloadJson = runCatching { JSONObject(plainText) }.getOrNull()
+        if (payloadJson == null || !isValidSyncPayload(payloadJson)) {
+            sendJsonError(socket, 400, "Bad Request", "bad_payload", "同步数据内容无效，请在手机端重试")
+            return
+        }
+        val sentAt = payloadJson.optLong("sentAt", 0L)
+        if (sentAt <= 0L || kotlin.math.abs(System.currentTimeMillis() - sentAt) > SYNC_CLOCK_SKEW_MS) {
+            sendJsonError(socket, 400, "Bad Request", "clock_skew",
+                "两台设备时间相差过大，请校准系统时间后重新同步")
+            return
+        }
+        // 防重放：同一 salt+payloadEnc 只接受一次（内存保留 15 分钟）。
+        val nonceKey = sha256Hex(saltB64 + "|" + payloadEnc)
+        val replayed = synchronized(seenSyncNonces) {
+            val now = System.currentTimeMillis()
+            seenSyncNonces.entries.removeAll { it.value <= now }
+            if (seenSyncNonces.containsKey(nonceKey)) true
+            else {
+                seenSyncNonces[nonceKey] = now + SYNC_NONCE_TTL_MS
+                false
+            }
+        }
+        if (replayed) {
+            sendJsonError(socket, 409, "Conflict", "replay", "同步请求已处理，请在手机端重新发起同步")
+            return
+        }
+
+        val tokenMatchesTrusted = trustedRecord != null &&
+            constantTimeEquals(sha256Hex(usedSecret.token), trustedRecord.tokenHash)
         if (!confirm && !tokenMatchesTrusted) {
             sendJsonError(socket, 403, "Forbidden", "confirm_required", "首次同步需要在手机上确认后重试")
             return
         }
 
-        val pairingCandidates = listOf(
-            root.optString("pairing", ""),
-            root.optString("pairingCode", ""),
-            root.optString("code", ""),
-            pairingHeader.orEmpty(),
-            queryParams["pairing"].orEmpty(),
-            queryParams["pairingCode"].orEmpty(),
-            if (tokenMatchesTrusted) trustedRecord?.pairingCode.orEmpty() else "",
-            if (constantTimeEquals(token, syncToken)) syncPairingCode else "",
-            pairingManager.getActiveCode().first
-        ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-
-        val decrypted = decryptSyncPayload(payloadEnc, token, pairingCandidates)
-        if (decrypted == null) {
-            sendJsonError(socket, 400, "Bad Request", "decrypt_failed", "同步数据解密失败，请重新扫码后重试")
-            return
-        }
-        val (plaintext, pairingUsed) = decrypted
-        val payloadJson = runCatching { JSONObject(plaintext) }.getOrNull()
-        if (payloadJson == null || !isValidSyncPayload(payloadJson)) {
-            sendJsonError(socket, 400, "Bad Request", "bad_payload", "同步数据内容无效，请在手机端重试")
-            return
-        }
-
-        // 未可信设备：必须电视端遥控确认后才 apply；可信设备（未过期、未撤销）免确认。
-        // 确认与 apply 在 syncLock 内串行，apply 等真完成才回 ok 并记可信。
         synchronized(syncLock) {
             if (!tokenMatchesTrusted) {
                 val confirmCallback = onSyncConfirmationRequest
@@ -520,7 +574,7 @@ class QrSubscriptionServer(
                 val summary = "订阅 ${payloadJson.optJSONArray("subscriptions")?.length() ?: 0}、" +
                     "挂载 ${payloadJson.optJSONArray("mounts")?.length() ?: 0}、" +
                     "历史 ${payloadJson.optJSONArray("history")?.length() ?: 0}、" +
-                    "收藏 ${payloadJson.optJSONArray("favorites")?.length() ?: 0}"
+                    "收藏 ${favoritesCount(payloadJson)}"
                 val approved = runCatching {
                     confirmCallback(
                         SyncConfirmationRequest(
@@ -536,32 +590,40 @@ class QrSubscriptionServer(
                 }
             }
 
-            // 明文字段 + 信封字段合并回调（见类注释）；confirm 置 true 表示服务端已核验
-            // “手机已确认且电视已确认，或可信设备自动同步”。
-            val forwarded = JSONObject(plaintext)
+            // 进程内桥接信封：TvMainActivity.applySyncPayload 现仍按 v1 信封再解密，
+            // 故用一次性内部 token/pairing 把已验证明文重新封装后回调；该信封永不
+            // 离开本进程。applySyncPayload 改为直接接受明文字段后应删除此桥接。
+            val bridgeToken = generateHexToken()
+            val bridgePairing = generateHexToken()
+            val bridgePlainText = normalizePayloadForApply(plainText)
+            val bridgePayloadEnc = encryptLegacyBridgePayload(bridgePlainText, bridgePairing, bridgeToken)
+            if (bridgePayloadEnc == null) {
+                sendJsonError(socket, 500, "Internal Server Error", "apply_failed", "电视端处理同步数据失败，请稍后重试")
+                return
+            }
+            val forwarded = JSONObject(bridgePlainText)
                 .put("v", 1)
                 .put("deviceId", deviceId)
                 .put("deviceName", deviceName)
                 .put("confirm", true)
-                .put("payloadEnc", payloadEnc)
-                .put("token", token)
-                .put("pairing", pairingUsed)
-                .put("pairingCode", pairingUsed)
+                .put("payloadEnc", bridgePayloadEnc)
+                .put("token", bridgeToken)
+                .put("pairing", bridgePairing)
+                .put("pairingCode", bridgePairing)
             val applied = runCatching { onSyncPayload(forwarded.toString()) }.getOrDefault(false)
             if (!applied) {
-                // apply 未注册/失败/超时：回错误且不记可信，手机不得显示同步成功。
                 sendJsonError(socket, 500, "Internal Server Error", "apply_failed", "电视端应用同步数据失败，请稍后重试")
                 return
             }
 
-            val persisted = rememberTrustedDevice(deviceId, deviceName, token, pairingUsed)
+            val persisted = rememberTrustedDevice(deviceId, deviceName, usedSecret.token, usedSecret.pairing)
             val counts = JSONObject()
                 .put("subscriptions", payloadJson.optJSONArray("subscriptions")?.length() ?: 0)
                 .put("mounts", payloadJson.optJSONArray("mounts")?.length() ?: 0)
                 .put("history", payloadJson.optJSONArray("history")?.length() ?: 0)
-                .put("favorites", payloadJson.optJSONArray("favorites")?.length() ?: 0)
+                .put("favorites", favoritesCount(payloadJson))
                 .put("hasSettings", payloadJson.optJSONObject("settings") != null)
-            val result = JSONObject()
+            val resultPlain = JSONObject()
                 .put("ok", true)
                 .put("message", "同步成功")
                 .put("trusted", true)
@@ -569,16 +631,95 @@ class QrSubscriptionServer(
                 .put("autoSync", tokenMatchesTrusted && !confirm)
                 .put("counts", counts)
                 .put("serverTime", System.currentTimeMillis())
-            sendJson(socket, 200, "OK", result)
+            // 成功响应加密回送，手机端验不过不报成功，中间人无法伪造同步成功。
+            val responseEnc = encryptSyncResponseV2(
+                resultPlain.toString(), salt, usedSecret.token, usedSecret.pairing, deviceId
+            )
+            if (responseEnc == null) {
+                sendJsonError(socket, 500, "Internal Server Error", "apply_failed",
+                    "电视端已应用同步但响应加密失败，请在手机端确认后勿重复推送")
+                return
+            }
+            sendJson(socket, 200, "OK", JSONObject()
+                .put("v", 2).put("ok", true).put("responseEnc", responseEnc))
+        }
+    }
+
+    /**
+     * 订阅推送（/api/push、/submit）的电视确认：复用同步确认弹窗与回调
+     * （初始焦点拒绝、60 秒超时拒绝由 TvMainActivity 实现）。无回调一律拒绝，
+     * 绝不静默应用。确认与应用在 syncLock 内串行，避免与全量同步弹窗互相覆盖；
+     * 确认通过后在同一锁内执行 apply，避免确认与应用之间被其他同步插入。
+     */
+    private fun confirmPushFromTv(name: String, replaceAll: Boolean, apply: () -> Unit): Boolean {
+        val confirmCallback = onSyncConfirmationRequest ?: return false
+        val summary = (if (replaceAll) "替换全部订阅为：" else "新增订阅：") + name.take(64)
+        return synchronized(syncLock) {
+            val approved = runCatching {
+                confirmCallback(
+                    SyncConfirmationRequest(
+                        deviceId = "lan-push",
+                        deviceName = "局域网推送",
+                        summary = summary
+                    )
+                )
+            }.getOrDefault(false)
+            if (approved) apply()
+            approved
         }
     }
 
     /** 明文结构校验：已知字段若出现必须类型正确，且至少含一类可同步数据。 */
+    /**
+     * 桥接字段归一（手机载荷 -> TvMainActivity.applySyncPayload 现有字段名）：
+     * mounts.serverUrl -> address（apply 只读 address，缺失会整条跳过挂载）、
+     * history.ts -> updatedAt。favorites 手机端为 {live,library} 键集合，
+     * apply 现只认 [{title,url}] 数组且键无法反推 URL，此项仍需 apply 端适配，
+     * 在此不伪造转换。归一失败回退原文，不阻断同步。
+     */
+    private fun normalizePayloadForApply(plainText: String): String = runCatching {
+        val payload = JSONObject(plainText)
+        payload.optJSONArray("mounts")?.let { mounts ->
+            for (i in 0 until mounts.length()) {
+                val mount = mounts.optJSONObject(i) ?: continue
+                if (mount.optString("address").isBlank() &&
+                    mount.optString("serverUrl").isNotBlank()
+                ) {
+                    mount.put("address", mount.optString("serverUrl"))
+                }
+            }
+        }
+        payload.optJSONArray("history")?.let { history ->
+            for (i in 0 until history.length()) {
+                val entry = history.optJSONObject(i) ?: continue
+                if (entry.optLong("updatedAt", 0L) <= 0L && entry.optLong("ts", 0L) > 0L) {
+                    entry.put("updatedAt", entry.optLong("ts"))
+                }
+            }
+        }
+        payload.toString()
+    }.getOrDefault(plainText)
+
+    /** 手机端 favorites 为 {live:[],library:[]} 对象，兼容旧数组形态计数。 */
+    private fun favoritesCount(payload: JSONObject): Int {
+        payload.optJSONArray("favorites")?.let { return it.length() }
+        val obj = payload.optJSONObject("favorites") ?: return 0
+        return (obj.optJSONArray("live")?.length() ?: 0) +
+            (obj.optJSONArray("library")?.length() ?: 0)
+    }
+
     private fun isValidSyncPayload(payload: JSONObject): Boolean {
         var hasAny = false
-        for (key in listOf("subscriptions", "mounts", "history", "favorites")) {
+        for (key in listOf("subscriptions", "mounts", "history")) {
             if (!payload.has(key) || payload.isNull(key)) continue
             if (payload.optJSONArray(key) == null) return false
+            hasAny = true
+        }
+        if (payload.has("favorites") && !payload.isNull("favorites")) {
+            // 手机端发 {live,library} 对象；旧形态为数组，两者都接受。
+            if (payload.optJSONArray("favorites") == null &&
+                payload.optJSONObject("favorites") == null
+            ) return false
             hasAny = true
         }
         if (payload.has("settings") && !payload.isNull("settings")) {
@@ -588,36 +729,89 @@ class QrSubscriptionServer(
         return hasAny
     }
 
-    /**
-     * 解密 payloadEnc：Base64(IV12 || AES-256-GCM 密文)，密钥 SHA-256(pairingCode+token)。
-     * 逐个候选配对码尝试，GCM 标签校验通过才返回（明文 to 实际配对码）。
-     */
-    private fun decryptSyncPayload(
-        payloadEnc: String,
-        token: String,
-        pairingCandidates: List<String>
-    ): Pair<String, String>? {
-        val raw = decodeBase64(payloadEnc) ?: return null
-        // IV 12 + GCM 标签 16 + 至少 "{}" 明文
-        if (raw.size <= 12 + 16) return null
-        val iv = raw.copyOfRange(0, 12)
-        val cipherBytes = raw.copyOfRange(12, raw.size)
-        for (pairing in pairingCandidates) {
-            val plain = runCatching {
-                val keyBytes = MessageDigest.getInstance("SHA-256")
-                    .digest((pairing + token).toByteArray(Charsets.UTF_8))
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(
-                    Cipher.DECRYPT_MODE,
-                    SecretKeySpec(keyBytes, "AES"),
-                    GCMParameterSpec(128, iv)
-                )
-                String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-            }.getOrNull()
-            if (plain != null) return plain to pairing
+    /** HKDF-SHA256（RFC 5869），仅用 javax.crypto.Mac 标准 API。 */
+    private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(salt, "HmacSHA256"))
+        val prk = mac.doFinal(ikm)
+        val out = ByteArrayOutputStream()
+        var previous = ByteArray(0)
+        var counter = 1
+        while (out.size() < length) {
+            mac.init(SecretKeySpec(prk, "HmacSHA256"))
+            mac.update(previous)
+            mac.update(info)
+            mac.update(counter.toByte())
+            previous = mac.doFinal()
+            out.write(previous)
+            counter++
         }
-        return null
+        return out.toByteArray().copyOf(length)
     }
+
+    private fun syncKeyV2(salt: ByteArray, token: String, pairing: String, info: String): SecretKeySpec {
+        val ikm = ("bulusky-sync-v2\n" + token + "\n" + pairing).toByteArray(Charsets.UTF_8)
+        return SecretKeySpec(hkdfSha256(ikm, salt, info.toByteArray(Charsets.UTF_8)), "AES")
+    }
+
+    /** v2 请求解密：Base64(IV12 || AES-256-GCM)，AAD 绑定 deviceId 与 confirm。 */
+    private fun decryptSyncPayloadV2(
+        payloadEnc: String,
+        salt: ByteArray,
+        token: String,
+        pairing: String,
+        deviceId: String,
+        confirm: Boolean
+    ): String? {
+        val raw = decodeBase64(payloadEnc) ?: return null
+        if (raw.size <= 12 + 16) return null
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                syncKeyV2(salt, token, pairing, "bulusky-sync-v2/request"),
+                GCMParameterSpec(128, raw.copyOfRange(0, 12))
+            )
+            cipher.updateAAD(
+                ("bulusky-sync-v2|" + deviceId + "|" + if (confirm) "1" else "0")
+                    .toByteArray(Charsets.UTF_8)
+            )
+            String(cipher.doFinal(raw.copyOfRange(12, raw.size)), Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    /** v2 成功响应加密：与请求不同 info/AAD，随机 IV，Base64(IV12 || 密文)。 */
+    private fun encryptSyncResponseV2(
+        plainJson: String,
+        salt: ByteArray,
+        token: String,
+        pairing: String,
+        deviceId: String
+    ): String? = runCatching {
+        val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            syncKeyV2(salt, token, pairing, "bulusky-sync-v2/response"),
+            GCMParameterSpec(128, iv)
+        )
+        cipher.updateAAD(("bulusky-sync-v2/response|" + deviceId).toByteArray(Charsets.UTF_8))
+        Base64.encodeToString(iv + cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+    }.getOrNull()
+
+    /**
+     * 进程内桥接封装（非网络协议）：按 TvMainActivity.applySyncPayload 现有
+     * v1 解密方式 SHA-256(pairing+token) 加密明文，仅供本进程回调使用。
+     */
+    private fun encryptLegacyBridgePayload(plainJson: String, pairing: String, token: String): String? =
+        runCatching {
+            val keyBytes = MessageDigest.getInstance("SHA-256")
+                .digest((pairing + token).toByteArray(Charsets.UTF_8))
+            val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+            Base64.encodeToString(iv + cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        }.getOrNull()
 
     /** 标准 Base64，兼容 URL-safe 与缺省填充；非法输入返回 null。 */
     private fun decodeBase64(value: String): ByteArray? = runCatching {
@@ -640,6 +834,7 @@ class QrSubscriptionServer(
             deviceId = deviceId,
             deviceName = deviceName,
             tokenHash = sha256Hex(token),
+            token = token,
             pairingCode = pairingCode,
             lastSeen = now,
             expiresAt = now + TRUSTED_TOKEN_TTL_MS
@@ -660,6 +855,8 @@ class QrSubscriptionServer(
                     .put("deviceId", record.deviceId)
                     .put("deviceName", record.deviceName)
                     .put("tokenHash", record.tokenHash)
+                    // v2 PSK 令牌只加密落盘；加密不可用存空串（下次重新扫码），不明文兜底。
+                    .put("tokenEnc", TvCrypto.encrypt(record.token))
                     // pairingCode 加密落盘（TvCrypto/KeyStore），不明文存储；
                     // 加密不可用时存空串，该设备下次需重新扫码而非明文兜底。
                     .put("pairingCodeEnc", TvCrypto.encrypt(record.pairingCode))
@@ -727,10 +924,17 @@ class QrSubscriptionServer(
                     needsMigrationPersist = true
                     continue
                 }
+                val tokenEnc = obj.optString("tokenEnc", "")
+                val recordToken = if (tokenEnc.isNotBlank()) TvCrypto.decrypt(tokenEnc) else ""
+                if (tokenEnc.isNotBlank() && recordToken.isBlank()) {
+                    // 解密失败不静默删记录：保留条目，该设备自动同步将认证失败并提示重新扫码。
+                    Log.w("BuluskySync", "trusted device token decrypt failed; re-scan required")
+                }
                 val record = TrustedDeviceRecord(
                     deviceId = deviceId,
                     deviceName = obj.optString("deviceName", ""),
                     tokenHash = tokenHash,
+                    token = recordToken,
                     pairingCode = if (enc.isNotBlank()) TvCrypto.decrypt(enc) else legacyPlain,
                     lastSeen = lastSeen,
                     expiresAt = expiresAt
@@ -753,10 +957,10 @@ class QrSubscriptionServer(
         return qrTokenValid || pairingManager.isBearerAuthorized("Bearer $token")
     }
 
+    /** token 只认 Authorization/X-Bulusky-Token 请求头，永不认 URL query 或 JSON 字段。 */
     private fun extractToken(
         authorizationHeader: String?,
         tokenHeader: String?,
-        queryParams: Map<String, String>,
         json: JSONObject?
     ): String {
         val auth = authorizationHeader.orEmpty().trim()
@@ -765,7 +969,6 @@ class QrSubscriptionServer(
             if (bearer.isNotEmpty()) return bearer
         }
         tokenHeader?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-        queryParams["token"]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
         return json?.optString("token", "")?.trim().orEmpty()
     }
 
@@ -914,19 +1117,15 @@ class QrSubscriptionServer(
         return map
     }
 
-    private fun indexHtml(notice: String?, isError: Boolean = false, token: String = ""): String {
+    private fun indexHtml(notice: String?, isError: Boolean = false): String {
         val msgClass = if (isError) "msg err" else "msg"
         val noticeHtml = if (!notice.isNullOrBlank()) {
             """<div class="$msgClass">${escapeHtml(notice)}</div>"""
         } else ""
-        val codeBlock = if (token.isBlank()) {
-            """
+        val codeBlock = """
               <label>电视端 6 位配对码（必填）</label>
               <input name="code" inputmode="numeric" maxlength="6" required placeholder="输入电视屏幕上的 6 位数字" />
             """.trimIndent()
-        } else {
-            """<input type="hidden" name="token" value="${escapeHtml(token)}" /><div class="paired">已通过配对认证，可直接继续推送</div>"""
-        }
         return """
             <!doctype html>
             <html lang="zh-CN">
@@ -997,6 +1196,8 @@ class QrSubscriptionServer(
         const val MAX_TRUSTED_DEVICES = 32
         const val SYNC_TOKEN_TTL_MS = 30L * 60L * 1000L
         const val TRUSTED_TOKEN_TTL_MS = 30L * 24L * 60L * 60L * 1000L
+        const val SYNC_CLOCK_SKEW_MS = 10L * 60L * 1000L
+        const val SYNC_NONCE_TTL_MS = 15L * 60L * 1000L
         const val TRUSTED_PREF_NAME = "bulusky_tv_trusted_devices"
         const val TRUSTED_PREF_KEY = "trusted_devices_json"
     }

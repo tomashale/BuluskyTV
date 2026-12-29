@@ -111,6 +111,18 @@ data class MediaServerMount(
 }
 
 /**
+ * 本地文件夹挂载（SAF OpenDocumentTree）：treeUri 为持久授权的 content:// 树地址，
+ * 只存本机（加密字段），不参与扫码同步（对方设备无此授权，同步过去也播不了）。
+ */
+data class LocalMount(
+    val treeUri: String = "",
+    val name: String = "",
+    val enabled: Boolean = true
+) {
+    fun mountKey(): String = "loc" + MobileCrypto.sha256Hex(treeUri.trim()).take(10)
+}
+
+/**
  * 已确认同步过的可信设备：地址 + token 哈希做身份识别；
  * token 本身只以 KeyStore 加密形式存本机（tokenEnc），供后续一键自动同步，
  * 明文 token 不落盘。
@@ -216,6 +228,8 @@ class MobileStore(context: Context) {
     /** 扫码导入的额外挂载（主槽 webDav/mediaServer 之外，多挂载并存不互覆盖）。 */
     var extraWebDavMounts: MutableList<WebDavMount> = mutableListOf()
     var extraMediaServers: MutableList<MediaServerMount> = mutableListOf()
+    /** 本地 SAF 文件夹挂载（可多个，与 WebDAV/媒体服务器并存）。 */
+    var localMounts: MutableList<LocalMount> = mutableListOf()
     var trustedDevices: MutableList<TrustedDevice> = mutableListOf()
     /** 本机设备标识（同步协议 deviceId），首次生成后持久化。 */
     var deviceId: String = ""
@@ -246,8 +260,12 @@ class MobileStore(context: Context) {
             it.serverUrl.isNotBlank() && (includeDisabled || it.enabled)
         }
 
+    fun allLocalMounts(includeDisabled: Boolean = false): List<LocalMount> =
+        localMounts.filter { it.treeUri.isNotBlank() && (includeDisabled || it.enabled) }
+
     fun mountCount(): Int =
-        allWebDavMounts(includeDisabled = true).size + allMediaServers(includeDisabled = true).size
+        allWebDavMounts(includeDisabled = true).size + allMediaServers(includeDisabled = true).size +
+            allLocalMounts(includeDisabled = true).size
 
     init { load() }
 
@@ -322,6 +340,16 @@ class MobileStore(context: Context) {
         extraMediaServers = mutableListOf()
         root.optJSONArray("extraMediaServers")?.let { arr ->
             for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { extraMediaServers.add(parseMediaServer(it)) }
+        }
+        localMounts = mutableListOf()
+        root.optJSONArray("localMounts")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val uri = MobileCrypto.decryptField(o.optString("treeUriEnc").ifBlank { o.optString("treeUri") })
+                if (uri.isNotBlank()) localMounts.add(
+                    LocalMount(uri, o.optString("name"), o.optBoolean("enabled", true))
+                )
+            }
         }
         trustedDevices = mutableListOf()
         root.optJSONArray("trustedDevices")?.let { arr ->
@@ -410,6 +438,12 @@ class MobileStore(context: Context) {
         root.put("mediaServer", mediaServerJson(mediaServer))
         root.put("extraWebDavMounts", JSONArray().apply { extraWebDavMounts.forEach { put(webDavJson(it)) } })
         root.put("extraMediaServers", JSONArray().apply { extraMediaServers.forEach { put(mediaServerJson(it)) } })
+        root.put("localMounts", JSONArray().apply {
+            localMounts.forEach { m ->
+                put(JSONObject().put("treeUriEnc", MobileCrypto.encryptField(m.treeUri))
+                    .put("name", m.name).put("enabled", m.enabled))
+            }
+        })
         root.put("trustedDevices", JSONArray().apply {
             trustedDevices.forEach { d ->
                 put(JSONObject().put("address", d.address).put("tokenHash", d.tokenHash)
@@ -632,6 +666,12 @@ class MobileStore(context: Context) {
                 if (idx >= 0) extraMediaServers[idx] = mount else extraMediaServers.add(mount)
             }
         }
+    }
+
+    /** 添加本地挂载：同 treeUri 去重更新（重新授权同一文件夹不产生重复挂载）。 */
+    fun saveLocalMount(mount: LocalMount) {
+        val idx = localMounts.indexOfFirst { it.treeUri == mount.treeUri }
+        if (idx >= 0) localMounts[idx] = mount else localMounts.add(mount)
     }
 
     /** 同步成功后记住可信设备（同地址覆盖更新），token/pairing 只存加密形式。 */

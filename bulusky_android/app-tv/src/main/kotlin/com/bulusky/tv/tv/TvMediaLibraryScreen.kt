@@ -18,6 +18,9 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items as lazyItems
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -34,6 +37,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -54,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -73,35 +78,87 @@ data class TvMediaItem(
     val episodes: List<Pair<String, String>> = emptyList()
 )
 
+private data class TvLocalEntry(
+    val docId: String, val name: String, val mime: String, val modifiedMs: Long
+)
+
+internal fun tvFormatMs(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600; val m = (totalSec % 3600) / 60; val sec = totalSec % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
+}
+
 @Composable
 fun TvMediaLibraryScreen(
-    onPlayVideo: (playUrl: String, title: String, headers: Map<String, String>) -> Unit,
+    // 播放回调带完整条目：主屏据此记历史（海报/refId）、续播与鉴权头，不丢上下文。
+    onPlayVideo: (item: TvMediaItem, episodeTitle: String?, playUrl: String, resumeMs: Long) -> Unit,
     onBack: () -> Unit = {},
     initialShowMountManager: Boolean = false,
     // 安全会话已解锁才显示受保护影视条目；未解锁一律隔离（与直播同一口径）。
     securityUnlocked: Boolean = false,
     // 主屏返回键分层信号：递增一次只关一层覆盖层，无覆盖层才退出影视库。
-    backRequestTick: Int = 0
+    backRequestTick: Int = 0,
+    // 影视收藏（主屏持久化）：详情层切换，卡片显示标记。
+    filmFavoriteIds: Set<String> = emptySet(),
+    onToggleFilmFavorite: (TvMediaItem) -> Unit = {},
+    // 扫描结果回传主屏缓存：顶栏搜索/收藏页搜挂载、收藏条目补鉴权头/选集。
+    onItemsChanged: (List<TvMediaItem>) -> Unit = {},
+    // 按播放 URL 查续播位置（主屏历史），详情/选集显示「继续播放」。
+    resumeMsForUrl: (String) -> Long = { 0L }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var mounts by remember { mutableStateOf(TvMountStore.load(context)) }
     var items by remember { mutableStateOf<List<TvMediaItem>>(emptyList()) }
-    var statusText by remember { mutableStateOf("正在加载影视库...") }
+    var statusText by remember { mutableStateOf(TvMountStore.lastLoadError ?: "正在加载影视库...") }
     var isScanning by remember { mutableStateOf(false) }
     var showMountManager by remember { mutableStateOf(initialShowMountManager) }
     var editingMount by remember { mutableStateOf<TvMount?>(null) }
     var episodeItem by remember { mutableStateOf<TvMediaItem?>(null) }
+    var detailItem by remember { mutableStateOf<TvMediaItem?>(null) }
+    // 焦点记忆：记录最后聚焦的海报卡，详情/选集/挂载层关闭后把焦点还给它，
+    // 遥控焦点不消失（卡已滚出组合时回退初始焦点）。
+    var lastFocusedItemId by remember { mutableStateOf<String?>(null) }
+    val cardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val initialFocus = remember { FocusRequester() }
+    var initialFocusDone by remember { mutableStateOf(false) }
+    var overlayWasOpen by remember { mutableStateOf(false) }
 
-    // 返回分层：表单 > 选集 > 挂载管理 > 退出影视库，逐级关闭不被吞、不跳级。
+    // 返回分层：表单 > 选集 > 详情 > 挂载管理 > 退出影视库，逐级关闭不被吞、不跳级。
     fun handleLibraryBack() {
         when {
             editingMount != null -> editingMount = null
             episodeItem != null -> episodeItem = null
+            detailItem != null -> detailItem = null
             showMountManager -> showMountManager = false
             else -> onBack()
         }
+    }
+    val overlayOpen = editingMount != null || episodeItem != null ||
+        detailItem != null || showMountManager
+    LaunchedEffect(overlayOpen) {
+        if (overlayOpen) {
+            overlayWasOpen = true
+        } else if (overlayWasOpen) {
+            overlayWasOpen = false
+            delay(60L)
+            val target = lastFocusedItemId?.let { cardFocusRequesters[it] }
+            val restored = target != null &&
+                runCatching { target.requestFocus() }.isSuccess
+            if (!restored) runCatching { initialFocus.requestFocus() }
+        }
+    }
+    LaunchedEffect(Unit) {
+        delay(80L)
+        if (!initialFocusDone) {
+            initialFocusDone = true
+            // 挂载管理直达时不抢其初始焦点，关闭后由焦点还原逻辑接回。
+            if (!showMountManager) runCatching { initialFocus.requestFocus() }
+        }
+    }
+    LaunchedEffect(items) {
+        if (items.isNotEmpty()) onItemsChanged(items)
     }
     BackHandler { handleLibraryBack() }
     val initialBackTick = remember { backRequestTick }
@@ -124,7 +181,9 @@ fun TvMediaLibraryScreen(
 
     fun persistMounts(next: List<TvMount>) {
         mounts = next
-        TvMountStore.save(context, next)
+        if (!TvMountStore.save(context, next)) {
+            statusText = TvMountStore.lastSaveError ?: "挂载记录保存失败，旧记录已保留"
+        }
         clearLegacyPlaintextCredentials()
     }
 
@@ -216,13 +275,67 @@ fun TvMediaLibraryScreen(
         }
     }
 
-    val filtered = remember(items, selCat, selSort, selGenre, selRegion, selYear, securityUnlocked) {
-        val visible = if (securityUnlocked) items else items.filter { item ->
+    val visibleItems = remember(items, securityUnlocked) {
+        if (securityUnlocked) items else items.filter { item ->
             !TvPinLockManager.isTitleProtected(
                 context, item.title, item.category, item.genre, item.subText
             )
         }
-        val base = visible.filter { item ->
+    }
+    // Hero 精选：只取真实挂载条目且有真实海报的，按真实更新时间取前 8；
+    // 无海报/无挂载时整行隐藏，绝不造假海报或假评分；受保护条目已在 visibleItems 隔离。
+    val heroItems = remember(visibleItems) {
+        visibleItems.filter { it.posterUrl.isNotBlank() }
+            .distinctBy { it.id }
+            .sortedByDescending { it.updatedAt }
+            .take(8)
+    }
+    val showHero = heroItems.isNotEmpty() && selCat == "全部" && selGenre == "全部" &&
+        selRegion == "全部" && selYear == "全部"
+
+    // 筛选选项来自真实元数据：只列挂载条目实际出现的分类/类型/地区/年份，
+    // 含「未知」使无元数据条目也可达；不写死不存在的选项。
+    fun realOptions(values: List<String>, preferred: List<String>): List<String> {
+        val present = values.filter { it.isNotBlank() }.distinct()
+        val ordered = preferred.filter { present.contains(it) } +
+            present.filter { it !in preferred }.sorted()
+        return listOf("全部") + ordered
+    }
+    val categoryOptions = remember(visibleItems) {
+        realOptions(
+            visibleItems.map { it.category },
+            listOf("电视剧", "电影", "动漫", "综艺", "演唱会", "纪录片")
+        )
+    }
+    val genreOptions = remember(visibleItems) {
+        realOptions(
+            visibleItems.map { it.genre },
+            listOf("剧情", "喜剧", "动作", "爱情", "惊悚", "犯罪", "悬疑", "战争", "科幻", "动画")
+        )
+    }
+    val regionOptions = remember(visibleItems) {
+        realOptions(
+            visibleItems.map { it.region },
+            listOf("中国大陆", "中国香港", "中国台湾", "新加坡", "欧美", "美国", "韩国", "日本", "泰国")
+        )
+    }
+    val yearOptions = remember(visibleItems) {
+        val years = visibleItems.mapNotNull { it.year.toIntOrNull() }
+            .filter { it in 1900..2100 }.distinct().sortedDescending()
+        val decades = years.map { (it / 10) * 10 }.distinct().sortedDescending()
+            .map { "${it}年代" }
+        listOf("全部") + years.map { it.toString() } + decades
+    }
+    // 扫描后选项变化时，失效的已选筛选回退「全部」，不留选不中的死状态。
+    LaunchedEffect(categoryOptions, genreOptions, regionOptions, yearOptions) {
+        if (selCat !in categoryOptions) selCat = "全部"
+        if (selGenre !in genreOptions) selGenre = "全部"
+        if (selRegion !in regionOptions) selRegion = "全部"
+        if (selYear !in yearOptions) selYear = "全部"
+    }
+
+    val filtered = remember(visibleItems, selCat, selSort, selGenre, selRegion, selYear) {
+        val base = visibleItems.filter { item ->
             val matchCat = selCat == "全部" || item.category == selCat
             val matchGenre = selGenre == "全部" || item.genre == selGenre
             val matchRegion = selRegion == "全部" || item.region == selRegion
@@ -238,7 +351,16 @@ fun TvMediaLibraryScreen(
             matchCat && matchGenre && matchRegion && matchYear
         }
         when (selSort) {
-            "最新上映" -> base.sortedByDescending { it.year }
+            // 评分排序只用真实评分（NFO/Emby/Jellyfin），无评分一律最后，绝不编造。
+            "影片评分" -> base.sortedWith(
+                compareByDescending<TvMediaItem> {
+                    it.rating.toDoubleOrNull() ?: Double.NEGATIVE_INFINITY
+                }.thenByDescending { it.updatedAt }
+            )
+            "最新上映" -> base.sortedWith(
+                compareByDescending<TvMediaItem> { it.year.toIntOrNull() ?: -1 }
+                    .thenByDescending { it.updatedAt }
+            )
             else -> base.sortedByDescending { it.updatedAt }
         }
     }
@@ -250,8 +372,8 @@ fun TvMediaLibraryScreen(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF1F222E).copy(alpha = 0.72f),
-                        Color(0xFF12141B).copy(alpha = 0.88f)
+                        Color(0xFF0B0E14).copy(alpha = 0.55f),
+                        Color(0xFF0D111C).copy(alpha = 0.72f)
                     )
                 )
             )
@@ -296,11 +418,25 @@ fun TvMediaLibraryScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            TvFilterPillRow("分类", listOf("全部", "电视剧", "电影", "动漫", "综艺", "演唱会", "纪录片"), selCat) { selCat = it }
-            TvFilterPillRow("排序", listOf("最新更新", "最新上映"), selSort) { selSort = it }
-            TvFilterPillRow("类型", listOf("全部", "剧情", "喜剧", "动作", "爱情", "惊悚", "犯罪", "悬疑", "战争", "科幻", "动画"), selGenre) { selGenre = it }
-            TvFilterPillRow("地区", listOf("全部", "中国大陆", "中国香港", "中国台湾", "新加坡", "欧美", "美国", "韩国", "日本", "泰国"), selRegion) { selRegion = it }
-            TvFilterPillRow("年份", listOf("全部", "2020年代", "2026", "2025", "2024", "2023", "2022", "2021", "2020", "2010年代"), selYear) { selYear = it }
+            if (showHero) {
+                TvHeroRow(
+                    items = heroItems,
+                    firstCardModifier = Modifier.focusRequester(initialFocus),
+                    onFocused = { lastFocusedItemId = it.id },
+                    onOpen = { detailItem = it }
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            TvFilterPillRow(
+                "分类", categoryOptions, selCat,
+                firstOptionModifier = if (showHero) Modifier
+                    else Modifier.focusRequester(initialFocus)
+            ) { selCat = it }
+            TvFilterPillRow("排序", listOf("最新更新", "最新上映", "影片评分"), selSort) { selSort = it }
+            TvFilterPillRow("类型", genreOptions, selGenre) { selGenre = it }
+            TvFilterPillRow("地区", regionOptions, selRegion) { selRegion = it }
+            TvFilterPillRow("年份", yearOptions, selYear) { selYear = it }
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -333,13 +469,12 @@ fun TvMediaLibraryScreen(
                     items(filtered, key = { it.id }) { item ->
                         TvPosterCard(
                             item = item,
-                            onClick = {
-                                when {
-                                    item.episodes.size > 1 -> episodeItem = item
-                                    item.playUrl.isNotBlank() ->
-                                        onPlayVideo(item.playUrl, item.title, item.headers)
-                                }
-                            }
+                            modifier = Modifier.focusRequester(
+                                cardFocusRequesters.getOrPut(item.id) { FocusRequester() }
+                            ),
+                            isFavorite = filmFavoriteIds.contains(item.id),
+                            onFocused = { lastFocusedItemId = item.id },
+                            onClick = { detailItem = item }
                         )
                     }
                 }
@@ -389,13 +524,30 @@ fun TvMediaLibraryScreen(
             )
         }
 
+        detailItem?.let { item ->
+            TvMediaDetailOverlay(
+                item = item,
+                isFavorite = filmFavoriteIds.contains(item.id),
+                resumeMs = resumeMsForUrl(item.playUrl),
+                onDismiss = { detailItem = null },
+                onPlay = {
+                    if (item.episodes.size > 1) {
+                        episodeItem = item
+                    } else if (item.playUrl.isNotBlank()) {
+                        onPlayVideo(item, null, item.playUrl, resumeMsForUrl(item.playUrl))
+                    }
+                },
+                onToggleFavorite = { onToggleFilmFavorite(item) }
+            )
+        }
+
         episodeItem?.let { item ->
             TvEpisodeOverlay(
                 item = item,
+                resumeMsForUrl = resumeMsForUrl,
                 onDismiss = { episodeItem = null },
                 onPlay = { title, url ->
-                    episodeItem = null
-                    onPlayVideo(url, "${item.title} · $title", item.headers)
+                    onPlayVideo(item, title, url, resumeMsForUrl(url))
                 }
             )
         }
@@ -403,7 +555,7 @@ fun TvMediaLibraryScreen(
 }
 
 /** 本地目录扫描（SAF 授权目录，DocumentsContract 递归列举视频与同名海报）。 */
-private suspend fun scanLocalTree(
+internal suspend fun scanLocalTree(
     context: android.content.Context,
     mount: TvMount
 ): List<TvMediaItem> = withContext(Dispatchers.IO) {
@@ -415,25 +567,32 @@ private suspend fun scanLocalTree(
     val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
         ?: return@withContext emptyList()
 
-    fun listChildren(docId: String): List<Triple<String, String, String>> {
+    fun listChildren(docId: String): List<TvLocalEntry> {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
-        val rows = mutableListOf<Triple<String, String, String>>()
+        val rows = mutableListOf<TvLocalEntry>()
         runCatching {
             context.contentResolver.query(
                 childrenUri,
                 arrayOf(
                     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
                 ),
                 null, null, null
             )?.use { cursor ->
+                val modIdx = cursor.getColumnIndex(
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                )
                 while (cursor.moveToNext()) {
                     rows.add(
-                        Triple(
-                            cursor.getString(0).orEmpty(),
-                            cursor.getString(1).orEmpty(),
-                            cursor.getString(2).orEmpty()
+                        TvLocalEntry(
+                            docId = cursor.getString(0).orEmpty(),
+                            name = cursor.getString(1).orEmpty(),
+                            mime = cursor.getString(2).orEmpty(),
+                            modifiedMs = if (modIdx >= 0) {
+                                runCatching { cursor.getLong(modIdx) }.getOrDefault(0L)
+                            } else 0L
                         )
                     )
                 }
@@ -446,9 +605,12 @@ private suspend fun scanLocalTree(
         if (depth > 6 || out.size >= 2000) return
         val children = listChildren(docId)
         val posters = children.filter {
-            it.second.substringAfterLast('.', "").lowercase() in imageExt
-        }.associateBy { it.second.substringBeforeLast('.').lowercase() }
-        for ((childId, name, mime) in children) {
+            it.name.substringAfterLast('.', "").lowercase() in imageExt
+        }.associateBy { it.name.substringBeforeLast('.').lowercase() }
+        for (child in children) {
+            val childId = child.docId
+            val name = child.name
+            val mime = child.mime
             if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                 walk(childId, depth + 1)
             } else {
@@ -457,7 +619,7 @@ private suspend fun scanLocalTree(
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                     val title = name.substringBeforeLast('.')
                     val poster = posters[title.lowercase()]?.let {
-                        DocumentsContract.buildDocumentUriUsingTree(treeUri, it.first).toString()
+                        DocumentsContract.buildDocumentUriUsingTree(treeUri, it.docId).toString()
                     }.orEmpty()
                     out.add(
                         TvMediaItem(
@@ -471,7 +633,9 @@ private suspend fun scanLocalTree(
                             subText = "本地目录",
                             posterUrl = poster,
                             playUrl = docUri.toString(),
-                            updatedAt = System.currentTimeMillis()
+                            // 真实文件修改时间；提供方未给时才回退扫描时刻。
+                            updatedAt = child.modifiedMs.takeIf { it > 0L }
+                                ?: System.currentTimeMillis()
                         )
                     )
                 }
@@ -482,13 +646,15 @@ private suspend fun scanLocalTree(
     out
 }
 
+/** 真实海报加载（带条目 headers）；无海报/加载失败不渲染假图，由调用方占位。 */
 @Composable
-private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
+internal fun TvLibraryPoster(
+    item: TvMediaItem,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop
+) {
     val context = LocalContext.current
-    var isFocused by remember { mutableStateOf(false) }
     var posterBitmap by remember(item.posterUrl) { mutableStateOf<Bitmap?>(null) }
-
-    // 海报带条目真实 headers（WebDAV Basic / Emby Authorization）加载，需登录的库不再空白。
     LaunchedEffect(item.posterUrl, item.headers) {
         posterBitmap = if (item.posterUrl.isNotBlank()) {
             TvWebDavScanner.loadPosterBitmap(
@@ -496,10 +662,37 @@ private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
             )
         } else null
     }
+    val bmp = posterBitmap
+    if (bmp != null) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = item.title,
+            contentScale = contentScale,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+internal fun TvPosterCard(
+    item: TvMediaItem,
+    modifier: Modifier = Modifier,
+    isFavorite: Boolean = false,
+    onFocused: () -> Unit = {},
+    onClick: () -> Unit
+) {
+    var isFocused by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier
-            .onFocusChanged { isFocused = it.isFocused }
+        modifier = modifier
+            .graphicsLayer {
+                val sc = if (isFocused) 1.05f else 1f
+                scaleX = sc; scaleY = sc
+            }
+            .onFocusChanged {
+                isFocused = it.isFocused
+                if (it.isFocused) onFocused()
+            }
             .clickable { onClick() }
     ) {
         Box(
@@ -513,14 +706,8 @@ private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
                     shape = RoundedCornerShape(10.dp)
                 )
         ) {
-            val bmp = posterBitmap
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = item.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
+            if (item.posterUrl.isNotBlank()) {
+                TvLibraryPoster(item, Modifier.fillMaxSize())
             } else {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
@@ -530,6 +717,16 @@ private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
                         fontWeight = FontWeight.Bold
                     )
                 }
+            }
+            if (isFavorite) {
+                Text(
+                    text = "♥",
+                    color = Color(0xFF38E1FF),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                        .padding(end = 8.dp, top = 6.dp)
+                )
             }
             if (item.rating.isNotBlank()) {
                 Box(
@@ -564,7 +761,10 @@ private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
             overflow = TextOverflow.Ellipsis
         )
         Text(
-            text = item.subText,
+            text = listOf(
+                item.subText,
+                if (item.episodes.size > 1) "共 ${item.episodes.size} 集" else ""
+            ).filter { it.isNotBlank() }.distinct().joinToString(" · "),
             color = Color(0x88FFFFFF),
             fontSize = 12.sp,
             maxLines = 1,
@@ -574,7 +774,7 @@ private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
 }
 
 @Composable
-private fun TvActionCapsule(
+internal fun TvActionCapsule(
     label: String,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
@@ -611,6 +811,7 @@ private fun TvFilterPillRow(
     label: String,
     options: List<String>,
     selected: String,
+    firstOptionModifier: Modifier = Modifier,
     onSelect: (String) -> Unit
 ) {
     Row(
@@ -634,11 +835,11 @@ private fun TvFilterPillRow(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            options.forEach { opt ->
+            options.forEachIndexed { optIndex, opt ->
                 val isSel = opt == selected
                 var isFocused by remember { mutableStateOf(false) }
                 Box(
-                    modifier = Modifier
+                    modifier = (if (optIndex == 0) firstOptionModifier else Modifier)
                         .then(
                             when {
                                 isSel -> Modifier.clip(RoundedCornerShape(18.dp))
@@ -754,8 +955,9 @@ private fun TvMountManagerOverlay(
 }
 
 @Composable
-private fun TvEpisodeOverlay(
+internal fun TvEpisodeOverlay(
     item: TvMediaItem,
+    resumeMsForUrl: (String) -> Long = { 0L },
     onDismiss: () -> Unit,
     onPlay: (String, String) -> Unit
 ) {
@@ -778,8 +980,9 @@ private fun TvEpisodeOverlay(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item.episodes.forEachIndexed { index, (title, url) ->
+                    val resume = resumeMsForUrl(url)
                     TvActionCapsule(
-                        label = title,
+                        label = if (resume > 0L) "$title · 看到 ${tvFormatMs(resume)}" else title,
                         modifier = if (index == 0) Modifier.focusRequester(firstFocus) else Modifier
                     ) { onPlay(title, url) }
                 }
@@ -1063,6 +1266,200 @@ private fun TvMountFormOverlay(
                 ) {
                     keyboard?.hide()
                     onSaved(candidate())
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Hero 精选行（v16 组E）：真实挂载海报横幅轮播，6 秒自动推进；
+ * 焦点进入行内即暂停自动推进，遥控左右选、OK 进详情。不造假海报/评分。
+ */
+@Composable
+private fun TvHeroRow(
+    items: List<TvMediaItem>,
+    firstCardModifier: Modifier = Modifier,
+    onFocused: (TvMediaItem) -> Unit,
+    onOpen: (TvMediaItem) -> Unit
+) {
+    val listState = rememberLazyListState()
+    var focusedId by remember { mutableStateOf<String?>(null) }
+    var index by remember { mutableIntStateOf(0) }
+    LaunchedEffect(items.size, focusedId) {
+        if (items.size > 1 && focusedId == null) {
+            while (true) {
+                delay(6000L)
+                index = (index + 1) % items.size
+                runCatching { listState.animateScrollToItem(index) }
+            }
+        }
+    }
+    Column {
+        Text(
+            text = "精选",
+            color = Color.White,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        LazyRow(
+            state = listState,
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            lazyItems(items, key = { it.id }) { item ->
+                var isFocused by remember(item.id) { mutableStateOf(false) }
+                Box(
+                    modifier = (if (item.id == items.first().id) firstCardModifier else Modifier)
+                        .width(320.dp)
+                        .height(150.dp)
+                        .graphicsLayer {
+                            val sc = if (isFocused) 1.04f else 1f
+                            scaleX = sc; scaleY = sc
+                        }
+                        .tvGlassSurface(LocalTvGlassSpec.current, 14, Color(0xFF232838))
+                        .border(
+                            width = if (isFocused) 2.5.dp else 0.dp,
+                            color = if (isFocused) Color(0xFF38E1FF) else Color.Transparent,
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .onFocusChanged {
+                            isFocused = it.isFocused
+                            if (it.isFocused) {
+                                focusedId = item.id
+                                index = items.indexOf(item).coerceAtLeast(0)
+                                onFocused(item)
+                            } else if (focusedId == item.id) {
+                                focusedId = null
+                            }
+                        }
+                        .clickable { onOpen(item) }
+                ) {
+                    TvLibraryPoster(item, Modifier.fillMaxSize())
+                    Box(
+                        modifier = Modifier.fillMaxSize().background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color(0xB3000000)
+                                )
+                            )
+                        )
+                    )
+                    Column(
+                        modifier = Modifier.align(Alignment.BottomStart)
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = item.title,
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val meta = listOf(
+                            item.year, item.category,
+                            if (item.rating.isNotBlank()) "★ ${item.rating}" else "",
+                            if (item.episodes.size > 1) "共 ${item.episodes.size} 集" else ""
+                        ).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (meta.isNotBlank()) {
+                            Text(
+                                text = meta,
+                                color = Color(0xCCFFFFFF),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 影视详情层：真实海报+真实元数据（缺失不显示、不编造），
+ * 播放/选集、收藏切换、关闭；初始焦点在播放按钮。
+ */
+@Composable
+internal fun TvMediaDetailOverlay(
+    item: TvMediaItem,
+    isFavorite: Boolean,
+    resumeMs: Long,
+    onDismiss: () -> Unit,
+    onPlay: () -> Unit,
+    onToggleFavorite: () -> Unit
+) {
+    val playFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color(0xB3000000)),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            modifier = Modifier
+                .width(760.dp)
+                .tvGlassSurface(LocalTvGlassSpec.current, 18, Color(0xFF1E2230).copy(alpha = 0.96f))
+                .padding(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            Box(
+                modifier = Modifier.width(180.dp).height(270.dp)
+                    .tvGlassSurface(LocalTvGlassSpec.current, 12, Color(0xFF232838))
+            ) {
+                if (item.posterUrl.isNotBlank()) {
+                    TvLibraryPoster(item, Modifier.fillMaxSize())
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = item.title.take(2),
+                            color = Color(0x66FFFFFF),
+                            fontSize = 30.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    item.title, color = Color.White, fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = listOf(
+                    item.year, item.category, item.genre, item.region,
+                    if (item.rating.isNotBlank()) "★ ${item.rating}" else "",
+                    if (item.episodes.size > 1) "共 ${item.episodes.size} 集" else ""
+                ).filter { it.isNotBlank() && it != "未知" }.distinct()
+                    .joinToString(" · ")
+                if (meta.isNotBlank()) {
+                    Text(meta, color = Color(0xCCFFFFFF), fontSize = 14.sp)
+                }
+                if (item.subText.isNotBlank()) {
+                    Text(
+                        item.subText, color = Color(0x99FFFFFF), fontSize = 13.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvActionCapsule(
+                        label = when {
+                            item.episodes.size > 1 -> "选集播放"
+                            resumeMs > 0L -> "继续播放 ${tvFormatMs(resumeMs)}"
+                            else -> "播放"
+                        },
+                        modifier = Modifier.focusRequester(playFocus)
+                    ) { onPlay() }
+                    TvActionCapsule(
+                        label = if (isFavorite) "♥ 已收藏" else "♡ 收藏影片"
+                    ) { onToggleFavorite() }
+                    TvActionCapsule(label = "关闭") { onDismiss() }
                 }
             }
         }

@@ -54,6 +54,7 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("com.google.zxing:core:3.5.3")
     implementation(project(":core-domain"))
     implementation(project(":core-data"))

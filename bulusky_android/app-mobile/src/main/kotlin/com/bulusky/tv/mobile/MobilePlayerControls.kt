@@ -46,6 +46,8 @@ import androidx.media3.common.TrackSelectionOverride
 import com.bulusky.tv.player.Media3PlayerAdapter
 import kotlinx.coroutines.delay
 import kotlin.math.abs
+import com.bulusky.tv.mobile.ui.GlassState
+import com.bulusky.tv.mobile.ui.buluskyGlassSurface
 
 private fun formatMs(ms: Long): String {
     if (ms <= 0L) return "00:00"
@@ -74,7 +76,9 @@ fun PlayerControlsOverlay(
     isLiveHint: Boolean,
     modifier: Modifier = Modifier,
     onFullscreen: (() -> Unit)? = null,
-    onNotice: (String) -> Unit = {}
+    onNotice: (String) -> Unit = {},
+    glass: GlassState? = null,
+    onTapChrome: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var controlsVisible by remember { mutableStateOf(true) }
@@ -127,6 +131,8 @@ fun PlayerControlsOverlay(
             .clickable {
                 controlsVisible = !controlsVisible
                 lastTapAt = System.currentTimeMillis()
+                // 沉浸顶栏与控件同一次点按一起显/隐（v16 组D）
+                onTapChrome?.invoke()
             }
             .pointerInput(isLive, seekable, durationMs, viewWidth, viewHeight) {
                 var totalX = 0f
@@ -211,7 +217,12 @@ fun PlayerControlsOverlay(
         if (controlsVisible) {
             Column(
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .background(Color(0x80000000))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .then(
+                        // 浮动玻璃控件条（采样内容层）；无玻璃状态时半透明黑降级
+                        if (glass != null) Modifier.buluskyGlassSurface(glass, 18.dp)
+                        else Modifier.background(Color(0x80000000), RoundedCornerShape(18.dp))
+                    )
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 if (seekable) {

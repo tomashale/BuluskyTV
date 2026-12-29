@@ -24,6 +24,68 @@ fun fixedCategoriesOf(name: String, group: String): Set<String> {
     return out
 }
 
+/**
+ * 国家/语言二级钻取（v16 组D）：只从订阅真实频道名/分组里按关键词归类，
+ * 选项只列实际命中的（无频道不出现），不打包/不编造 iptv-org 数据。
+ * 未命中任何二级项的频道仍在「全部」与一级分类中，不丢失。
+ */
+private val countrySubKeywords: List<Pair<String, List<String>>> = listOf(
+    "中国大陆" to listOf("央视", "卫视", "cctv", "中国", "china"),
+    "香港" to listOf("香港", "hong kong", "hk "),
+    "台湾" to listOf("台湾", "taiwan"),
+    "澳门" to listOf("澳门", "macau", "macao"),
+    "美国" to listOf("美国", "usa", "america"),
+    "英国" to listOf("英国", "uk ", "britain", "bbc"),
+    "日本" to listOf("日本", "japan", "nhk"),
+    "韩国" to listOf("韩国", "korea", "kbs", "mbc", "sbs"),
+    "法国" to listOf("法国", "france"),
+    "德国" to listOf("德国", "germany", "deutsch"),
+    "印度" to listOf("印度", "india"),
+    "阿拉伯" to listOf("阿拉伯", "arabic", "阿语", "al jazeera")
+)
+
+private val languageSubKeywords: List<Pair<String, List<String>>> = listOf(
+    "中文" to listOf("中文", "国语", "普通话", "华语"),
+    "粤语" to listOf("粤语", "广东话", "cantonese"),
+    "英语" to listOf("english", "英语", "英文"),
+    "法语" to listOf("法语", "french", "français"),
+    "阿拉伯语" to listOf("阿拉伯语", "阿语", "arabic"),
+    "俄语" to listOf("俄语", "russian", "русский"),
+    "日语" to listOf("日语", "japanese"),
+    "韩语" to listOf("韩语", "korean"),
+    "西班牙语" to listOf("西班牙语", "spanish", "español"),
+    "维语" to listOf("维语", "uyghur"),
+    "藏语" to listOf("藏语", "tibetan"),
+    "蒙语" to listOf("蒙语", "mongolian"),
+    "闽南语" to listOf("闽南", "minnan"),
+    "客家话" to listOf("客家", "hakka")
+)
+
+private fun subKeywordsFor(category: String): List<Pair<String, List<String>>> = when (category) {
+    "国家" -> countrySubKeywords
+    "语言" -> languageSubKeywords
+    else -> emptyList()
+}
+
+/** 该一级分类下实际有频道的二级选项（保持预设顺序）。 */
+fun liveSubFilterOptions(category: String, channels: List<MergedChannel>): List<String> {
+    val table = subKeywordsFor(category)
+    if (table.isEmpty()) return emptyList()
+    return table.filter { (_, keywords) ->
+        channels.any { ch ->
+            val text = (ch.group + " " + ch.name).lowercase()
+            keywords.any { text.contains(it) }
+        }
+    }.map { it.first }
+}
+
+/** 频道是否命中某个二级选项（真实名/分组关键词匹配）。 */
+fun matchesLiveSubFilter(category: String, sub: String, name: String, group: String): Boolean {
+    val keywords = subKeywordsFor(category).firstOrNull { it.first == sub }?.second ?: return false
+    val text = (group + " " + name).lowercase()
+    return keywords.any { text.contains(it) }
+}
+
 private val sensitiveGroupRegex = Regex("(?i)(成人|18\\+|福利|午夜|情色|伦理|adult|nsfw|xxx)")
 
 fun isSensitiveGroup(group: String): Boolean = sensitiveGroupRegex.containsMatchIn(group.trim())

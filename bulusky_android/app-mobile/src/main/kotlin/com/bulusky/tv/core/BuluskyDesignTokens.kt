@@ -10,7 +10,8 @@ object BuluskyDesignTokens {
     const val BG_SURFACE: Long = 0xFF141923
     const val BG_SURFACE_ELEVATED: Long = 0xFF1C2331
     const val BORDER_SUBTLE: Long = 0x1FFFFFFF
-    const val FOCUS_RING_COLOR: Long = 0xFF4DA3FF
+    const val BRAND_CYAN: Long = 0xFF38E1FF
+    const val FOCUS_RING_COLOR: Long = BRAND_CYAN
 
     // 文本层级
     const val TEXT_PRIMARY: Long = 0xFFF2F5FA

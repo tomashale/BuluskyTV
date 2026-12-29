@@ -39,6 +39,20 @@ class MobileEpg(cacheDir: File) {
         return current to next
     }
 
+    /** 当前节目进度 0..1（真实 XMLTV 起止时间；无当前节目返回 null，UI 不画假进度）。 */
+    fun nowProgress(tvgId: String, channelName: String, nowMs: Long = System.currentTimeMillis()): Float? {
+        if (programCount == 0) return null
+        val programs = engine.lookup(tvgId.ifBlank { null }, channelName)
+        for (prog in programs) {
+            val start = parseXmltvTime(prog.start) ?: continue
+            val stop = parseXmltvTime(prog.stop) ?: continue
+            if (nowMs in start until stop && stop > start) {
+                return ((nowMs - start).toFloat() / (stop - start).toFloat()).coerceIn(0f, 1f)
+            }
+        }
+        return null
+    }
+
     fun nowNextText(tvgId: String, channelName: String): String {
         val (current, next) = nowNext(tvgId, channelName)
         val parts = mutableListOf<String>()

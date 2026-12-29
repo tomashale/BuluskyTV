@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,6 +51,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.bulusky.tv.mobile.ui.BuluskyGlassCapsule
 import com.bulusky.tv.mobile.ui.GlassState
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -363,8 +363,8 @@ fun MountImportPreviewDialog(
                         ImportKind.JELLYFIN to "Jellyfin",
                         ImportKind.SUBSCRIPTION to "直播订阅"
                     ).forEach { (k, label) ->
-                        FilterChip(selected = kind == k, onClick = { kind = k; errorText = null },
-                            label = { Text(label, fontSize = 12.sp) })
+                        BuluskyGlassCapsule(glass = glass, selected = kind == k,
+                            onClick = { kind = k; errorText = null }, label = label)
                     }
                 }
                 OutlinedTextField(name, { name = it }, label = { Text("名称（可不填）") },

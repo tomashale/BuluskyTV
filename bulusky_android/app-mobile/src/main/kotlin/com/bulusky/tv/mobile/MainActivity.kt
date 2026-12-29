@@ -1,6 +1,8 @@
 package com.bulusky.tv.mobile
 
 import android.app.Activity
+import android.app.PictureInPictureParams
+import android.util.Rational
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -12,6 +14,9 @@ import android.os.Looper
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.documentfile.provider.DocumentFile
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -23,7 +28,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -41,8 +50,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -71,7 +81,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -87,6 +99,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.bulusky.tv.core.Channel
 import com.bulusky.tv.core.LocalCrashReporter
@@ -100,7 +113,10 @@ import java.io.File
 import com.bulusky.tv.mobile.ui.BuluskyAmbientBackground
 import com.bulusky.tv.mobile.ui.GlassState
 import com.bulusky.tv.mobile.ui.MobileLayoutMode
+import com.bulusky.tv.mobile.ui.BuluskyGlassCapsule
 import com.bulusky.tv.mobile.ui.buluskyGlassSurface
+import com.bulusky.tv.mobile.ui.buluskyHazeSource
+import com.bulusky.tv.mobile.ui.buluskyTypography
 import com.bulusky.tv.mobile.ui.layoutModeFor
 import com.bulusky.tv.mobile.ui.posterColumnsFor
 import com.bulusky.tv.mobile.ai.BuluskyAdvancedAIClient
@@ -115,9 +131,49 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+/**
+ * PiP 桥（v16 E6）：播放状态由 Compose 外壳写入，Activity 在 onUserLeaveHint
+ * 读取；pipMode 由系统回调写入，外壳据此只渲染画面。suppress 用于打开 SAF
+ * 选文件夹等系统界面时不误进画中画。
+ */
+internal object MobilePipState {
+    @Volatile var playing: Boolean = false
+    @Volatile var videoWidth: Int = 0
+    @Volatile var videoHeight: Int = 0
+    @Volatile var suppress: Boolean = false
+    val pipMode = mutableStateOf(false)
+}
+
 class MainActivity : ComponentActivity() {
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // 播放中切到后台自动进画中画（API 26+）；未播放/被抑制时不进。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            MobilePipState.playing && !MobilePipState.suppress &&
+            !isInPictureInPictureMode
+        ) {
+            val w = MobilePipState.videoWidth.takeIf { it > 0 } ?: 16
+            val h = MobilePipState.videoHeight.takeIf { it > 0 } ?: 9
+            // 系统要求宽高比在 1/2.39..2.39 之间，超限钳制避免抛异常
+            val ratio = (w.toFloat() / h.toFloat()).coerceIn(1f / 2.39f, 2.39f)
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
+                .build()
+            runCatching { enterPictureInPictureMode(params) }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        MobilePipState.pipMode.value = isInPictureInPictureMode
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupOptimizer.markAppStart()
+        androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen(this)
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -179,9 +235,16 @@ private fun MobileAppShell() {
     val favoriteKeys = remember { mutableStateListOf<String>().apply { addAll(store.favoriteKeys) } }
     val likedIds = remember { mutableStateListOf<String>().apply { addAll(store.likedLibraryIds) } }
     val history = remember { mutableStateListOf<HistoryEntry>().apply { addAll(store.history) } }
+    // 首次使用空态（无订阅且无任何挂载）：直播/影视库空态突出扫码同步/导入入口（v16 F）
+    val onboardingEmpty = subscriptions.isEmpty() && store.mountCount() == 0
 
     var notice by remember { mutableStateOf<String?>(if (store.loadFailed) "配置读取失败，已保留原文件，请在设置中处理" else null) }
+    // 提示条自动消失：不再永久压列表/画面（v16 A2）。新提示重置计时。
+    LaunchedEffect(notice) {
+        if (notice != null) { delay(2600); notice = null }
+    }
     var selectedCategory by rememberSaveable { mutableStateOf("全部") }
+    var selectedSubCategory by rememberSaveable { mutableStateOf("") }
     var selectedChannelKey by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedLibraryId by rememberSaveable { mutableStateOf<String?>(null) }
     var libraryDetailOpen by rememberSaveable { mutableStateOf(false) }
@@ -256,10 +319,23 @@ private fun MobileAppShell() {
     fun visibleMerged(forTab: MobileTab): List<MergedChannel> = mergedChannels.filter { merged ->
         !isProtectedGroup(merged.group) || (forTab == MobileTab.LIVE && securityUnlocked)
     }
-    val displayedLive = remember(mergedChannels, selectedCategory, tab, securityUnlocked, protectedEnabled, protectedGroups.size) {
+    val displayedLive = remember(
+        mergedChannels, selectedCategory, selectedSubCategory, tab,
+        securityUnlocked, protectedEnabled, protectedGroups.size
+    ) {
         val visible = visibleMerged(MobileTab.LIVE)
-        if (selectedCategory == "全部") visible
-        else visible.filter { fixedCategoriesOf(it.name, it.group).contains(selectedCategory) }
+        when {
+            selectedCategory == "全部" -> visible
+            // 国家/语言二级钻取：二级关键词命中的频道即使一级关键词未命中也纳入，
+            // 只用真实频道名/分组归类，不编造 iptv-org 数据（v16 组D）。
+            selectedSubCategory.isNotBlank() -> visible.filter {
+                matchesLiveSubFilter(selectedCategory, selectedSubCategory, it.name, it.group)
+            }
+            else -> visible.filter { fixedCategoriesOf(it.name, it.group).contains(selectedCategory) }
+        }
+    }
+    val liveSubOptions = remember(mergedChannels, selectedCategory, tab, securityUnlocked) {
+        liveSubFilterOptions(selectedCategory, visibleMerged(MobileTab.LIVE))
     }
     val mergedChannelsState = rememberUpdatedState(mergedChannels)
     val selectedChannel = mergedChannels.firstOrNull { it.key == selectedChannelKey }
@@ -276,17 +352,20 @@ private fun MobileAppShell() {
                     return@post
                 }
                 val playing = nowPlaying
-                if (playing != null && playing.kind == "live" && store.autoFailover) {
+                if (playing != null && playing.kind == "live") {
+                    // 死线路计数与自动换线解耦（v16 B6）：关自动换线也计数剔除。
                     store.markRouteFailed(playing.url)
                     deadRouteTick++
-                    val merged = mergedChannelsState.value.firstOrNull { it.key == playing.channelKey }
-                    val backup = merged?.routes?.firstOrNull {
-                        it.url != playing.url && it.url !in triedRoutes && !store.isRoutePruned(it.url)
-                    }
-                    if (backup != null) {
-                        notice = "主线路异常，已自动切换备用线路"
-                        playRouteRef?.invoke(backup, merged, true)
-                        return@post
+                    if (store.autoFailover) {
+                        val merged = mergedChannelsState.value.firstOrNull { it.key == playing.channelKey }
+                        val backup = merged?.routes?.firstOrNull {
+                            it.url != playing.url && it.url !in triedRoutes && !store.isRoutePruned(it.url)
+                        }
+                        if (backup != null) {
+                            notice = "主线路异常，已自动切换备用线路"
+                            playRouteRef?.invoke(backup, merged, true)
+                            return@post
+                        }
                     }
                 }
                 notice = message
@@ -394,8 +473,16 @@ private fun MobileAppShell() {
         var stallRetried = false
         while (true) {
             delay(1500L)
-            val playing = nowPlaying ?: continue
+            val playing = nowPlaying
+            if (playing == null) {
+                MobilePipState.playing = false
+                continue
+            }
             val exo = runCatching { playerAdapter.getOrCreatePlayer() }.getOrNull() ?: continue
+            // PiP 桥：真实播放状态与视频尺寸供 onUserLeaveHint 使用
+            MobilePipState.playing = exo.isPlaying
+            MobilePipState.videoWidth = exo.videoSize.width
+            MobilePipState.videoHeight = exo.videoSize.height
             if (exo.isPlaying) {
                 store.markRouteSuccess(playing.url)
                 bufferingSince = 0L
@@ -448,11 +535,10 @@ private fun MobileAppShell() {
                 store.epgLastRefreshTs = System.currentTimeMillis()
                 persist()
                 epgTick++
+                // EPG 状态只写设置页状态行，不弹全局提示条（未配置更不打扰）。
                 epgStatus = if (count > 0) "节目单已更新，共 $count 条" else "节目单为空，请检查 EPG 地址"
-                notice = epgStatus
             }.onFailure {
                 epgStatus = "节目单拉取失败，请检查网络或 EPG 地址"
-                notice = epgStatus
             }
         }
     }
@@ -518,7 +604,8 @@ private fun MobileAppShell() {
         if (scanningLibrary) return
         val webDavMounts = store.allWebDavMounts()
         val mediaServers = store.allMediaServers().filter { it.token.isNotBlank() }
-        if (webDavMounts.isEmpty() && mediaServers.isEmpty()) {
+        val localMounts = store.allLocalMounts()
+        if (webDavMounts.isEmpty() && mediaServers.isEmpty() && localMounts.isEmpty()) {
             if (!silent) notice = "尚未挂载资源，请在设置中配置或扫码导入"
             return
         }
@@ -526,6 +613,8 @@ private fun MobileAppShell() {
         if (!silent) notice = "正在扫描影视库…"
         scope.launch {
             val errors = mutableListOf<String>()
+            // 有条目但不完整（如媒体服务器分页触顶）的诚实提示，与失败分开报
+            val notes = mutableListOf<String>()
             // 多挂载逐个扫描：单挂载失败保留其旧条目，不拖垮其他来源
             webDavMounts.forEachIndexed { index, mount ->
                 val label = webDavSourceLabel(mount, isPrimary = index == 0 && mount == store.webDav)
@@ -533,6 +622,16 @@ private fun MobileAppShell() {
                 if (items.isNotEmpty()) {
                     library.removeAll { it.sourceLabel == label }
                     library.addAll(items.map { it.copy(sourceLabel = label) })
+                    if (error != null) notes.add(error)
+                } else if (error != null) errors.add(error)
+            }
+            localMounts.forEach { mount ->
+                val label = localSourceLabel(mount)
+                val (items, error) = MobileLocalScanner.scan(context, mount)
+                if (items.isNotEmpty()) {
+                    library.removeAll { it.sourceLabel == label }
+                    library.addAll(items.map { it.copy(sourceLabel = label) })
+                    if (error != null) notes.add(error)
                 } else if (error != null) errors.add(error)
             }
             mediaServers.forEachIndexed { index, mount ->
@@ -541,6 +640,7 @@ private fun MobileAppShell() {
                 if (items.isNotEmpty()) {
                     library.removeAll { it.sourceLabel == label }
                     library.addAll(items.map { it.copy(sourceLabel = label) })
+                    if (error != null) notes.add(error)
                 } else if (error != null) errors.add(error)
             }
             // 旧版喜欢 id（无挂载前缀）迁移到新 id，收藏不丢
@@ -561,6 +661,7 @@ private fun MobileAppShell() {
             } else if (!silent) {
                 notice = when {
                     errors.isNotEmpty() && library.isEmpty() -> errors.first()
+                    notes.isNotEmpty() -> notes.first()
                     errors.isNotEmpty() -> "部分来源更新失败，已保留原有影视库"
                     else -> "影视库已更新，共 ${library.size} 部"
                 }
@@ -687,15 +788,37 @@ private fun MobileAppShell() {
         else controller.show(WindowInsetsCompat.Type.systemBars())
     }
 
+    // 完整品牌色板（v16 A4）：primary/secondary/容器色全部品牌青系，
+    // 不留 Material 基线紫给 Switch/Chip/底栏指示器。
     val colorScheme = if (glass.dark) {
-        darkColorScheme(primary = glass.accent, background = Color(0xFF0B0E14), surface = Color(0xFF141923),
-            onBackground = glass.textPrimary, onSurface = glass.textPrimary)
+        darkColorScheme(
+            primary = glass.accent, onPrimary = Color(0xFF04222B),
+            primaryContainer = Color(0xFF0E3A47), onPrimaryContainer = Color(0xFFBDEFFF),
+            secondary = glass.accent, onSecondary = Color(0xFF04222B),
+            secondaryContainer = Color(0xFF12303D), onSecondaryContainer = Color(0xFFD6F4FF),
+            tertiary = Color(0xFF2BD9A7), onTertiary = Color(0xFF04231A),
+            background = Color(0xFF0B0E14), onBackground = glass.textPrimary,
+            surface = Color(0xFF141923), onSurface = glass.textPrimary,
+            surfaceVariant = Color(0xFF1C2331), onSurfaceVariant = glass.textSecondary,
+            outline = Color(0xFF3A465C), outlineVariant = Color(0xFF28324A),
+            error = Color(0xFFF28B82), onError = Color(0xFF3A0A08)
+        )
     } else {
-        lightColorScheme(primary = glass.accent, background = Color(0xFFF4F6FA), surface = Color.White,
-            onBackground = glass.textPrimary, onSurface = glass.textPrimary)
+        lightColorScheme(
+            primary = Color(0xFF0086A8), onPrimary = Color.White,
+            primaryContainer = Color(0xFFCDEFFA), onPrimaryContainer = Color(0xFF06303E),
+            secondary = Color(0xFF0086A8), onSecondary = Color.White,
+            secondaryContainer = Color(0xFFD9F1F9), onSecondaryContainer = Color(0xFF06303E),
+            tertiary = Color(0xFF0B7A5C), onTertiary = Color.White,
+            background = Color(0xFFF4F6FA), onBackground = glass.textPrimary,
+            surface = Color.White, onSurface = glass.textPrimary,
+            surfaceVariant = Color(0xFFE3EAF4), onSurfaceVariant = glass.textSecondary,
+            outline = Color(0xFF8A97AC), outlineVariant = Color(0xFFC4CFDE),
+            error = Color(0xFFB3261E), onError = Color.White
+        )
     }
 
-    MaterialTheme(colorScheme = colorScheme) {
+    MaterialTheme(colorScheme = colorScheme, typography = buluskyTypography()) {
         BuluskyAmbientBackground(glass) {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val widthDp = maxWidth.value.toInt()
@@ -722,7 +845,13 @@ private fun MobileAppShell() {
                     }
                 }
 
-                if (immersive && nowPlaying != null) {
+                val inPip by MobilePipState.pipMode
+                if (inPip && nowPlaying != null) {
+                    // 画中画小窗只渲染画面，不缩排整套 UI
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                        PlayerSurface(playerAdapter, Modifier.fillMaxSize())
+                    }
+                } else if (immersive && nowPlaying != null) {
                     // ---- 沉浸全屏：点按唤出/隐藏，闲置 4 秒自动隐藏，顶栏不出现 ----
                     Box(
                         modifier = Modifier.fillMaxSize().background(Color.Black)
@@ -731,11 +860,19 @@ private fun MobileAppShell() {
                         PlayerControlsOverlay(
                             adapter = playerAdapter,
                             isLiveHint = nowPlaying!!.kind == "live",
-                            onNotice = { notice = it }
+                            onNotice = { notice = it },
+                            glass = glass,
+                            onTapChrome = {
+                                chromeVisible = !chromeVisible
+                                lastChromeTapAt = System.currentTimeMillis()
+                            }
                         )
-                        if (true) {
+                        // 沉浸 chrome 真隐藏（v16 组D）：闲置 4 秒或点按后
+                        // 返回/标题/提示整组消失，不再写死 if(true)。
+                        if (chromeVisible) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter)
+                                    .statusBarsPadding()
                                     .padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -761,8 +898,10 @@ private fun MobileAppShell() {
                 } else {
                     Box(modifier = Modifier.fillMaxSize()) {
                         // ---- 悬浮顶栏：只留 3D Logo（搜索/设置入口只在底栏出现一次）----
-                        Row(
+                        // 直播播放中隐藏 Logo 顶栏，画面区上移贴顶（v16 组D）。
+                        if (!(tab == MobileTab.LIVE && nowPlaying != null)) Row(
                             modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter)
+                                .statusBarsPadding()
                                 .padding(horizontal = 14.dp, vertical = 10.dp)
                                 .buluskyGlassSurface(glass, 20.dp)
                                 .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -778,7 +917,12 @@ private fun MobileAppShell() {
 
                         Box(
                             modifier = Modifier.fillMaxSize()
-                                .padding(top = 78.dp, bottom = 86.dp)
+                                // 内容层是玻璃采样源：顶栏/底栏/胶囊采样列表与海报真实画面
+                                .buluskyHazeSource(glass)
+                                .padding(
+                                    top = if (tab == MobileTab.LIVE && nowPlaying != null) 8.dp else 104.dp,
+                                    bottom = 86.dp
+                                )
                         ) {
                             when {
                                 tab == MobileTab.SEARCH -> SearchTab(
@@ -800,7 +944,13 @@ private fun MobileAppShell() {
                                     favoriteLive = visibleMerged(MobileTab.FAVORITES)
                                         .filter { favoriteKeys.contains(it.key) },
                                     likedLibrary = library.filter { libraryEntryLiked(it, likedIds) },
+                                    library = library.toList(),
                                     onClearHistory = { history.clear(); persist(); notice = "观看历史已清空" },
+                                    onDeleteHistory = { entry ->
+                                        history.removeAll { it.url == entry.url && it.kind == entry.kind }
+                                        persist()
+                                        notice = "已删除该条观看记录"
+                                    },
                                     onPlayLive = { merged -> tabName = MobileTab.LIVE.name; playMerged(merged) },
                                     onOpenLibrary = { entry ->
                                         selectedLibraryId = entry.id
@@ -839,12 +989,17 @@ private fun MobileAppShell() {
                                     nowPlaying = nowPlaying,
                                     categories = FixedLiveCategories,
                                     selectedCategory = selectedCategory,
-                                    onCategory = { selectedCategory = it },
+                                    onCategory = { selectedCategory = it; selectedSubCategory = "" },
+                                    subOptions = liveSubOptions,
+                                    selectedSub = selectedSubCategory,
+                                    onSubCategory = { selectedSubCategory = it },
                                     channels = displayedLive,
                                     selectedKey = selectedChannelKey,
                                     favoriteKeys = favoriteKeys,
                                     listState = liveListState,
                                     hasSubscriptions = subscriptions.isNotEmpty(),
+                                    onboardingEmpty = onboardingEmpty,
+                                    onScanSync = { scanOpen = true },
                                     refreshing = refreshingSubs,
                                     onRefresh = { reloadSubscriptions() },
                                     onGoSettings = { tabName = MobileTab.SETTINGS.name },
@@ -864,6 +1019,9 @@ private fun MobileAppShell() {
                                         // 读 epgTick 使节目单刷新后列表重组显示新节目
                                         epgTick.let { epg.nowNextText(merged.tvgId, merged.name) }
                                     },
+                                    epgProgressOf = { merged ->
+                                        epgTick.let { epg.nowProgress(merged.tvgId, merged.name) }
+                                    },
                                     onNotice = { notice = it }
                                 )
                                 tab == MobileTab.LIBRARY -> LibraryTab(
@@ -879,6 +1037,7 @@ private fun MobileAppShell() {
                                     scanning = scanningLibrary,
                                     onRefresh = { scanLibrary() },
                                     onScanImport = { scanOpen = true },
+                                    onboardingEmpty = onboardingEmpty,
                                     onGoSettings = { tabName = MobileTab.SETTINGS.name },
                                     onSelect = { entry ->
                                         selectedLibraryId = entry.id
@@ -984,6 +1143,42 @@ private fun MobileAppShell() {
                                             notice = "已删除挂载"
                                         }
                                     },
+                                    onAddLocalMount = { mount ->
+                                        store.saveLocalMount(mount)
+                                        persist()
+                                        settingsTick++
+                                        notice = "本地挂载已添加，正在扫描影视库…"
+                                        scanLibrary()
+                                    },
+                                    onUpdateLocalMount = { index, mount ->
+                                        val old = store.localMounts.getOrNull(index)
+                                        if (old != null) {
+                                            if (!mount.enabled) {
+                                                library.removeAll {
+                                                    it.sourceLabel == localSourceLabel(old)
+                                                }
+                                                if (library.isNotEmpty()) store.saveLibrarySnapshot(library.toList())
+                                            }
+                                            store.localMounts[index] = mount
+                                            persist()
+                                            settingsTick++
+                                            notice = if (mount.enabled) "挂载已启用，正在重新扫描…" else "挂载已停用"
+                                            if (mount.enabled) scanLibrary()
+                                        }
+                                    },
+                                    onDeleteLocalMount = { index ->
+                                        val mount = store.localMounts.getOrNull(index)
+                                        if (mount != null) {
+                                            library.removeAll {
+                                                it.sourceLabel == localSourceLabel(mount)
+                                            }
+                                            if (library.isNotEmpty()) store.saveLibrarySnapshot(library.toList())
+                                            store.localMounts.removeAt(index)
+                                            persist()
+                                            settingsTick++
+                                            notice = "已删除本地挂载"
+                                        }
+                                    },
                                     aiContext = buildString {
                                         val titles = library.take(60).joinToString("、") { it.title }
                                         if (titles.isNotBlank()) append("用户影视库已有影片：").append(titles).append("。")
@@ -1079,8 +1274,10 @@ private fun MobileAppShell() {
 
                         // 底栏五按钮带真实图标，收藏居中（手机/平板一致，沉浸播放时整栏隐藏）
                         NavigationBar(
-                            containerColor = if (glass.dark) Color(0xFF101828) else Color.White,
+                            containerColor = Color.Transparent,
                             modifier = Modifier.align(Alignment.BottomCenter)
+                                .buluskyGlassSurface(glass, 0.dp)
+                                .navigationBarsPadding()
                         ) {
                             MobileTab.entries.forEach { item ->
                                 NavigationBarItem(
@@ -1093,7 +1290,14 @@ private fun MobileAppShell() {
                                             tint = if (tab == item) glass.accent else glass.textSecondary
                                         )
                                     },
-                                    label = { Text(item.label) }
+                                    label = item.label,
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = glass.accent,
+                                        selectedTextColor = glass.textPrimary,
+                                        indicatorColor = glass.accent.copy(alpha = 0.18f),
+                                        unselectedIconColor = glass.textSecondary,
+                                        unselectedTextColor = glass.textSecondary
+                                    )
                                 )
                             }
                         }
@@ -1261,34 +1465,77 @@ private fun webDavSourceLabel(mount: WebDavMount, isPrimary: Boolean): String =
 private fun mediaServerSourceLabel(mount: MediaServerMount, isPrimary: Boolean): String =
     if (isPrimary) mount.type else mount.type + "·" + mount.name.ifBlank { hostLabel(mount.serverUrl) }
 
+private fun localSourceLabel(mount: LocalMount): String =
+    "本地·" + mount.name.ifBlank { "文件夹" }
+
 private fun hostLabel(serverUrl: String): String =
     serverUrl.removePrefix("http://").removePrefix("https://").trimEnd('/').ifBlank { "挂载" }
 
 @Composable
 private fun SplashOverlay(onFinished: () -> Unit) {
-    val logoAlpha = remember { Animatable(0f) }
-    val logoScale = remember { Animatable(0.96f) }
+    // 图标先入，随后 B-u-l-u-s-k-y 整字依次出现（与 TV 同一套 3D logo
+    // 实测裁切区间，禁止半个字母显现）；点按可跳过（v16 组C）。
+    val slices = listOf(
+        0.000f to 0.271f, // 图标
+        0.319f to 0.422f, // B
+        0.430f to 0.530f, // u
+        0.542f to 0.584f, // l
+        0.594f to 0.695f, // u
+        0.702f to 0.786f, // s
+        0.793f to 0.894f, // k
+        0.894f to 1.000f  // y
+    )
+    val progress = remember { Animatable(0f) }
     val overlayAlpha = remember { Animatable(1f) }
+    var finished by remember { mutableStateOf(false) }
+    fun finishOnce() {
+        if (!finished) {
+            finished = true
+            onFinished()
+        }
+    }
     LaunchedEffect(Unit) {
         val easeOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-        kotlinx.coroutines.coroutineScope {
-            launch { logoAlpha.animateTo(1f, tween(600, easing = easeOut)) }
-            launch { logoScale.animateTo(1f, tween(600, easing = easeOut)) }
-        }
-        delay(900L)
-        overlayAlpha.animateTo(0f, tween(500, easing = CubicBezierEasing(0.55f, 0f, 0.55f, 0.2f)))
-        onFinished()
+        progress.animateTo(1f, tween(1500, easing = easeOut))
+        delay(350L)
+        overlayAlpha.animateTo(0f, tween(450, easing = CubicBezierEasing(0.55f, 0f, 0.55f, 0.2f)))
+        finishOnce()
     }
     Box(
-        modifier = Modifier.fillMaxSize().alpha(overlayAlpha.value).background(Color(0xFF040814)),
+        modifier = Modifier.fillMaxSize().alpha(overlayAlpha.value).background(Color(0xFF040814))
+            .clickable { finishOnce() },
         contentAlignment = Alignment.Center
     ) {
-        Image(
-            painter = painterResource(id = R.drawable.bulusky_logo_3d),
-            contentDescription = "Bulusky",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.width(260.dp).scale(logoScale.value).alpha(logoAlpha.value)
-        )
+        Box(modifier = Modifier.width(300.dp)) {
+            slices.forEachIndexed { index, (startFrac, endFrac) ->
+                val localStart = if (index == 0) 0f else 0.26f + (index - 1) * 0.075f
+                val local = ((progress.value - localStart) / 0.24f).coerceIn(0f, 1f)
+                Image(
+                    painter = painterResource(id = R.drawable.bulusky_logo_3d),
+                    contentDescription = if (index == 0) "Bulusky" else null,
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer {
+                            alpha = local
+                            translationY = (1f - local) * 26f
+                            val sc = 0.94f + 0.06f * local
+                            scaleX = sc
+                            scaleY = sc
+                        }
+                        .drawWithContent {
+                            clipRect(
+                                left = size.width * startFrac,
+                                top = 0f,
+                                right = size.width * endFrac,
+                                bottom = size.height
+                            ) {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                )
+            }
+        }
     }
 }
 
@@ -1299,6 +1546,8 @@ private fun PlayerSurface(adapter: Media3PlayerAdapter, modifier: Modifier = Mod
         factory = { ctx ->
             PlayerView(ctx).apply {
                 useController = false
+                // 画面铺满（裁切填充），不再默认 fit 黑边（v16 组D）
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 player = adapter.getOrCreatePlayer()
             }
         },
@@ -1367,7 +1616,15 @@ private fun SectionTitle(text: String, glass: GlassState) {
 }
 
 @Composable
-private fun EmptyState(glass: GlassState, title: String, actionLabel: String, onAction: () -> Unit) {
+private fun EmptyState(
+    glass: GlassState,
+    title: String,
+    actionLabel: String,
+    subtitle: String = "",
+    secondaryLabel: String = "",
+    onSecondary: (() -> Unit)? = null,
+    onAction: () -> Unit
+) {
     Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Image(
@@ -1376,7 +1633,13 @@ private fun EmptyState(glass: GlassState, title: String, actionLabel: String, on
                 modifier = Modifier.size(72.dp)
             )
             Text(title, color = glass.textSecondary, fontSize = 15.sp)
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, color = glass.textSecondary, fontSize = 13.sp)
+            }
             Button(onClick = onAction) { Text(actionLabel) }
+            if (secondaryLabel.isNotBlank() && onSecondary != null) {
+                TextButton(onClick = onSecondary) { Text(secondaryLabel, color = glass.accent) }
+            }
         }
     }
 }
@@ -1390,7 +1653,8 @@ private fun ChannelRow(
     onPlay: () -> Unit,
     onToggleFavorite: (() -> Unit)?,
     onShowRoutes: (() -> Unit)?,
-    epgText: String = ""
+    epgText: String = "",
+    epgProgress: Float? = null
 ) {
     val context = LocalContext.current
     var logo by remember(merged.logoUrl) { mutableStateOf<android.graphics.Bitmap?>(null) }
@@ -1401,15 +1665,34 @@ private fun ChannelRow(
     }
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 3.dp)
-            .buluskyGlassSurface(glass, 14.dp)
+            // 行内不再逐行 hazeEffect（长列表性能 + 采样源已是内容层）：
+            // 整表一层采样，行只用低透明度面区分（v16 组C）。
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (selected) glass.accent.copy(alpha = 0.14f)
+                else Color.White.copy(alpha = if (glass.dark) 0.05f else 0.55f)
+            )
             .clickable { onPlay() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         val bmp = logo
         if (bmp != null) {
+            // tvg-logo 台标（真实订阅数据；无台标走首字占位，不造假图）
             Image(bitmap = bmp.asImageBitmap(), contentDescription = merged.name,
                 contentScale = ContentScale.Fit, modifier = Modifier.size(40.dp))
+            Spacer(Modifier.width(10.dp))
+        } else {
+            Box(
+                modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp))
+                    .background(glass.accent.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    merged.name.trim().take(1).ifBlank { "台" },
+                    color = glass.accent, fontSize = 16.sp, fontWeight = FontWeight.Bold
+                )
+            }
             Spacer(Modifier.width(10.dp))
         }
         Column(modifier = Modifier.weight(1f)) {
@@ -1426,14 +1709,31 @@ private fun ChannelRow(
                     epgText, color = glass.accent, fontSize = 12.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
+                if (epgProgress != null) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(top = 3.dp).height(3.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(epgProgress.coerceIn(0f, 1f))
+                                .fillMaxHeight().background(glass.accent)
+                        )
+                    }
+                }
             }
         }
         if (onShowRoutes != null && merged.routes.size > 1) {
             TextButton(onClick = onShowRoutes) { Text("线路", color = glass.textSecondary) }
         }
         if (onToggleFavorite != null) {
-            TextButton(onClick = onToggleFavorite) {
-                Text(if (favorite) "已喜欢" else "喜欢", color = if (favorite) glass.accent else glass.textSecondary)
+            IconButton(onClick = onToggleFavorite) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_tab_favorite),
+                    contentDescription = if (favorite) "取消喜欢" else "喜欢",
+                    tint = if (favorite) glass.accent else glass.textSecondary,
+                    modifier = Modifier.size(22.dp)
+                )
             }
         }
     }
@@ -1448,11 +1748,16 @@ private fun LiveTab(
     categories: List<String>,
     selectedCategory: String,
     onCategory: (String) -> Unit,
+    subOptions: List<String> = emptyList(),
+    selectedSub: String = "",
+    onSubCategory: (String) -> Unit = {},
     channels: List<MergedChannel>,
     selectedKey: String?,
     favoriteKeys: List<String>,
     listState: androidx.compose.foundation.lazy.LazyListState,
     hasSubscriptions: Boolean,
+    onboardingEmpty: Boolean = false,
+    onScanSync: () -> Unit = {},
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onGoSettings: () -> Unit,
@@ -1461,6 +1766,7 @@ private fun LiveTab(
     onShowRoutes: (MergedChannel) -> Unit,
     onFullscreen: () -> Unit,
     epgTextOf: (MergedChannel) -> String = { "" },
+    epgProgressOf: (MergedChannel) -> Float? = { null },
     onNotice: (String) -> Unit = {}
 ) {
     val categoryRow: @Composable () -> Unit = {
@@ -1469,10 +1775,10 @@ private fun LiveTab(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
         ) {
             items(categories, key = { it }) { category ->
-                FilterChip(
+                BuluskyGlassCapsule(glass = glass, 
                     selected = selectedCategory == category,
                     onClick = { onCategory(category) },
-                    label = { Text(category) }
+                    label = category
                 )
             }
             item {
@@ -1481,17 +1787,51 @@ private fun LiveTab(
                 }
             }
         }
+        // 国家/语言二级钻取（只列真实命中的选项；点已选二级项取消钻取）
+        if (subOptions.isNotEmpty()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp)
+            ) {
+                items(subOptions, key = { it }) { sub ->
+                    BuluskyGlassCapsule(
+                        glass = glass,
+                        selected = selectedSub == sub,
+                        onClick = { onSubCategory(if (selectedSub == sub) "" else sub) },
+                        label = sub
+                    )
+                }
+            }
+        }
     }
     val channelList: @Composable (Modifier) -> Unit = { modifier ->
         if (channels.isEmpty()) {
             Box(modifier = modifier.padding(24.dp), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        if (hasSubscriptions) "该分类下暂无频道" else "尚未添加订阅",
-                        color = glass.textSecondary, fontSize = 15.sp
-                    )
-                    Button(onClick = if (hasSubscriptions) onRefresh else onGoSettings) {
-                        Text(if (hasSubscriptions) "刷新订阅" else "添加订阅")
+                    if (onboardingEmpty) {
+                        // 首次使用：突出扫码同步/导入（扫挂载码导入，或扫其他设备二维码同步），
+                        // 手动添加为次入口；不造假频道（v16 F）。
+                        Image(
+                            painter = painterResource(id = R.drawable.bulusky_icon_3d),
+                            contentDescription = "Bulusky",
+                            modifier = Modifier.size(72.dp)
+                        )
+                        Text("还没有直播源和影视挂载", color = glass.textPrimary, fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold)
+                        Text("扫挂载码直接导入，或扫其他 Bulusky 设备二维码同步本机数据",
+                            color = glass.textSecondary, fontSize = 13.sp)
+                        Button(onClick = onScanSync) { Text("扫码同步 / 导入") }
+                        TextButton(onClick = onGoSettings) {
+                            Text("手动添加订阅", color = glass.accent)
+                        }
+                    } else {
+                        Text(
+                            if (hasSubscriptions) "该分类下暂无频道" else "尚未添加订阅",
+                            color = glass.textSecondary, fontSize = 15.sp
+                        )
+                        Button(onClick = if (hasSubscriptions) onRefresh else onGoSettings) {
+                            Text(if (hasSubscriptions) "刷新订阅" else "添加订阅")
+                        }
                     }
                 }
             }
@@ -1505,7 +1845,8 @@ private fun LiveTab(
                         onPlay = { onPlay(merged) },
                         onToggleFavorite = { onToggleFavorite(merged) },
                         onShowRoutes = { onShowRoutes(merged) },
-                        epgText = epgTextOf(merged)
+                        epgText = epgTextOf(merged),
+                        epgProgress = epgProgressOf(merged)
                     )
                 }
                 item { Spacer(Modifier.height(14.dp)) }
@@ -1515,8 +1856,9 @@ private fun LiveTab(
     val playerPane: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier = modifier) {
             Box(
+                // 画面全出血贴边，不再圆角矩形面板（v16 组C/D）
                 modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(16.dp)).background(Color.Black)
+                    .background(Color.Black)
             ) {
                 if (nowPlaying != null) {
                     PlayerSurface(playerAdapter, Modifier.fillMaxSize())
@@ -1524,7 +1866,8 @@ private fun LiveTab(
                         adapter = playerAdapter,
                         isLiveHint = nowPlaying.kind == "live",
                         onFullscreen = onFullscreen,
-                        onNotice = onNotice
+                        onNotice = onNotice,
+                        glass = glass
                     )
                 } else {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1534,7 +1877,7 @@ private fun LiveTab(
             }
             if (nowPlaying != null) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(nowPlaying.title, color = glass.textPrimary, fontSize = 16.sp,
@@ -1579,7 +1922,7 @@ private fun LiveTab(
     } else {
         // 手机竖屏单列：播放区在上、分类与列表在下
         Column(modifier = Modifier.fillMaxSize()) {
-            playerPane(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp))
+            playerPane(Modifier.fillMaxWidth())
             categoryRow()
             channelList(Modifier.weight(1f).fillMaxWidth())
         }
@@ -1600,6 +1943,7 @@ private fun LibraryTab(
     scanning: Boolean,
     onRefresh: () -> Unit,
     onScanImport: () -> Unit,
+    onboardingEmpty: Boolean = false,
     onGoSettings: () -> Unit,
     onSelect: (LibraryEntry) -> Unit,
     onCloseDetail: () -> Unit,
@@ -1620,14 +1964,15 @@ private fun LibraryTab(
             if (nowPlaying?.kind == "library") {
                 Box(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
-                        .aspectRatio(16f / 9f).clip(RoundedCornerShape(16.dp)).background(Color.Black)
+                        .aspectRatio(16f / 9f).background(Color.Black)
                 ) {
                     PlayerSurface(playerAdapter, Modifier.fillMaxSize())
                     PlayerControlsOverlay(
                         adapter = playerAdapter,
                         isLiveHint = false,
                         onFullscreen = onFullscreen,
-                        onNotice = onNotice
+                        onNotice = onNotice,
+                        glass = glass
                     )
                 }
             }
@@ -1649,10 +1994,10 @@ private fun LibraryTab(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
             ) {
                 items(sources, key = { it }) { source ->
-                    FilterChip(
+                    BuluskyGlassCapsule(glass = glass, 
                         selected = sourceFilter == source,
                         onClick = { onSourceFilter(source) },
-                        label = { Text(source) }
+                        label = source
                     )
                 }
                 item {
@@ -1665,10 +2010,33 @@ private fun LibraryTab(
                         Text("扫码导入", color = glass.accent)
                     }
                 }
+                item {
+                    TextButton(onClick = onGoSettings) {
+                        Text("添加挂载", color = glass.accent)
+                    }
+                }
             }
             if (filtered.isEmpty()) {
-                EmptyState(glass, "暂无影视资源，请挂载 WebDAV 或登录媒体服务器", "前往设置挂载") { onGoSettings() }
+                if (onboardingEmpty) {
+                    EmptyState(
+                        glass,
+                        "还没有直播源和影视挂载",
+                        "扫码同步 / 导入",
+                        subtitle = "扫挂载码直接导入，或扫其他 Bulusky 设备二维码同步本机数据",
+                        secondaryLabel = "手动添加挂载",
+                        onSecondary = onGoSettings
+                    ) { onScanImport() }
+                } else {
+                    EmptyState(glass, "暂无影视资源，请挂载 WebDAV、媒体服务器或本地文件夹", "前往设置挂载") { onGoSettings() }
+                }
             } else {
+                // Hero 轮播：真实海报条目最新 5 部，无海报时整行隐藏（v16 E1）
+                LibraryHeroCarousel(
+                    items = filtered,
+                    glass = glass,
+                    onSelect = onSelect,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+                )
                 LibraryPosterGrid(
                     items = filtered,
                     columns = posterColumnsFor(widthDp, dual),
@@ -1690,14 +2058,15 @@ private fun LibraryTab(
                         if (nowPlaying?.kind == "library") {
                             Box(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
-                                    .aspectRatio(16f / 9f).clip(RoundedCornerShape(16.dp)).background(Color.Black)
+                                    .aspectRatio(16f / 9f).background(Color.Black)
                             ) {
                                 PlayerSurface(playerAdapter, Modifier.fillMaxSize())
                                 PlayerControlsOverlay(
                                     adapter = playerAdapter,
                                     isLiveHint = false,
                                     onFullscreen = onFullscreen,
-                                    onNotice = onNotice
+                                    onNotice = onNotice,
+                                    glass = glass
                                 )
                             }
                         }
@@ -1731,7 +2100,9 @@ private fun FavoritesTab(
     history: List<HistoryEntry>,
     favoriteLive: List<MergedChannel>,
     likedLibrary: List<LibraryEntry>,
+    library: List<LibraryEntry> = emptyList(),
     onClearHistory: () -> Unit,
+    onDeleteHistory: (HistoryEntry) -> Unit = {},
     onPlayLive: (MergedChannel) -> Unit,
     onOpenLibrary: (LibraryEntry) -> Unit,
     onPlayHistory: (HistoryEntry) -> Unit
@@ -1761,6 +2132,18 @@ private fun FavoritesTab(
                         .padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // 海报/台标：优先影视库条目真实海报+鉴权头，回退历史存的 posterUrl
+                    val libEntry = if (entry.kind == "library") {
+                        library.firstOrNull { libraryIdMatches(it.id, entry.refId) }
+                    } else null
+                    HistoryPosterImage(
+                        posterUrl = libEntry?.posterUrl?.ifBlank { entry.posterUrl } ?: entry.posterUrl,
+                        posterHeaders = libEntry?.posterHeaders.orEmpty(),
+                        title = entry.title,
+                        glass = glass,
+                        modifier = Modifier.width(44.dp).aspectRatio(2f / 3f)
+                    )
+                    Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(entry.title, color = glass.textPrimary, fontSize = 15.sp,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1770,8 +2153,28 @@ private fun FavoritesTab(
                             if (durMin > 0) "影视 · 看到 $posMin/$durMin 分钟" else "影视 · 看到 $posMin 分钟"
                         } else if (entry.kind == "library") "影视" else "直播"
                         Text(progress, color = glass.textSecondary, fontSize = 12.sp)
+                        // 观看进度条：真实 position/duration，无时长不画不造假
+                        if (entry.kind == "library" && entry.durationMs > 0L && entry.positionMs > 0L) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(top = 5.dp).height(3.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color.White.copy(alpha = 0.14f))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(
+                                            (entry.positionMs.toFloat() / entry.durationMs.toFloat())
+                                                .coerceIn(0f, 1f)
+                                        )
+                                        .fillMaxHeight().background(glass.accent)
+                                )
+                            }
+                        }
                     }
                     Text("播放", color = glass.accent, fontSize = 13.sp)
+                    TextButton(onClick = { onDeleteHistory(entry) }) {
+                        Text("删除", color = Color(0xFFF28B82), fontSize = 13.sp)
+                    }
                 }
             }
         }
@@ -1876,10 +2279,10 @@ private fun SearchTab(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 3.dp)
             ) {
                 items(options, key = { it }) { option ->
-                    FilterChip(
+                    BuluskyGlassCapsule(glass = glass, 
                         selected = selected == option,
                         onClick = { onSelect(option) },
-                        label = { Text(option) }
+                        label = option
                     )
                 }
             }
@@ -1955,9 +2358,9 @@ private fun SearchTab(
 
 @Composable
 private fun SettingsSection(glass: GlassState, title: String, content: @Composable () -> Unit) {
+    // v16 A：设置去卡片堆叠，整屏连续背景上的无框行组（标题+内容），不做板块分割。
     Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp)
-            .buluskyGlassSurface(glass, 18.dp).padding(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text(title, color = glass.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -1987,6 +2390,9 @@ private fun SettingsTab(
     onDeleteExtraMediaServer: (Int) -> Unit,
     onUpdateExtraWebDav: (Int, WebDavMount) -> Unit,
     onUpdateExtraMediaServer: (Int, MediaServerMount) -> Unit,
+    onAddLocalMount: (LocalMount) -> Unit = {},
+    onUpdateLocalMount: (Int, LocalMount) -> Unit = { _, _ -> },
+    onDeleteLocalMount: (Int) -> Unit = {},
     aiContext: String,
     subscriptions: List<MobileSubscription>,
     channelCount: Int,
@@ -2032,6 +2438,40 @@ private fun SettingsTab(
     var epgUrlInput by remember(store.epgUrl) { mutableStateOf(store.epgUrl) }
     // 编辑额外挂载对话框状态（index, 是否 WebDAV）
     var editingExtra by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
+    // 添加挂载表单（手动新增任意挂载，不再只能扫码导入额外挂载，v16 E4）
+    var addMountType by remember { mutableStateOf("WebDAV") }
+    var addMountName by remember { mutableStateOf("") }
+    var addMountUrl by remember { mutableStateOf("") }
+    var addMountPath by remember { mutableStateOf("/dav") }
+    var addMountUser by remember { mutableStateOf("") }
+    var addMountPass by remember { mutableStateOf("") }
+    // 本地 SAF：选文件夹后取持久授权，重启/升级后仍可读
+    val localTreeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        MobilePipState.suppress = false
+        if (uri != null) {
+            val granted = runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }.isSuccess
+            if (!granted) {
+                onNotice("文件夹授权失败，请重新选择")
+            } else {
+                val folderName = runCatching {
+                    DocumentFile.fromTreeUri(context, uri)?.name
+                }.getOrNull().orEmpty()
+                onAddLocalMount(
+                    LocalMount(
+                        treeUri = uri.toString(),
+                        name = addMountName.trim().ifBlank { folderName }
+                    )
+                )
+                addMountName = ""
+            }
+        }
+    }
 
     var lanRunning by remember { mutableStateOf(false) }
     var lanUrl by remember { mutableStateOf("") }
@@ -2122,16 +2562,16 @@ private fun SettingsTab(
                         onSettingsChanged()
                     })
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     listOf(1, 3, 6, 12, 24).forEach { hours ->
-                        FilterChip(
+                        BuluskyGlassCapsule(glass = glass, 
                             selected = store.subIntervalHours == hours,
                             onClick = {
                                 store.subIntervalHours = hours
                                 onPersist()
                                 onSettingsChanged()
                             },
-                            label = { Text("${hours} 小时") }
+                            label = "${hours} 小时"
                         )
                     }
                 }
@@ -2174,8 +2614,8 @@ private fun SettingsTab(
             SettingsSection(glass, "影视挂载 · Emby / Jellyfin") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("Emby", "Jellyfin").forEach { type ->
-                        FilterChip(selected = serverType == type, onClick = { serverType = type },
-                            label = { Text(type) })
+                        BuluskyGlassCapsule(glass = glass, selected = serverType == type, onClick = { serverType = type },
+                            label = type)
                     }
                 }
                 OutlinedTextField(serverUrl, { serverUrl = it }, label = { Text("服务器地址") },
@@ -2204,17 +2644,132 @@ private fun SettingsTab(
             }
         }
         item {
+            SettingsSection(glass, "添加挂载") {
+                Text("手动新增任意挂载（主挂载之外可加多个）；本地文件夹走系统授权，只读本机文件。",
+                    color = glass.textSecondary, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf("WebDAV", "Emby", "Jellyfin", "本地文件夹").forEach { type ->
+                        BuluskyGlassCapsule(glass = glass, selected = addMountType == type,
+                            onClick = { addMountType = type }, label = type)
+                    }
+                }
+                OutlinedTextField(addMountName, { addMountName = it },
+                    label = { Text("挂载名称（可不填）") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (addMountType != "本地文件夹") {
+                    OutlinedTextField(addMountUrl, { addMountUrl = it }, label = { Text("服务器地址") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth())
+                    if (addMountType == "WebDAV") {
+                        OutlinedTextField(addMountPath, { addMountPath = it }, label = { Text("挂载路径") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                    }
+                    OutlinedTextField(addMountUser, { addMountUser = it }, label = { Text("账号") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(addMountPass, { addMountPass = it }, label = { Text("密码") },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth())
+                }
+                Button(onClick = {
+                    when (addMountType) {
+                        "本地文件夹" -> {
+                            // 打开系统选文件夹期间抑制 PiP，避免播放中误进画中画
+                            MobilePipState.suppress = true
+                            runCatching { localTreeLauncher.launch(null) }
+                                .onFailure {
+                                    MobilePipState.suppress = false
+                                    onNotice("无法打开文件夹选择器")
+                                }
+                        }
+                        "WebDAV" -> {
+                            if (addMountUrl.isBlank()) {
+                                onNotice("请输入服务器地址")
+                            } else {
+                                store.saveImportedWebDav(
+                                    WebDavMount(
+                                        addMountUrl.trim(),
+                                        addMountPath.trim().ifBlank { "/dav" },
+                                        addMountUser.trim(), addMountPass,
+                                        addMountName.trim()
+                                    )
+                                )
+                                onPersist()
+                                onSettingsChanged()
+                                addMountName = ""; addMountUrl = ""
+                                addMountUser = ""; addMountPass = ""
+                                onNotice("挂载已添加，正在扫描影视库…")
+                                onScanLibrary()
+                            }
+                        }
+                        else -> {
+                            if (addMountUrl.isBlank()) {
+                                onNotice("请输入服务器地址")
+                            } else {
+                                val mount = MediaServerMount(
+                                    addMountType, addMountUrl.trim(),
+                                    addMountUser.trim(), addMountPass,
+                                    name = addMountName.trim()
+                                )
+                                scope.launch {
+                                    val (loggedIn, message) = MobileMediaServerClient.login(mount)
+                                    onNotice(message)
+                                    if (loggedIn != null) {
+                                        store.saveImportedMediaServer(loggedIn)
+                                        onPersist()
+                                        onSettingsChanged()
+                                        addMountName = ""; addMountUrl = ""
+                                        addMountUser = ""; addMountPass = ""
+                                        onScanLibrary()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }) {
+                    Text(if (addMountType == "本地文件夹") "选择本地文件夹" else "添加挂载")
+                }
+                if (store.localMounts.isNotEmpty()) {
+                    Text("本地挂载", color = glass.textPrimary, fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold)
+                    store.localMounts.forEachIndexed { index, mount ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("本地 · ${mount.name.ifBlank { "文件夹" }}",
+                                    color = glass.textPrimary, fontSize = 14.sp)
+                                Text("系统授权文件夹", color = glass.textSecondary, fontSize = 11.sp)
+                            }
+                            Switch(checked = mount.enabled, onCheckedChange = { enabled ->
+                                onUpdateLocalMount(index, mount.copy(enabled = enabled))
+                            })
+                            TextButton(onClick = {
+                                // 删除时释放持久授权，不留无主授权
+                                runCatching {
+                                    context.contentResolver.releasePersistableUriPermission(
+                                        Uri.parse(mount.treeUri),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                                }
+                                onDeleteLocalMount(index)
+                            }) {
+                                Text("删除", color = Color(0xFFF28B82))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item {
             SettingsSection(glass, "外观") {
                 Text("液态玻璃为真实背景模糊；正常为实心；跟随系统随系统深浅切换。",
                     color = glass.textSecondary, fontSize = 13.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     listOf(
                         GlassMode.GLASS to "液态玻璃",
                         GlassMode.SOLID to "正常",
                         GlassMode.SYSTEM to "跟随系统"
                     ).forEach { (mode, label) ->
-                        FilterChip(selected = glassMode == mode, onClick = { onGlassMode(mode) },
-                            label = { Text(label) })
+                        BuluskyGlassCapsule(glass = glass, selected = glassMode == mode, onClick = { onGlassMode(mode) },
+                            label = label)
                     }
                 }
                 Text("玻璃强度 ${(glassStrength * 100).toInt()}%（模糊与染色浓度，立即生效并保存）",
@@ -2256,7 +2811,7 @@ private fun SettingsTab(
                     }
                 }
                 if (store.extraWebDavMounts.isNotEmpty() || store.extraMediaServers.isNotEmpty()) {
-                    Text("扫码导入的额外挂载", color = glass.textPrimary, fontSize = 14.sp,
+                    Text("额外挂载（扫码导入 / 手动添加）", color = glass.textPrimary, fontSize = 14.sp,
                         fontWeight = FontWeight.Bold)
                     store.extraWebDavMounts.forEachIndexed { index, mount ->
                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -2305,13 +2860,13 @@ private fun SettingsTab(
         item {
             SettingsSection(glass, "播放") {
                 Text("解码模式（下次播放生效）", color = glass.textPrimary, fontSize = 14.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     listOf(
                         "smart" to "智能（硬解优先）",
                         "hardware" to "只硬解",
                         "software" to "只软解"
                     ).forEach { (mode, label) ->
-                        FilterChip(
+                        BuluskyGlassCapsule(glass = glass, 
                             selected = store.decodeMode == mode,
                             onClick = {
                                 store.decodeMode = mode
@@ -2320,7 +2875,7 @@ private fun SettingsTab(
                                 onPersist()
                                 onSettingsChanged()
                             },
-                            label = { Text(label) }
+                            label = label
                         )
                     }
                 }
@@ -2448,10 +3003,10 @@ private fun SettingsTab(
                         Text("选择受保护分组（敏感分组自动受保护）", color = glass.textSecondary, fontSize = 13.sp)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(allGroups, key = { it }) { group ->
-                                FilterChip(
+                                BuluskyGlassCapsule(glass = glass, 
                                     selected = protectedGroups.contains(group) || isSensitiveGroup(group),
                                     onClick = { if (!isSensitiveGroup(group)) onToggleProtectedGroup(group) },
-                                    label = { Text(group) }
+                                    label = group
                                 )
                             }
                         }
@@ -2605,8 +3160,8 @@ private fun SettingsTab(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf("Emby", "Jellyfin").forEach { option ->
-                                    FilterChip(selected = type == option, onClick = { type = option },
-                                        label = { Text(option) })
+                                    BuluskyGlassCapsule(glass = glass, selected = type == option, onClick = { type = option },
+                                        label = option)
                                 }
                             }
                             OutlinedTextField(name, { name = it }, label = { Text("名称") },
@@ -2887,14 +3442,14 @@ private fun AiSettingsSection(glass: GlassState, aiContext: String, onNotice: (S
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(BuluskyAIPresets.all, key = { it.name }) { item ->
-                FilterChip(
+                BuluskyGlassCapsule(glass = glass, 
                     selected = preset == item.name,
                     onClick = {
                         preset = item.name
                         if (item.baseUrl.isNotBlank()) baseUrl = item.baseUrl
                         if (item.model.isNotBlank()) model = item.model
                     },
-                    label = { Text(item.name) }
+                    label = item.name
                 )
             }
         }

@@ -54,6 +54,9 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    // SAF 本地挂载：DocumentFile 递归本地树（v16 E4）
+    implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("com.google.zxing:core:3.5.3")
     // CameraX 1.4.1：与 compileSdk 35 / AGP 8.7.2 / Kotlin 2.0.21 兼容，扫码实时解码
     implementation("androidx.camera:camera-core:1.4.1")

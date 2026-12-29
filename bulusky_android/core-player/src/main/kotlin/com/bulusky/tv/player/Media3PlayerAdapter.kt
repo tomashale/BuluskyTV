@@ -119,6 +119,8 @@ class Media3PlayerAdapter(
     private var currentChannel: Channel? = null
     private var softwareMode: Boolean = false
     private var softRetryDoneForUrl: String? = null
+    // 待确认的软解记忆：软解真正起播成功（STATE_READY）后才落盘（v16 B7）。
+    private var pendingSoftMemoryKey: String? = null
     // 起播代次：软解重试的延迟重建只对仍为当前代次的频道生效，
     // 用户已切台/切线时旧重试不得覆盖新流。
     private var playGeneration: Long = 0L
@@ -170,10 +172,18 @@ class Media3PlayerAdapter(
                 player.addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         // 成功起播后清掉该 URL 的软解重试标记，后续再失败可再次重试。
-                        if (playbackState == Player.STATE_READY &&
-                            softRetryDoneForUrl == currentChannel?.streamUrl
-                        ) {
-                            softRetryDoneForUrl = null
+                        if (playbackState == Player.STATE_READY) {
+                            if (softRetryDoneForUrl == currentChannel?.streamUrl) {
+                                softRetryDoneForUrl = null
+                            }
+                            val pending = pendingSoftMemoryKey
+                            val ch = currentChannel
+                            if (pending != null && softwareMode && ch != null &&
+                                pending == channelKey(ch)
+                            ) {
+                                decodePrefs.edit().putBoolean("soft_" + pending, true).apply()
+                                pendingSoftMemoryKey = null
+                            }
                         }
                     }
 
@@ -182,7 +192,7 @@ class Media3PlayerAdapter(
                         val ch = currentChannel
                         if (decoderError && ch != null && !softwareMode && decodeMode() == "smart" && softRetryDoneForUrl != ch.streamUrl) {
                             softRetryDoneForUrl = ch.streamUrl
-                            decodePrefs.edit().putBoolean("soft_" + channelKey(ch), true).apply()
+                            pendingSoftMemoryKey = channelKey(ch)
                             onPlaybackError("硬解失败，正在切换软解重试")
                             val generationAtError = playGeneration
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -197,6 +207,12 @@ class Media3PlayerAdapter(
                             return
                         }
                         if (decoderError) {
+                            // 软解也失败：不落盘记忆，并清掉旧记忆避免永久软解。
+                            val pending = pendingSoftMemoryKey
+                            if (pending != null) {
+                                decodePrefs.edit().remove("soft_" + pending).apply()
+                                pendingSoftMemoryKey = null
+                            }
                             // 解码问题不是线路问题：只提示，不让外部记死线路/换线。
                             onPlaybackError("解码失败，可在设置中切换解码模式后重试")
                             return

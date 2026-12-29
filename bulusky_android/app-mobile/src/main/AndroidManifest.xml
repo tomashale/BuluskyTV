@@ -13,14 +13,15 @@
         android:name=".BuluskyApp"
         android:resizeableActivity="true"
         android:allowBackup="false"
-        android:icon="@drawable/ic_launcher_foreground"
-        android:roundIcon="@drawable/ic_launcher_foreground"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Bulusky"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Bulusky.InstantLaunch"
+        android:theme="@style/Theme.Bulusky.Splash"
         android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
+            android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density"
             android:exported="true"
             android:windowSoftInputMode="adjustResize">

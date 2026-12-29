@@ -10,9 +10,9 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
-import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -305,10 +305,20 @@ object MountImportParser {
 /**
  * Bulusky 全量同步推送（手机 -> 其他端）：确认后加密推送
  * 直播订阅 + 挂载（含解密后密码，仅加密传输）+ 观看记录 + 收藏 + 设置。
- * 协议：POST {base}/sync，body {v:1, deviceId, deviceName, confirm, payloadEnc}，
- * 首次配对 confirm=true（对方确认）；已可信设备 confirm=false 免确认自动同步。
- * payloadEnc = Base64(IV(12) || AES-256-GCM(明文JSON))，
- * 密钥 = SHA-256(pairingCode + token)，QR 无 pairingCode 时 pairingCode 取 token。
+ *
+ * 协议 v2（与电视端 QrSubscriptionServer 严格对应）：
+ *   POST {base}/sync，body {v:2, deviceId, deviceName, confirm, salt, payloadEnc}，
+ *   不带 Authorization/token/pairing 任何字段或请求头——配对秘密永不上网。
+ *   PSK 材料 = "bulusky-sync-v2\n" + token + "\n" + pairingCode（二维码无 pairing 时取 token），
+ *   密钥 = HKDF-SHA256(PSK, 随机 salt 16 字节, info="bulusky-sync-v2/request")，
+ *   payloadEnc = Base64(IV12 || AES-256-GCM(明文JSON，含 sentAt))，
+ *   AAD="bulusky-sync-v2|<deviceId>|<confirm 1/0>"。
+ *   成功响应 responseEnc 以 info="bulusky-sync-v2/response" 加密回送，
+ *   本端解密验不过一律不报成功。旧版 v1 明文令牌协议已停用：对方回
+ *   upgrade_required/bad_version 时明示升级，不静默降级。
+ * 安全等级：防局域网被动嗅探（得不到 token/pairing，载荷与成功响应皆密文）；
+ * 不防主动中间人冒充接收端（首次信任来自二维码光学通道 + 电视端遥控确认）。
+ * 首次配对 confirm=true；已可信设备 confirm=false 免确认自动同步。
  */
 object BuluskySyncClient {
 
@@ -373,15 +383,79 @@ object BuluskySyncClient {
                 .put("epgUrl", store.epgUrl))
     }
 
-    fun encryptPayload(plainJson: String, pairingCode: String, token: String): String {
+    /** HKDF-SHA256（RFC 5869），与电视端实现逐字节一致。 */
+    private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(salt, "HmacSHA256"))
+        val prk = mac.doFinal(ikm)
+        val out = java.io.ByteArrayOutputStream()
+        var previous = ByteArray(0)
+        var counter = 1
+        while (out.size() < length) {
+            mac.init(SecretKeySpec(prk, "HmacSHA256"))
+            mac.update(previous)
+            mac.update(info)
+            mac.update(counter.toByte())
+            previous = mac.doFinal()
+            out.write(previous)
+            counter++
+        }
+        return out.toByteArray().copyOf(length)
+    }
+
+    private fun syncKeyV2(salt: ByteArray, token: String, pairing: String, info: String): SecretKeySpec {
+        val ikm = ("bulusky-sync-v2\n" + token + "\n" + pairing).toByteArray(Charsets.UTF_8)
+        return SecretKeySpec(hkdfSha256(ikm, salt, info.toByteArray(Charsets.UTF_8)), "AES")
+    }
+
+    /** v2 请求加密：返回 payloadEnc（Base64 IV12||密文），AAD 绑定 deviceId 与 confirm。 */
+    private fun encryptPayloadV2(
+        plainJson: String,
+        salt: ByteArray,
+        pairingCode: String,
+        token: String,
+        deviceId: String,
+        confirm: Boolean
+    ): String {
         val effectivePairing = pairingCode.ifBlank { token }
-        val keyBytes = MessageDigest.getInstance("SHA-256")
-            .digest((effectivePairing + token).toByteArray(Charsets.UTF_8))
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            syncKeyV2(salt, token, effectivePairing, "bulusky-sync-v2/request"),
+            GCMParameterSpec(128, iv)
+        )
+        cipher.updateAAD(
+            ("bulusky-sync-v2|" + deviceId + "|" + if (confirm) "1" else "0")
+                .toByteArray(Charsets.UTF_8)
+        )
         val body = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(iv + body, Base64.NO_WRAP)
+    }
+
+    /** v2 成功响应解密验真；失败返回 null，调用方不得报同步成功。 */
+    private fun decryptResponseV2(
+        responseEnc: String,
+        salt: ByteArray,
+        pairingCode: String,
+        token: String,
+        deviceId: String
+    ): JSONObject? {
+        val effectivePairing = pairingCode.ifBlank { token }
+        val raw = runCatching { Base64.decode(responseEnc, Base64.DEFAULT) }.getOrNull()
+            ?: return null
+        if (raw.size <= 12 + 16) return null
+        val plain = runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                syncKeyV2(salt, token, effectivePairing, "bulusky-sync-v2/response"),
+                GCMParameterSpec(128, raw.copyOfRange(0, 12))
+            )
+            cipher.updateAAD(("bulusky-sync-v2/response|" + deviceId).toByteArray(Charsets.UTF_8))
+            String(cipher.doFinal(raw.copyOfRange(12, raw.size)), Charsets.UTF_8)
+        }.getOrNull() ?: return null
+        return runCatching { JSONObject(plain) }.getOrNull()
     }
 
     /** 真推送；confirm=false 仅用于已可信设备免确认自动同步。返回 (是否成功, 说明)。 */
@@ -393,24 +467,29 @@ object BuluskySyncClient {
         withContext(Dispatchers.IO) {
             val base = target.baseUrl.trimEnd('/')
             val endpoint = if (base.endsWith("/sync")) base else "$base/sync"
-            val payloadEnc = encryptPayload(
-                buildPayload(store).toString(), target.pairingCode, target.token
+            val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val payload = buildPayload(store).put("sentAt", System.currentTimeMillis())
+            val payloadEnc = encryptPayloadV2(
+                payload.toString(), salt, target.pairingCode, target.token,
+                store.deviceId, confirm
             )
             val body = JSONObject()
-                .put("v", 1)
+                .put("v", 2)
                 .put("deviceId", store.deviceId)
                 .put("deviceName", Build.MODEL ?: "Android 手机")
                 .put("confirm", confirm)
+                .put("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
                 .put("payloadEnc", payloadEnc)
             var conn: HttpURLConnection? = null
             try {
                 conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = 8_000
-                    readTimeout = 15_000
+                    // 电视端遥控确认最长 60 秒，读超时必须覆盖确认+应用全程。
+                    readTimeout = 75_000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Authorization", "Bearer ${target.token}")
+                    // 不发送 Authorization/token/pairing：配对秘密只参与本地密钥派生。
                 }
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
@@ -418,13 +497,30 @@ object BuluskySyncClient {
                     val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                     stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 }.getOrDefault("")
-                val serverMessage = runCatching {
-                    JSONObject(responseText).optString("message")
-                }.getOrDefault("")
+                val responseJson = runCatching { JSONObject(responseText) }.getOrNull()
+                val serverCode = responseJson?.optString("code").orEmpty()
+                val serverError = responseJson?.optString("error").orEmpty()
                 when {
-                    code in 200..299 -> true to serverMessage.ifBlank { "同步成功" }
-                    code == 401 || code == 403 -> false to "配对已失效，请在对方设备重新打开二维码再扫"
-                    else -> false to serverMessage.ifBlank { "同步失败（HTTP $code），请确认两台设备在同一网络" }
+                    code in 200..299 -> {
+                        val responseEnc = responseJson?.optString("responseEnc").orEmpty()
+                        val verified = if (responseEnc.isBlank()) null else decryptResponseV2(
+                            responseEnc, salt, target.pairingCode, target.token, store.deviceId
+                        )
+                        if (verified != null && verified.optBoolean("ok", false)) {
+                            true to verified.optString("message").ifBlank { "同步成功" }
+                        } else {
+                            false to "对方响应无法验证（可能版本过旧），请升级对方设备后重新扫码"
+                        }
+                    }
+                    serverCode == "upgrade_required" || serverCode == "bad_version" ->
+                        false to serverError.ifBlank { "对方同步协议过旧，请升级对方设备后重新扫码" }
+                    serverCode == "tv_rejected" ->
+                        false to "电视端已拒绝或确认超时，未同步任何数据"
+                    serverCode == "decrypt_failed" || code == 401 ->
+                        false to "配对已失效，请在对方设备重新打开二维码再扫"
+                    serverError.isNotBlank() -> false to serverError
+                    code == 403 -> false to "对方拒绝了同步，请在对方设备上确认后重试"
+                    else -> false to "同步失败（HTTP $code），请确认两台设备在同一网络"
                 }
             } catch (_: Exception) {
                 false to "连接对方设备失败，请确认两台设备在同一局域网且对方同步页已打开"

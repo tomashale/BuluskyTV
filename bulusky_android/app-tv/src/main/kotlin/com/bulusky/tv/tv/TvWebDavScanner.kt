@@ -18,6 +18,9 @@ import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import javax.net.ssl.SSLSocketFactory
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -167,6 +170,9 @@ object TvWebDavScanner {
 
         val folderVideos = LinkedHashMap<String, MutableList<RawDavFile>>()
         val folderPosters = HashMap<String, String>()
+        val sameNamePosters = HashMap<String, String>()
+        val folderNfos = HashMap<String, String>()
+        val sameNameNfos = HashMap<String, String>()
         var totalVideos = 0
         var firstError: String? = null
 
@@ -199,10 +205,18 @@ object TvWebDavScanner {
                     }
                 } else if (imageExtRegex.containsMatchIn(entry.name)) {
                     val lower = entry.name.lowercase()
+                    sameNamePosters[currentUrl + "|" + entry.name.substringBeforeLast('.').lowercase()] = entry.fullUrl
                     if (!folderPosters.containsKey(currentUrl) ||
                         lower.contains("poster") || lower.contains("cover") || lower.contains("folder")
                     ) {
                         folderPosters[currentUrl] = entry.fullUrl
+                    }
+                } else if (entry.name.endsWith(".nfo", true)) {
+                    // v16 B3：TV 补 NFO 解析（与手机同一口径），同名/文件夹两级。
+                    val base = entry.name.substringBeforeLast('.').lowercase()
+                    sameNameNfos[currentUrl + "|" + base] = entry.fullUrl
+                    if (base in listOf("movie", "tvshow", "folder", "index") || !folderNfos.containsKey(currentUrl)) {
+                        folderNfos[currentUrl] = entry.fullUrl
                     }
                 } else if (videoExtRegex.containsMatchIn(entry.name)) {
                     folderVideos.getOrPut(currentUrl) { mutableListOf() }.add(entry)
@@ -212,7 +226,7 @@ object TvWebDavScanner {
             }
         }
 
-        val items = buildCatalog(cfg, folderVideos, folderPosters)
+        val items = buildCatalog(cfg, folderVideos, folderPosters, sameNamePosters, folderNfos, sameNameNfos)
         items to firstError
     }
 
@@ -241,11 +255,7 @@ object TvWebDavScanner {
                     effectiveHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
                 try {
-                    if (conn.responseCode in 200..299) {
-                        conn.inputStream.readBytes().also { data ->
-                            if (data.isNotEmpty()) file.writeBytes(data)
-                        }
-                    } else null
+                    if (conn.responseCode in 200..299) conn.inputStream.readBytes() else null
                 } finally {
                     conn.disconnect()
                 }
@@ -254,14 +264,38 @@ object TvWebDavScanner {
 
         if (bytes == null || bytes.isEmpty()) return@withContext null
 
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        var sample = 1
-        while (bounds.outWidth / sample > 420 || bounds.outHeight / sample > 630) {
-            sample *= 2
+        fun decode(data: ByteArray): Bitmap? {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 420 || bounds.outHeight / sample > 630) sample *= 2
+            return BitmapFactory.decodeByteArray(
+                data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = sample }
+            )
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        var bmp = decode(bytes)
+        if (bmp == null && !posterUrl.startsWith("content://")) {
+            // 坏图缓存失效：删缓存回源重试一次，只缓存能解码的真图片（v16 B2）。
+            runCatching { file.delete() }
+            val fresh = runCatching {
+                val conn = (URL(posterUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    instanceFollowRedirects = true
+                    effectiveHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                try {
+                    if (conn.responseCode in 200..299) conn.inputStream.readBytes() else null
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+            if (fresh != null && fresh.isNotEmpty()) {
+                bmp = decode(fresh)
+                if (bmp != null) runCatching { file.writeBytes(fresh) }
+            }
+        }
         if (bmp != null) memoryCache.put(cacheKey, bmp)
         bmp
     }
@@ -300,10 +334,18 @@ object TvWebDavScanner {
                 val token = Base64.encodeToString("$user:$pass".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                 req.append("Authorization: Basic ").append(token).append("\r\n")
             }
-            req.append("Content-Length: 0\r\n\r\n")
+            // B5：显式请求 getlastmodified，updatedAt 用文件真实修改时间排序，
+            // 不再拿扫描时刻冒充（无此属性时才回退扫描时刻，见 parseDavXml）。
+            val propBody = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<propfind xmlns=\"DAV:\"><prop><displayname/><resourcetype/>" +
+                "<getlastmodified/></prop></propfind>"
+            val propBytes = propBody.toByteArray(Charsets.UTF_8)
+            req.append("Content-Type: application/xml; charset=utf-8\r\n")
+            req.append("Content-Length: ").append(propBytes.size).append("\r\n\r\n")
 
             val out = sock.getOutputStream()
             out.write(req.toString().toByteArray(Charsets.UTF_8))
+            out.write(propBytes)
             out.flush()
 
             val raw = sock.getInputStream().readBytes()
@@ -389,18 +431,123 @@ object TvWebDavScanner {
                 val name = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
                 if (name.isBlank() || name.startsWith(".")) continue
 
-                list.add(RawDavFile(name, fullUri.toASCIIString(), isDir, System.currentTimeMillis() - i * 1000L))
+                val modifiedText = el.getElementsByTagNameNS("*", "getlastmodified")
+                    .item(0)?.textContent?.trim().orEmpty()
+                val updatedAt = parseDavModified(modifiedText) ?: System.currentTimeMillis()
+                list.add(RawDavFile(name, fullUri.toASCIIString(), isDir, updatedAt))
             }
         } catch (_: Exception) {
         }
         return list
     }
 
+    /** getlastmodified 解析：RFC 1123（WebDAV 标准）优先，兼容 ISO-8601 变体；解析失败返回 null。 */
+    private fun parseDavModified(raw: String): Long? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        val patterns = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd HH:mm:ss"
+        )
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                val fmt = SimpleDateFormat(pattern, Locale.US)
+                if (pattern.endsWith("'Z'") || pattern.endsWith("'GMT'")) {
+                    fmt.timeZone = TimeZone.getTimeZone("GMT")
+                }
+                fmt.isLenient = false
+                fmt.parse(text)?.time
+            }.getOrNull()
+            if (parsed != null && parsed > 0L) return parsed
+        }
+        return null
+    }
+
+    private data class TvNfoInfo(
+        val title: String = "", val year: String = "", val rating: String = "",
+        val thumb: String = "", val mediaType: String = ""
+    )
+
+    private fun fetchNfo(url: String, cfg: TvWebDavConfig): TvNfoInfo {
+        val text = runCatching {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 8000
+                cfg.authHeaders().forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } else ""
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault("")
+        if (text.isBlank()) return TvNfoInfo()
+        fun tag(name: String): String =
+            Regex("<$name[^>]*>(.*?)</$name>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .find(text)?.groupValues?.getOrNull(1)
+                ?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
+        val rating = (tag("rating").ifBlank { tag("value") }).toDoubleOrNull()
+            ?.takeIf { it > 0 }?.let { String.format("%.1f", it) } ?: ""
+        return TvNfoInfo(
+            title = tag("title").ifBlank { tag("originaltitle") },
+            year = tag("year").ifBlank { tag("premiered").take(4) },
+            rating = rating,
+            thumb = tag("thumb"),
+            mediaType = when {
+                text.contains("<tvshow", true) -> "电视剧"
+                text.contains("<movie", true) -> "电影"
+                else -> ""
+            }
+        )
+    }
+
+    private fun resolveThumb(thumb: String, dirUrl: String): String {
+        val t = thumb.trim()
+        if (t.isBlank()) return ""
+        if (t.startsWith("http://", true) || t.startsWith("https://", true)) return t
+        return runCatching {
+            URI(if (dirUrl.endsWith("/")) dirUrl else "$dirUrl/").resolve(t).toASCIIString()
+        }.getOrDefault("")
+    }
+
+    private fun isEpisodeLikeName(base: String): Boolean {
+        val b = base.trim()
+        return seasonEpRegex.containsMatchIn(b) ||
+            b.matches(Regex("^\\d{1,3}$")) ||
+            b.matches(Regex("^.+[\\s._\\-\\[\\(]\\d{1,3}$"))
+    }
+
+    private fun titleOrFolder(baseName: String, folderTitle: String, segs: List<String>): String {
+        val cleaned = cleanTitle(baseName)
+        val numericOnly = cleaned.isBlank() || cleaned.all { it.isDigit() } ||
+            cleaned.matches(Regex("^(EP?|第)?\\s*\\d{1,3}[集话期]?$", RegexOption.IGNORE_CASE))
+        if (!numericOnly) return cleaned
+        val folderClean = cleanTitle(folderTitle)
+        if (folderClean.isNotBlank() && !folderClean.all { it.isDigit() }) return folderClean
+        val parent = segs.getOrNull(segs.size - 2)?.let { cleanTitle(it) }.orEmpty()
+        return parent.ifBlank { cleaned.ifBlank { baseName } }
+    }
+
     private fun buildCatalog(
         cfg: TvWebDavConfig,
         folderVideos: Map<String, List<RawDavFile>>,
-        folderPosters: Map<String, String>
+        folderPosters: Map<String, String>,
+        sameNamePosters: Map<String, String> = emptyMap(),
+        folderNfos: Map<String, String> = emptyMap(),
+        sameNameNfos: Map<String, String> = emptyMap()
     ): List<TvMediaItem> {
+        val nfoCache = HashMap<String, TvNfoInfo>()
+        fun nfoFor(url: String?): TvNfoInfo {
+            if (url.isNullOrBlank()) return TvNfoInfo()
+            return nfoCache.getOrPut(url) { fetchNfo(url, cfg) }
+        }
         val result = mutableListOf<TvMediaItem>()
         for ((dirUrl, rawList) in folderVideos) {
             val videos = rawList.sortedBy { it.name.lowercase() }
@@ -411,9 +558,13 @@ object TvWebDavScanner {
             val folderTitle = segs.lastOrNull() ?: "影视资源"
             val pathText = segs.joinToString("/")
 
-            val looksLikeSeries = videos.size >= 2 && videos.any { seasonEpRegex.containsMatchIn(it.name) }
+            val episodeLike = videos.count { isEpisodeLikeName(it.name.substringBeforeLast('.')) }
+            val looksLikeSeries = videos.size >= 2 &&
+                (videos.any { seasonEpRegex.containsMatchIn(it.name) } ||
+                    episodeLike * 2 >= videos.size)
             if (looksLikeSeries) {
-                val year = extractYear(folderTitle) ?: extractYear(videos.first().name) ?: ""
+                val nfo = nfoFor(folderNfos[dirUrl])
+                val year = nfo.year.ifBlank { extractYear(folderTitle) ?: extractYear(videos.first().name) ?: "" }
                 // 选集真填充：每集标题（SxxExx/第x集优先，否则文件名）+ 无 userinfo 的
                 // 播放 URL，鉴权走 item.headers，海报与播放共用同一组真实 headers。
                 val episodes = videos.map { v ->
@@ -422,14 +573,14 @@ object TvWebDavScanner {
                 result.add(
                     TvMediaItem(
                         id = dirUrl,
-                        title = cleanTitle(folderTitle),
-                        category = inferCategory(pathText, true),
+                        title = nfo.title.ifBlank { cleanTitle(folderTitle) },
+                        category = nfo.mediaType.ifBlank { inferCategory(pathText, true) },
                         genre = inferGenre(pathText),
                         region = inferRegion(pathText),
                         year = year,
-                        rating = "",
+                        rating = nfo.rating,
                         subText = "共 ${videos.size} 集",
-                        posterUrl = poster,
+                        posterUrl = poster.ifBlank { resolveThumb(nfo.thumb, dirUrl) },
                         playUrl = episodes.first().second,
                         updatedAt = videos.maxOf { it.updatedAt },
                         headers = cfg.authHeaders(),
@@ -439,19 +590,23 @@ object TvWebDavScanner {
             } else {
                 for (v in videos) {
                     val baseName = v.name.substringBeforeLast('.')
-                    val year = extractYear(baseName) ?: extractYear(folderTitle) ?: ""
+                    val nfo = nfoFor(sameNameNfos[dirUrl + "|" + baseName.lowercase()] ?: folderNfos[dirUrl])
+                    val year = nfo.year.ifBlank { extractYear(baseName) ?: extractYear(folderTitle) ?: "" }
                     val quality = inferQuality(baseName)
                     result.add(
                         TvMediaItem(
                             id = v.fullUrl,
-                            title = cleanTitle(baseName),
-                            category = inferCategory("$pathText/$baseName", seasonEpRegex.containsMatchIn(baseName)),
+                            title = nfo.title.ifBlank { titleOrFolder(baseName, folderTitle, segs) },
+                            category = nfo.mediaType.ifBlank {
+                                inferCategory("$pathText/$baseName", seasonEpRegex.containsMatchIn(baseName))
+                            },
                             genre = inferGenre("$pathText/$baseName"),
                             region = inferRegion("$pathText/$baseName"),
                             year = year,
-                            rating = "",
+                            rating = nfo.rating,
                             subText = listOf(year, quality).filter { it.isNotBlank() }.joinToString(" · "),
-                            posterUrl = poster,
+                            posterUrl = sameNamePosters[dirUrl + "|" + baseName.lowercase()]
+                                ?: poster.ifBlank { resolveThumb(nfo.thumb, dirUrl) },
                             playUrl = cfg.buildPlayableUrl(v.fullUrl),
                             updatedAt = v.updatedAt,
                             headers = cfg.authHeaders()
@@ -475,6 +630,7 @@ object TvWebDavScanner {
                 return if (season != null) "第${season}季 第${ep}集" else "第${ep}集"
             }
         }
+        if (base.trim().matches(Regex("^\\d{1,3}$"))) return "第${base.trim().toInt()}集"
         return cleanTitle(base).ifBlank { base }
     }
 
@@ -499,7 +655,9 @@ object TvWebDavScanner {
         Regex("纪录片|BBC|探索", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "纪录片"
         Regex("演唱会|音乐会|Live", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "演唱会"
         isSeries || Regex("剧集|电视剧|连续剧|国剧|美剧|韩剧|日剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "电视剧"
-        else -> "未知"
+        // 单文件非剧集默认电影（与手机 fallback 一致）；旧逻辑落"未知"而筛选行无此项，
+        // 点"电影"漏掉绝大多数 WebDAV 影片（v16 B4）。
+        else -> "电影"
     }
 
     private fun inferGenre(t: String): String = when {

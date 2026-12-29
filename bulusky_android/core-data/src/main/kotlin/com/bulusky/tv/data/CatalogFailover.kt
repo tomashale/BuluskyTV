@@ -79,6 +79,18 @@ class MultiSourceChannelAggregator {
             ?.failedRecently = true
     }
 
+    /** 播放成功复位失败标记：同一线路恢复后可再次作为备用（v16 B6）。 */
+    fun markSuccess(tvgId: String?, name: String, url: String) {
+        sourcesByKey[keyFor(tvgId, name)]
+            ?.firstOrNull { it.url == url }
+            ?.failedRecently = false
+    }
+
+    /** 订阅刷新时重建：清空旧线路与失败标记，随后重新 register。 */
+    fun reset() {
+        sourcesByKey.clear()
+    }
+
     fun nextBackup(tvgId: String?, name: String, currentUrl: String): FailoverSource? {
         return sourcesByKey[keyFor(tvgId, name)]
             ?.filter { it.url != currentUrl && !it.failedRecently }

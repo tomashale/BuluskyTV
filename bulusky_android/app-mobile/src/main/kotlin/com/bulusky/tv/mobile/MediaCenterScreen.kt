@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -28,22 +29,26 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bulusky.tv.mobile.ui.GlassState
 import com.bulusky.tv.mobile.ui.buluskyGlassSurface
+import kotlinx.coroutines.delay
 
 /** 真实海报：只加载挂载源/NFO 给出的海报地址，无海报时显示标题占位，不造假海报。 */
 @Composable
@@ -58,7 +63,10 @@ fun PosterImage(entry: LibraryEntry, glass: GlassState, modifier: Modifier = Mod
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(if (glass.dark) Color(0xFF1C2331) else Color(0xFFDCE3EE)),
+            .background(
+                if (glass.dark) Brush.verticalGradient(listOf(Color(0xFF16202F), Color(0xFF0D1420)))
+                else Brush.verticalGradient(listOf(Color(0xFFE8F2FA), Color(0xFFDCE3EE)))
+            ),
         contentAlignment = Alignment.Center
     ) {
         val bmp = bitmap
@@ -70,14 +78,26 @@ fun PosterImage(entry: LibraryEntry, glass: GlassState, modifier: Modifier = Mod
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            Text(
-                text = entry.title,
-                color = glass.textSecondary,
-                fontSize = 13.sp,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
+            // 品牌占位：3D 图标+真实片名，不造假海报（v16 B2）。
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.padding(8.dp)
-            )
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.bulusky_icon_3d),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.size(40.dp)
+                )
+                Text(
+                    text = entry.title,
+                    color = glass.textSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         if (entry.seasonCount > 0) {
             Text(
@@ -220,6 +240,144 @@ fun LibraryDetailPane(
                     Text(episode.title, color = glass.textPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+        }
+    }
+}
+
+/**
+ * 影视库 Hero 轮播（v16 E1）：只取挂载条目中真实海报非空者，按真实 updatedAt
+ * 取最新 5 部，6 秒自动轮播、点指示点切换、点横幅进详情（与网格同入口）。
+ * 无海报条目时整行隐藏；不造假海报/评分（评分只显示条目真实 ratingText）。
+ * 影视库条目无受保护标记（受保护仅直播分组），Hero 不含直播受保护频道。
+ */
+@Composable
+fun LibraryHeroCarousel(
+    items: List<LibraryEntry>,
+    glass: GlassState,
+    onSelect: (LibraryEntry) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val heroItems = remember(items) {
+        items.filter { it.posterUrl.isNotBlank() }
+            .distinctBy { it.id }
+            .sortedByDescending { it.updatedAt }
+            .take(5)
+    }
+    if (heroItems.isEmpty()) return
+    var index by remember(heroItems.map { it.id }) { mutableIntStateOf(0) }
+    LaunchedEffect(index, heroItems.size) {
+        if (heroItems.size > 1) {
+            delay(6000L)
+            index = (index + 1) % heroItems.size
+        }
+    }
+    val entry = heroItems[index.coerceIn(0, heroItems.lastIndex)]
+    Column(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(16.dp))
+                .clickable { onSelect(entry) }
+        ) {
+            PosterImage(entry = entry, glass = glass, modifier = Modifier.fillMaxSize())
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.4f to Color.Transparent,
+                            1f to Color(0xCC000000)
+                        )
+                    )
+            )
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    entry.title,
+                    color = Color.White,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = listOf(
+                    entry.year, entry.mediaType, entry.region,
+                    if (entry.ratingText.isNotBlank()) "评分 ${entry.ratingText}" else "",
+                    entry.subText
+                ).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                if (meta.isNotBlank()) {
+                    Text(meta, color = Color(0xFFD6DEE8), fontSize = 12.sp, maxLines = 1)
+                }
+            }
+        }
+        if (heroItems.size > 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .padding(top = 6.dp, end = 4.dp)
+            ) {
+                heroItems.forEachIndexed { i, _ ->
+                    Box(
+                        modifier = Modifier
+                            .size(width = if (i == index) 18.dp else 7.dp, height = 7.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (i == index) glass.accent
+                                else glass.textSecondary.copy(alpha = 0.4f)
+                            )
+                            .clickable { index = i }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 历史行海报/台标：真实 posterUrl 加载（带鉴权头），无图显示品牌图标占位不造假。 */
+@Composable
+fun HistoryPosterImage(
+    posterUrl: String,
+    posterHeaders: Map<String, String>,
+    title: String,
+    glass: GlassState,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var bitmap by remember(posterUrl) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(posterUrl) {
+        bitmap = if (posterUrl.isNotBlank()) {
+            MobilePosterLoader.load(context, posterUrl, posterHeaders)
+        } else null
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                if (glass.dark) Brush.verticalGradient(listOf(Color(0xFF16202F), Color(0xFF0D1420)))
+                else Brush.verticalGradient(listOf(Color(0xFFE8F2FA), Color(0xFFDCE3EE)))
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Image(
+                painter = painterResource(id = R.drawable.bulusky_icon_3d),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(26.dp)
+            )
         }
     }
 }

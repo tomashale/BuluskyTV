@@ -9,8 +9,6 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -45,6 +43,12 @@ fun generateQrBitmap(payload: String, sizePx: Int = 512): Bitmap {
 /**
  * 局域网同步（无云端）：本机开临时服务，另一台设备扫二维码或打开地址，
  * 输入 6 位配对码后可推送订阅到本机，也可拉取本机订阅列表（不含任何账号密码）。
+ *
+ * 安全边界（诚实说明）：配对码不再进二维码/URL query（二维码只含地址，配对码
+ * 在手机屏幕单独显示、手输或经 X-Bulusky-Code 请求头传递），但本服务仍是明文
+ * HTTP：配对码与订阅列表可被局域网嗅探，配对码验证成功即轮换、失败有锁定。
+ * 全量同步（含挂载密码）走 BuluskySyncClient 的 v2 加密协议，不走本服务。
+ * 只应在可信家庭局域网临时开启，用完关闭，不要端口转发到公网。
  */
 class MobileLanSyncServer(
     private val port: Int = 8901,
@@ -60,7 +64,8 @@ class MobileLanSyncServer(
 
     fun accessUrl(): String = "http://${detectLanIpv4() ?: "127.0.0.1"}:$port/"
 
-    fun qrPayload(): String = accessUrl() + "?code=" + pairingCode().first
+    // 二维码只含地址，配对码单独在屏幕显示手输，永不进 URL。
+    fun qrPayload(): String = accessUrl()
 
     fun start(): String? {
         if (!running.compareAndSet(false, true)) return accessUrl()
@@ -87,53 +92,65 @@ class MobileLanSyncServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { s ->
-            val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-            val requestLine = reader.readLine() ?: return
+            s.soTimeout = 10_000
+            val input = java.io.BufferedInputStream(s.getInputStream())
+            val requestLine = readAsciiLine(input) ?: return
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0).orEmpty()
             val rawPath = parts.getOrNull(1) ?: "/"
             val path = rawPath.substringBefore("?")
-            val query = parseForm(rawPath.substringAfter("?", ""))
+            // URL query 中的 code 一律忽略，配对码只认请求头/表单字段。
             var contentLength = 0
+            var codeHeader = ""
             while (true) {
-                val line = reader.readLine() ?: break
+                val line = readAsciiLine(input) ?: break
                 if (line.isEmpty()) break
-                if (line.startsWith("Content-Length:", true)) {
-                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                val idx = line.indexOf(':')
+                if (idx <= 0) continue
+                val name = line.substring(0, idx).trim().lowercase()
+                val value = line.substring(idx + 1).trim()
+                when (name) {
+                    "content-length" -> contentLength = value.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    "x-bulusky-code" -> codeHeader = value
                 }
             }
+            // 按字节精确读取请求体（Content-Length 是字节数，含中文不再卡死）。
             val body = if (contentLength > 0) {
-                val buf = CharArray(contentLength.coerceAtMost(200_000))
+                if (contentLength > 200_000) {
+                    respond(s.getOutputStream(), "413 Payload Too Large", "application/json", "{\"ok\":false}")
+                    return
+                }
+                val bytes = ByteArray(contentLength)
                 var read = 0
-                while (read < buf.size) {
-                    val r = reader.read(buf, read, buf.size - read)
+                while (read < contentLength) {
+                    val r = input.read(bytes, read, contentLength - read)
                     if (r <= 0) break
                     read += r
                 }
-                String(buf, 0, read)
+                String(bytes, 0, read, Charsets.UTF_8)
             } else ""
 
             when {
                 method == "GET" && path == "/" ->
-                    respond(s.getOutputStream(), "200 OK", "text/html; charset=utf-8", pageHtml(query["code"].orEmpty()))
+                    respond(s.getOutputStream(), "200 OK", "text/html; charset=utf-8", pageHtml())
                 method == "POST" && path == "/push" -> {
                     val form = parseForm(body)
                     if (!verify(form["code"].orEmpty())) {
-                        respond(s.getOutputStream(), "403 Forbidden", "application/json", """{"ok":false}""")
+                        respond(s.getOutputStream(), "403 Forbidden", "application/json", "{\"ok\":false}")
                         return
                     }
                     val url = form["url"].orEmpty().trim()
                     val name = form["name"].orEmpty().trim().ifBlank { "局域网推送源" }
                     if (url.startsWith("http://", true) || url.startsWith("https://", true)) {
                         onSubscriptionPushed(name, url)
-                        respond(s.getOutputStream(), "200 OK", "application/json", """{"ok":true}""")
+                        respond(s.getOutputStream(), "200 OK", "application/json", "{\"ok\":true}")
                     } else {
-                        respond(s.getOutputStream(), "400 Bad Request", "application/json", """{"ok":false}""")
+                        respond(s.getOutputStream(), "400 Bad Request", "application/json", "{\"ok\":false}")
                     }
                 }
                 method == "GET" && path == "/export" -> {
-                    if (!verify(query["code"].orEmpty())) {
-                        respond(s.getOutputStream(), "403 Forbidden", "application/json", """{"ok":false}""")
+                    if (!verify(codeHeader)) {
+                        respond(s.getOutputStream(), "403 Forbidden", "application/json", "{\"ok\":false}")
                         return
                     }
                     val arr = JSONArray()
@@ -142,9 +159,24 @@ class MobileLanSyncServer(
                     }
                     respond(s.getOutputStream(), "200 OK", "application/json", JSONObject().put("subscriptions", arr).toString())
                 }
-                else -> respond(s.getOutputStream(), "404 Not Found", "application/json", """{"ok":false}""")
+                else -> respond(s.getOutputStream(), "404 Not Found", "application/json", "{\"ok\":false}")
             }
         }
+    }
+
+    private fun readAsciiLine(input: java.io.BufferedInputStream): String? {
+        val buffer = java.io.ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (buffer.size() == 0) null
+                else String(buffer.toByteArray(), Charsets.UTF_8).trimEnd('\r')
+            }
+            if (b == '\n'.code) break
+            buffer.write(b)
+            if (buffer.size() > 16 * 1024) break
+        }
+        return String(buffer.toByteArray(), Charsets.UTF_8).trimEnd('\r')
     }
 
     private fun verify(code: String): Boolean = pairingManager.verifyAndPair(code) is PairResult.Success
@@ -165,15 +197,14 @@ class MobileLanSyncServer(
         out.flush()
     }
 
-    private fun pageHtml(prefillCode: String): String {
-        val code = prefillCode.filter { it.isDigit() }.take(6)
+    private fun pageHtml(): String {
         return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Bulusky 局域网同步</title>
 <style>body{font-family:system-ui,sans-serif;background:#0b0e14;color:#f2f5fa;padding:20px;max-width:520px;margin:auto}
 input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #334155;background:#141923;color:#fff;margin:8px 0}
 button{width:100%;padding:13px;border:none;border-radius:10px;background:#4da3ff;color:#fff;font-weight:600;margin-top:8px}</style></head>
 <body><h2>Bulusky 局域网同步</h2><p>输入手机上显示的配对码，把订阅推送到手机。</p>
-<input id="c" placeholder="6 位配对码" value="$code" inputmode="numeric">
+<input id="c" placeholder="6 位配对码" inputmode="numeric">
 <input id="n" placeholder="订阅名称（可不填）">
 <input id="u" placeholder="订阅地址（M3U / TXT / JSON / Xtream）">
 <button onclick="push()">推送到手机</button><p id="m"></p>
@@ -201,9 +232,11 @@ m.textContent=r.ok?'已推送':'推送失败，请核对配对码与地址';}</s
 object MobileLanSyncClient {
     fun pullSubscriptions(baseUrl: String, code: String): List<Pair<String, String>> {
         val root = baseUrl.trim().trimEnd('/')
-        val conn = (URL("$root/export?code=${URLEncoder.encode(code.trim(), "UTF-8")}").openConnection() as HttpURLConnection).apply {
+        val conn = (URL("$root/export").openConnection() as HttpURLConnection).apply {
             connectTimeout = 6000
             readTimeout = 8000
+            // 配对码走请求头，不进 URL query。
+            setRequestProperty("X-Bulusky-Code", code.trim())
         }
         try {
             if (conn.responseCode !in 200..299) throw IllegalStateException("配对失败")

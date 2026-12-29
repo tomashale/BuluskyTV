@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -247,6 +248,32 @@ fun TvPandaSettingsScreen(
             }
         }
     }
+    // 焦点记忆（v16 组F）：设置主页初始焦点落在首行；进子页/弹窗前记住打开它的行，
+    // 返回/关闭后把焦点还给该行，遥控首按方向键即有反应、焦点不消失。
+    val sourcesRowFocus = remember { FocusRequester() }
+    val epgUrlRowFocus = remember { FocusRequester() }
+    val aiKeyRowFocus = remember { FocusRequester() }
+    val protectedRowFocus = remember { FocusRequester() }
+    val licenseRowFocus = remember { FocusRequester() }
+    val noticeRowFocus = remember { FocusRequester() }
+    var restoreFocusTarget by remember { mutableStateOf<FocusRequester?>(null) }
+    // 列表状态在子页切换间保留，返回时原行仍在组合内可还原焦点。
+    val settingsListState = rememberLazyListState()
+    LaunchedEffect(Unit) {
+        delay(80L)
+        runCatching { sourcesRowFocus.requestFocus() }
+    }
+    LaunchedEffect(subPage, showEpgUrlDialog, showAiKeyDialog, showUpdateDialog) {
+        val backOnMain = subPage == PandaSubPage.MAIN && !showEpgUrlDialog &&
+            !showAiKeyDialog && !showUpdateDialog
+        val target = restoreFocusTarget
+        if (backOnMain && target != null) {
+            delay(60L)
+            val restored = runCatching { target.requestFocus() }.isSuccess
+            if (!restored) runCatching { sourcesRowFocus.requestFocus() }
+            restoreFocusTarget = null
+        }
+    }
     var versionTapCount by remember { mutableStateOf(0) }
     var lastVersionTapAt by remember { mutableStateOf(0L) }
 
@@ -321,7 +348,7 @@ fun TvPandaSettingsScreen(
             // 半透明连续渐变叠在主屏整屏背景上，行面玻璃采样同一背景，无分块分割。
             .background(
                 Brush.verticalGradient(
-                    listOf(PandaBgTop.copy(alpha = 0.72f), PandaBgBottom.copy(alpha = 0.88f))
+                    listOf(Color(0xFF0B0E14).copy(alpha = 0.55f), Color(0xFF0D111C).copy(alpha = 0.72f))
                 )
             )
             .onPreviewKeyEvent { ev ->
@@ -402,6 +429,7 @@ fun TvPandaSettingsScreen(
                     Spacer(modifier = Modifier.height(18.dp))
 
                     LazyColumn(
+                        state = settingsListState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = 36.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -411,7 +439,11 @@ fun TvPandaSettingsScreen(
                             PandaActionRow(
                                 title = "资源库 · 订阅与节目单（扫码同步）",
                                 rightText = "管理（${state.subscriptionCount}源 / ${state.channelCount}台）",
-                                onClick = { subPage = PandaSubPage.SOURCES_SPLIT }
+                                modifier = Modifier.focusRequester(sourcesRowFocus),
+                                onClick = {
+                                    restoreFocusTarget = sourcesRowFocus
+                                    subPage = PandaSubPage.SOURCES_SPLIT
+                                }
                             )
                         }
                         item {
@@ -425,7 +457,11 @@ fun TvPandaSettingsScreen(
                             PandaActionRow(
                                 title = "EPG 节目单地址",
                                 rightText = state.epgUrl.ifBlank { "未设置" },
-                                onClick = { showEpgUrlDialog = true }
+                                modifier = Modifier.focusRequester(epgUrlRowFocus),
+                                onClick = {
+                                    restoreFocusTarget = epgUrlRowFocus
+                                    showEpgUrlDialog = true
+                                }
                             )
                         }
                         item {
@@ -664,7 +700,11 @@ fun TvPandaSettingsScreen(
                             PandaActionRow(
                                 title = "AI API Key（加密存本机）",
                                 rightText = if (state.aiHasKey) "已设置 · 点击更换" else "未设置 · 点击填写",
-                                onClick = { showAiKeyDialog = true }
+                                modifier = Modifier.focusRequester(aiKeyRowFocus),
+                                onClick = {
+                                    restoreFocusTarget = aiKeyRowFocus
+                                    showAiKeyDialog = true
+                                }
                             )
                         }
 
@@ -707,7 +747,11 @@ fun TvPandaSettingsScreen(
                             PandaActionRow(
                                 title = "自定义受保护分组",
                                 rightText = "已选 ${state.customLockedGroups.size} 个",
-                                onClick = { subPage = PandaSubPage.PROTECTED_GROUPS }
+                                modifier = Modifier.focusRequester(protectedRowFocus),
+                                onClick = {
+                                    restoreFocusTarget = protectedRowFocus
+                                    subPage = PandaSubPage.PROTECTED_GROUPS
+                                }
                             )
                         }
                         }
@@ -773,14 +817,22 @@ fun TvPandaSettingsScreen(
                             PandaActionRow(
                                 title = "开源许可证",
                                 rightText = "查看",
-                                onClick = { subPage = PandaSubPage.OPEN_SOURCE_LICENSE }
+                                modifier = Modifier.focusRequester(licenseRowFocus),
+                                onClick = {
+                                    restoreFocusTarget = licenseRowFocus
+                                    subPage = PandaSubPage.OPEN_SOURCE_LICENSE
+                                }
                             )
                         }
                         item {
                             PandaActionRow(
                                 title = "第三方片源说明",
                                 rightText = "查看",
-                                onClick = { subPage = PandaSubPage.THIRD_PARTY_NOTICE }
+                                modifier = Modifier.focusRequester(noticeRowFocus),
+                                onClick = {
+                                    restoreFocusTarget = noticeRowFocus
+                                    subPage = PandaSubPage.THIRD_PARTY_NOTICE
+                                }
                             )
                         }
                     }
@@ -836,6 +888,8 @@ fun TvPandaSourcesSplitScreen(
     onRestartLanServer: () -> Unit,
     onBack: () -> Unit
 ) {
+    val backFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(60L); runCatching { backFocus.requestFocus() } }
     val qrBitmap = remember(qrAccessUrl) { generateRealQrBitmap(qrAccessUrl, 512) }
     var pairingState by remember { mutableStateOf(pairingCodeProvider()) }
     LaunchedEffect(Unit) { while (true) { pairingState = pairingCodeProvider(); delay(1000L) } }
@@ -863,7 +917,7 @@ fun TvPandaSourcesSplitScreen(
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold
             )
-            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+            PandaPillButton(label = "← 返回", highlighted = false, modifier = Modifier.focusRequester(backFocus), onClick = onBack)
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -1062,6 +1116,8 @@ private fun TvPandaLongTextScreen(
     onBack: () -> Unit
 ) {
     val scrollState = rememberScrollState()
+    val backFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(60L); runCatching { backFocus.requestFocus() } }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1078,7 +1134,7 @@ private fun TvPandaLongTextScreen(
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold
             )
-            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+            PandaPillButton(label = "← 返回", highlighted = false, modifier = Modifier.focusRequester(backFocus), onClick = onBack)
         }
         Spacer(modifier = Modifier.height(18.dp))
         Box(
@@ -1130,13 +1186,14 @@ private fun PandaActionRow(
     rightText: String,
     isDanger: Boolean = false,
     rightHighlightMint: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLeft: (() -> Unit)? = null,
     onRight: (() -> Unit)? = null
 ) {
     var focused by remember { mutableStateOf(false) }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(62.dp)
             .pandaRowSurface(focused, isDanger)
@@ -1319,6 +1376,7 @@ fun PandaPillButton(
     label: String,
     highlighted: Boolean,
     isDanger: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -1337,7 +1395,7 @@ fun PandaPillButton(
             else -> Color(0xFF2D3340)
         },
         border = BorderStroke(if (focused) 2.dp else 1.dp, borderColor),
-        modifier = Modifier
+        modifier = modifier
             .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onClick)
     ) {
@@ -1362,6 +1420,8 @@ private fun PandaUpdateConfirmDialog(
     onCancel: () -> Unit,
     onDownload: () -> Unit
 ) {
+    val cancelFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(60L); runCatching { cancelFocus.requestFocus() } }
     Dialog(onDismissRequest = onCancel) {
         Surface(
             shape = RoundedCornerShape(22.dp),
@@ -1392,7 +1452,7 @@ private fun PandaUpdateConfirmDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    PandaPillButton(label = "取消", highlighted = false, onClick = onCancel)
+                    PandaPillButton(label = "取消", highlighted = false, modifier = Modifier.focusRequester(cancelFocus), onClick = onCancel)
                     Spacer(modifier = Modifier.width(12.dp))
                     PandaPillButton(label = "下载更新", highlighted = true, onClick = onDownload)
                 }
@@ -1446,6 +1506,8 @@ private fun TvProtectedGroupsScreen(
     onToggleGroup: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    val backFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(60L); runCatching { backFocus.requestFocus() } }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1462,7 +1524,7 @@ private fun TvProtectedGroupsScreen(
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold
             )
-            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
+            PandaPillButton(label = "← 返回", highlighted = false, modifier = Modifier.focusRequester(backFocus), onClick = onBack)
         }
         Spacer(modifier = Modifier.height(16.dp))
         LazyColumn(
@@ -1505,6 +1567,7 @@ private fun PandaTextInputDialog(
 ) {
     var value by remember { mutableStateOf(initial) }
     val fieldFocus = remember { FocusRequester() }
+    val saveFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(Unit) { runCatching { fieldFocus.requestFocus() } }
     Dialog(onDismissRequest = onDismiss) {
@@ -1529,8 +1592,9 @@ private fun PandaTextInputDialog(
                     imeAction = ImeAction.Done
                 ),
                 keyboardActions = KeyboardActions(onDone = {
+                    // Done 只关键盘并把焦点给保存按钮，不直接提交防误触。
                     keyboard?.hide()
-                    onConfirm(value.trim())
+                    runCatching { saveFocus.requestFocus() }
                 }),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
@@ -1550,9 +1614,13 @@ private fun PandaTextInputDialog(
                     keyboard?.hide(); onDismiss()
                 })
                 Spacer(modifier = Modifier.width(10.dp))
-                PandaPillButton(label = "保存", highlighted = true, onClick = {
-                    keyboard?.hide(); onConfirm(value.trim())
-                })
+                PandaPillButton(
+                    label = "保存", highlighted = true,
+                    modifier = Modifier.focusRequester(saveFocus),
+                    onClick = {
+                        keyboard?.hide(); onConfirm(value.trim())
+                    }
+                )
             }
         }
     }
