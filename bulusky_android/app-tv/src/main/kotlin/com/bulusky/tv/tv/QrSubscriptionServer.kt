@@ -69,12 +69,29 @@ data class TrustedSyncDevice(
  * 可信设备持久化：构造时可传 [initialTrustedDevicesFile]，或在 Activity.onCreate 调用
  * [attachContext]（推荐，存 SharedPreferences）/ [attachTrustedDevicesFile]。
  * 两者都未接时可信记录只存内存，进程重启后需重新扫码确认——接线方不要漏掉这一步。
+ *
+ * 安全边界（诚实说明）：本服务是局域网明文 HTTP（电视端无可用证书做 HTTPS），
+ * 同一局域网内的攻击者可截获请求；payloadEnc 本身为 AES-GCM 加密、token 有过期
+ * 并轮换、首次同步必须电视端遥控确认、可信设备可在设置中撤销，但传输层元数据
+ * 与 token 仍可能被局域网嗅探。只应在可信家庭局域网使用，不要端口转发到公网。
+ * 二维码内容含 token 仅供手机扫码，电视屏幕上不以明文文字展示 token/pairing。
  */
+/** 未可信设备同步时电视端确认请求（不含 token/pairing/载荷内容）。 */
+data class SyncConfirmationRequest(
+    val deviceId: String,
+    val deviceName: String,
+    val summary: String
+)
+
 class QrSubscriptionServer(
     private val port: Int = 8899,
     private val pairingManager: PairingManager = PairingManager(),
-    private val onSyncPayload: (String) -> Unit = {},
+    // apply 回调必须等真正落盘完成才返回 true；未注册/失败返回 false，
+    // 服务端据此回错误且不记可信，绝不假报同步成功。
+    private val onSyncPayload: (String) -> Boolean = { false },
     initialTrustedDevicesFile: File? = null,
+    // 未可信设备同步的电视端确认：阻塞等待遥控确认，超时/拒绝返回 false。
+    private val onSyncConfirmationRequest: ((SyncConfirmationRequest) -> Boolean)? = null,
     private val onSubscriptionReceived: (name: String, url: String, replaceAll: Boolean) -> Unit
 ) {
     @Volatile
@@ -86,18 +103,23 @@ class QrSubscriptionServer(
 
     private val secureRandom = SecureRandom()
 
-    /** 与二维码 pairing 快照绑定的同步令牌；服务重启（stop 后再 start）时轮换，旧二维码失效。 */
+    /** 与二维码 pairing 快照绑定的同步令牌；重启或过期时轮换，旧二维码随之失效。 */
     @Volatile
     private var syncToken: String = generateHexToken()
     @Volatile
+    private var syncTokenExpiresAt: Long = System.currentTimeMillis() + SYNC_TOKEN_TTL_MS
+    @Volatile
     private var syncPairingCode: String = pairingManager.getActiveCode().first
+    // 同步串行锁：确认弹窗与 apply 一次只处理一台设备，避免并发确认互相覆盖。
+    private val syncLock = Any()
 
     private data class TrustedDeviceRecord(
         val deviceId: String,
         val deviceName: String,
         val tokenHash: String,
         val pairingCode: String,
-        val lastSeen: Long
+        val lastSeen: Long,
+        val expiresAt: Long = 0L
     )
 
     private val trustedLock = Any()
@@ -128,8 +150,15 @@ class QrSubscriptionServer(
         loadTrustedDevices()
     }
 
-    /** 当前可信设备列表（按最近同步倒序），供设置页展示。 */
+    /** 当前可信设备列表（按最近同步倒序，已过期自动剔除），供设置页展示/撤销。 */
     fun trustedSyncDevices(): List<TrustedSyncDevice> = synchronized(trustedLock) {
+        val now = System.currentTimeMillis()
+        val expiredIds = trustedDevices.values
+            .filter { it.expiresAt in 1..now }.map { it.deviceId }
+        if (expiredIds.isNotEmpty()) {
+            expiredIds.forEach { trustedDevices.remove(it) }
+            persistTrustedDevicesLocked()
+        }
         trustedDevices.values
             .sortedByDescending { it.lastSeen }
             .map { TrustedSyncDevice(it.deviceId, it.deviceName, it.lastSeen) }
@@ -191,16 +220,26 @@ class QrSubscriptionServer(
         clientExecutor = null
     }
 
-    /** 二维码 URL：同时含 token 与 pairing（当前快照配对码），手机扫码后据此 POST /sync。 */
+    /**
+     * 二维码 URL：同时含 token 与 pairing（当前快照配对码），手机扫码后据此 POST /sync。
+     * token 过期后调用本函数即轮换出新 token/配对码，旧二维码失效；
+     * 调用方应周期性刷新展示的二维码（见 TvMainActivity 定时刷新）。
+     * 注意：此 URL 只进二维码图案，禁止以明文文字显示在电视屏幕上。
+     */
     fun currentUrl(): String {
+        if (System.currentTimeMillis() >= syncTokenExpiresAt) rotateSyncCredentials()
         val ip = getLocalIpAddress() ?: "127.0.0.1"
         val token = URLEncoder.encode(syncToken, "UTF-8")
         val pairing = URLEncoder.encode(syncPairingCode, "UTF-8")
         return "http://$ip:$port/?token=$token&pairing=$pairing&pairingCode=$pairing"
     }
 
+    /** 当前二维码 token 是否已过期（供调用方决定是否刷新二维码）。 */
+    fun isSyncTokenExpired(): Boolean = System.currentTimeMillis() >= syncTokenExpiresAt
+
     private fun rotateSyncCredentials() {
         syncToken = generateHexToken()
+        syncTokenExpiresAt = System.currentTimeMillis() + SYNC_TOKEN_TTL_MS
         syncPairingCode = pairingManager.getActiveCode().first
     }
 
@@ -423,7 +462,15 @@ class QrSubscriptionServer(
             sendJsonError(socket, 401, "Unauthorized", "missing_token", "未授权：缺少同步令牌，请重新扫描电视二维码")
             return
         }
-        val trustedRecord = synchronized(trustedLock) { trustedDevices[deviceId] }
+        val trustedRecord = synchronized(trustedLock) {
+            val rec = trustedDevices[deviceId]
+            if (rec != null && rec.expiresAt in 1..System.currentTimeMillis()) {
+                // 可信 token 过期：立即失效并删除记录，须重新扫码+电视确认。
+                trustedDevices.remove(deviceId)
+                persistTrustedDevicesLocked()
+                null
+            } else rec
+        }
         val tokenMatchesTrusted = trustedRecord != null &&
             constantTimeEquals(sha256Hex(token), trustedRecord.tokenHash)
         val tokenValid = isTokenAuthorized(token) || tokenMatchesTrusted
@@ -461,39 +508,69 @@ class QrSubscriptionServer(
             return
         }
 
-        // 明文字段 + 信封字段合并回调（见类注释）；confirm 置 true 表示服务端已核验
-        // “首次已确认或可信设备自动同步”，供现有 applySyncPayload 的确认门禁通过。
-        val forwarded = JSONObject(plaintext)
-            .put("v", 1)
-            .put("deviceId", deviceId)
-            .put("deviceName", deviceName)
-            .put("confirm", true)
-            .put("payloadEnc", payloadEnc)
-            .put("token", token)
-            .put("pairing", pairingUsed)
-            .put("pairingCode", pairingUsed)
-        val applied = runCatching { onSyncPayload(forwarded.toString()) }.isSuccess
-        if (!applied) {
-            sendJsonError(socket, 500, "Internal Server Error", "apply_failed", "电视端应用同步数据失败，请稍后重试")
-            return
-        }
+        // 未可信设备：必须电视端遥控确认后才 apply；可信设备（未过期、未撤销）免确认。
+        // 确认与 apply 在 syncLock 内串行，apply 等真完成才回 ok 并记可信。
+        synchronized(syncLock) {
+            if (!tokenMatchesTrusted) {
+                val confirmCallback = onSyncConfirmationRequest
+                if (confirmCallback == null) {
+                    sendJsonError(socket, 403, "Forbidden", "tv_confirm_unavailable", "电视端确认未就绪，请稍后重试")
+                    return
+                }
+                val summary = "订阅 ${payloadJson.optJSONArray("subscriptions")?.length() ?: 0}、" +
+                    "挂载 ${payloadJson.optJSONArray("mounts")?.length() ?: 0}、" +
+                    "历史 ${payloadJson.optJSONArray("history")?.length() ?: 0}、" +
+                    "收藏 ${payloadJson.optJSONArray("favorites")?.length() ?: 0}"
+                val approved = runCatching {
+                    confirmCallback(
+                        SyncConfirmationRequest(
+                            deviceId = deviceId,
+                            deviceName = deviceName.ifBlank { "手机" },
+                            summary = summary
+                        )
+                    )
+                }.getOrDefault(false)
+                if (!approved) {
+                    sendJsonError(socket, 403, "Forbidden", "tv_rejected", "电视端已拒绝或确认超时，未同步任何数据")
+                    return
+                }
+            }
 
-        val persisted = rememberTrustedDevice(deviceId, deviceName, token, pairingUsed)
-        val counts = JSONObject()
-            .put("subscriptions", payloadJson.optJSONArray("subscriptions")?.length() ?: 0)
-            .put("mounts", payloadJson.optJSONArray("mounts")?.length() ?: 0)
-            .put("history", payloadJson.optJSONArray("history")?.length() ?: 0)
-            .put("favorites", payloadJson.optJSONArray("favorites")?.length() ?: 0)
-            .put("hasSettings", payloadJson.optJSONObject("settings") != null)
-        val result = JSONObject()
-            .put("ok", true)
-            .put("message", "同步成功")
-            .put("trusted", true)
-            .put("trustedPersisted", persisted)
-            .put("autoSync", tokenMatchesTrusted && !confirm)
-            .put("counts", counts)
-            .put("serverTime", System.currentTimeMillis())
-        sendJson(socket, 200, "OK", result)
+            // 明文字段 + 信封字段合并回调（见类注释）；confirm 置 true 表示服务端已核验
+            // “手机已确认且电视已确认，或可信设备自动同步”。
+            val forwarded = JSONObject(plaintext)
+                .put("v", 1)
+                .put("deviceId", deviceId)
+                .put("deviceName", deviceName)
+                .put("confirm", true)
+                .put("payloadEnc", payloadEnc)
+                .put("token", token)
+                .put("pairing", pairingUsed)
+                .put("pairingCode", pairingUsed)
+            val applied = runCatching { onSyncPayload(forwarded.toString()) }.getOrDefault(false)
+            if (!applied) {
+                // apply 未注册/失败/超时：回错误且不记可信，手机不得显示同步成功。
+                sendJsonError(socket, 500, "Internal Server Error", "apply_failed", "电视端应用同步数据失败，请稍后重试")
+                return
+            }
+
+            val persisted = rememberTrustedDevice(deviceId, deviceName, token, pairingUsed)
+            val counts = JSONObject()
+                .put("subscriptions", payloadJson.optJSONArray("subscriptions")?.length() ?: 0)
+                .put("mounts", payloadJson.optJSONArray("mounts")?.length() ?: 0)
+                .put("history", payloadJson.optJSONArray("history")?.length() ?: 0)
+                .put("favorites", payloadJson.optJSONArray("favorites")?.length() ?: 0)
+                .put("hasSettings", payloadJson.optJSONObject("settings") != null)
+            val result = JSONObject()
+                .put("ok", true)
+                .put("message", "同步成功")
+                .put("trusted", true)
+                .put("trustedPersisted", persisted)
+                .put("autoSync", tokenMatchesTrusted && !confirm)
+                .put("counts", counts)
+                .put("serverTime", System.currentTimeMillis())
+            sendJson(socket, 200, "OK", result)
+        }
     }
 
     /** 明文结构校验：已知字段若出现必须类型正确，且至少含一类可同步数据。 */
@@ -558,12 +635,14 @@ class QrSubscriptionServer(
         token: String,
         pairingCode: String
     ): Boolean = synchronized(trustedLock) {
+        val now = System.currentTimeMillis()
         trustedDevices[deviceId] = TrustedDeviceRecord(
             deviceId = deviceId,
             deviceName = deviceName,
             tokenHash = sha256Hex(token),
             pairingCode = pairingCode,
-            lastSeen = System.currentTimeMillis()
+            lastSeen = now,
+            expiresAt = now + TRUSTED_TOKEN_TTL_MS
         )
         while (trustedDevices.size > MAX_TRUSTED_DEVICES) {
             val oldest = trustedDevices.values.minByOrNull { it.lastSeen } ?: break
@@ -581,8 +660,11 @@ class QrSubscriptionServer(
                     .put("deviceId", record.deviceId)
                     .put("deviceName", record.deviceName)
                     .put("tokenHash", record.tokenHash)
-                    .put("pairingCode", record.pairingCode)
+                    // pairingCode 加密落盘（TvCrypto/KeyStore），不明文存储；
+                    // 加密不可用时存空串，该设备下次需重新扫码而非明文兜底。
+                    .put("pairingCodeEnc", TvCrypto.encrypt(record.pairingCode))
                     .put("lastSeen", record.lastSeen)
+                    .put("expiresAt", record.expiresAt)
             )
         }
         val raw = arr.toString()
@@ -623,32 +705,52 @@ class QrSubscriptionServer(
         }.getOrNull()
         if (raw.isNullOrBlank()) return
         val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return
+        var needsMigrationPersist = false
         synchronized(trustedLock) {
             for (i in 0 until parsed.length()) {
                 val obj = parsed.optJSONObject(i) ?: continue
                 val deviceId = obj.optString("deviceId", "").trim()
                 val tokenHash = obj.optString("tokenHash", "").trim()
                 if (deviceId.isEmpty() || tokenHash.isEmpty()) continue
+                val enc = obj.optString("pairingCodeEnc", "")
+                val legacyPlain = obj.optString("pairingCode", "")
+                if (legacyPlain.isNotEmpty()) needsMigrationPersist = true
+                val lastSeen = obj.optLong("lastSeen", 0L)
+                var expiresAt = obj.optLong("expiresAt", 0L)
+                if (expiresAt <= 0L) {
+                    // 旧记录无过期字段：按最近同步时间补 30 天有效期并迁移落盘。
+                    expiresAt = (if (lastSeen > 0L) lastSeen else System.currentTimeMillis()) +
+                        TRUSTED_TOKEN_TTL_MS
+                    needsMigrationPersist = true
+                }
+                if (expiresAt <= System.currentTimeMillis()) {
+                    needsMigrationPersist = true
+                    continue
+                }
                 val record = TrustedDeviceRecord(
                     deviceId = deviceId,
                     deviceName = obj.optString("deviceName", ""),
                     tokenHash = tokenHash,
-                    pairingCode = obj.optString("pairingCode", ""),
-                    lastSeen = obj.optLong("lastSeen", 0L)
+                    pairingCode = if (enc.isNotBlank()) TvCrypto.decrypt(enc) else legacyPlain,
+                    lastSeen = lastSeen,
+                    expiresAt = expiresAt
                 )
                 val existing = trustedDevices[deviceId]
                 if (existing == null || record.lastSeen >= existing.lastSeen) {
                     trustedDevices[deviceId] = record
                 }
             }
+            // 旧明文 pairingCode / 无过期字段：立即以加密+过期格式重写，删除明文。
+            if (needsMigrationPersist) persistTrustedDevicesLocked()
         }
     }
 
-    /** token 是否为当前二维码同步令牌或 PairingManager 已配对令牌（可信设备旧 token 另行校验哈希）。 */
+    /** token 是否为未过期的当前二维码同步令牌或 PairingManager 已配对令牌。 */
     private fun isTokenAuthorized(token: String): Boolean {
         if (token.isEmpty()) return false
-        return constantTimeEquals(token, syncToken) ||
-            pairingManager.isBearerAuthorized("Bearer $token")
+        val qrTokenValid = System.currentTimeMillis() < syncTokenExpiresAt &&
+            constantTimeEquals(token, syncToken)
+        return qrTokenValid || pairingManager.isBearerAuthorized("Bearer $token")
     }
 
     private fun extractToken(
@@ -893,6 +995,8 @@ class QrSubscriptionServer(
         const val MAX_BODY_BYTES = 4 * 1024 * 1024
         const val MAX_LINE_BYTES = 16 * 1024
         const val MAX_TRUSTED_DEVICES = 32
+        const val SYNC_TOKEN_TTL_MS = 30L * 60L * 1000L
+        const val TRUSTED_TOKEN_TTL_MS = 30L * 24L * 60L * 60L * 1000L
         const val TRUSTED_PREF_NAME = "bulusky_tv_trusted_devices"
         const val TRUSTED_PREF_KEY = "trusted_devices_json"
     }

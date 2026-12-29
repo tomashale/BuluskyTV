@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -81,7 +82,20 @@ private val PandaMintBorder = Color(0xFF7CF5C7)
 private val PandaDanger = Color(0xFFF28B82)
 private val PandaTextMain = Color(0xFFF3F6FA)
 private val PandaTextSub = Color(0xFFAEB7C6)
-private val PandaDivider = Color(0x26FFFFFF)
+// 整屏连续背景：设置/资源库页不画实心分割线，行面走 tvGlassSurface
+// （液态玻璃真模糊/正常实心/跟随系统 + 强度由主屏 TvGlassSpec 下发），
+// 聚焦行保留高亮底+描边以保证遥控焦点可见。
+@Composable
+private fun Modifier.pandaRowSurface(focused: Boolean, danger: Boolean = false): Modifier {
+    val spec = LocalTvGlassSpec.current
+    return if (focused) {
+        this.clip(RoundedCornerShape(16.dp))
+            .background(PandaRowBgFocused)
+            .border(2.5.dp, if (danger) PandaDanger else PandaMintBorder, RoundedCornerShape(16.dp))
+    } else {
+        this.tvGlassSurface(spec, 16, PandaRowBg.copy(alpha = 0.86f))
+    }
+}
 
 data class PandaSourceEntry(
     val id: String,
@@ -194,7 +208,14 @@ fun TvPandaSettingsScreen(
     onToggleAiEnabled: () -> Unit = {},
     onCycleAiPreset: (Int) -> Unit = {},
     onSaveAiKey: (String) -> Unit = {},
-    onOpenMountManager: () -> Unit = {}
+    onOpenMountManager: () -> Unit = {},
+    trustedDevicesProvider: () -> List<TrustedSyncDevice> = { emptyList() },
+    onRevokeTrustedDevice: (String) -> Boolean = { false },
+    securitySessionUnlocked: Boolean = false,
+    onToggleSecuritySessionUnlock: () -> Unit = {},
+    // 主屏返回键分层信号：子页/弹窗打开时主屏递增此值，本页逐级关闭而非退回直播。
+    backRequestTick: Int = 0,
+    onSubPageOpenChanged: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -210,6 +231,22 @@ fun TvPandaSettingsScreen(
     }
     var showEpgUrlDialog by remember { mutableStateOf(false) }
     var showAiKeyDialog by remember { mutableStateOf(false) }
+    var trustedDevices by remember { mutableStateOf(trustedDevicesProvider()) }
+    LaunchedEffect(Unit) { trustedDevices = trustedDevicesProvider() }
+    val subPageOpen = subPage != PandaSubPage.MAIN || showUpdateDialog ||
+        showEpgUrlDialog || showAiKeyDialog
+    LaunchedEffect(subPageOpen) { onSubPageOpenChanged(subPageOpen) }
+    val initialBackTick = remember { backRequestTick }
+    LaunchedEffect(backRequestTick) {
+        if (backRequestTick > initialBackTick) {
+            when {
+                showUpdateDialog -> showUpdateDialog = false
+                showEpgUrlDialog -> showEpgUrlDialog = false
+                showAiKeyDialog -> showAiKeyDialog = false
+                subPage != PandaSubPage.MAIN -> subPage = PandaSubPage.MAIN
+            }
+        }
+    }
     var versionTapCount by remember { mutableStateOf(0) }
     var lastVersionTapAt by remember { mutableStateOf(0L) }
 
@@ -281,7 +318,12 @@ fun TvPandaSettingsScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(PandaBgTop, PandaBgBottom)))
+            // 半透明连续渐变叠在主屏整屏背景上，行面玻璃采样同一背景，无分块分割。
+            .background(
+                Brush.verticalGradient(
+                    listOf(PandaBgTop.copy(alpha = 0.72f), PandaBgBottom.copy(alpha = 0.88f))
+                )
+            )
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown && ev.key == Key.Back) {
                     if (showUpdateDialog) {
@@ -345,7 +387,7 @@ fun TvPandaSettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "设置",
+                            text = "⚙ 设置",
                             color = PandaTextMain,
                             fontSize = 30.sp,
                             fontWeight = FontWeight.Bold
@@ -364,10 +406,10 @@ fun TvPandaSettingsScreen(
                         contentPadding = PaddingValues(bottom = 36.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        item { PandaSectionHeader("线路与账号") }
+                        item { PandaSectionHeader("资源库") }
                         item {
                             PandaActionRow(
-                                title = "线路与直播",
+                                title = "资源库 · 订阅与节目单（扫码同步）",
                                 rightText = "管理（${state.subscriptionCount}源 / ${state.channelCount}台）",
                                 onClick = { subPage = PandaSubPage.SOURCES_SPLIT }
                             )
@@ -432,10 +474,45 @@ fun TvPandaSettingsScreen(
                         }
                         item {
                             PandaActionRow(
-                                title = "影视库挂载（WebDAV / Emby / Jellyfin / 本地）",
+                                title = "资源库 · 影视库与网盘挂载（WebDAV / Emby / Jellyfin / 本地）",
                                 rightText = "管理（${state.mountCount} 个）",
                                 onClick = onOpenMountManager
                             )
+                        }
+
+                        item { PandaSectionHeader("可信同步设备") }
+                        if (trustedDevices.isEmpty()) {
+                            item {
+                                Text(
+                                    text = "暂无可信设备。手机首次扫码同步需在电视上遥控确认，确认后记为可信；" +
+                                        "局域网同步走明文 HTTP，只应在可信家庭网络使用，不要端口转发到公网。",
+                                    color = PandaTextSub,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
+                                )
+                            }
+                        } else {
+                            items(trustedDevices, key = { it.deviceId }) { device ->
+                                val lastText = if (device.lastSeen > 0L) {
+                                    java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                                        .format(java.util.Date(device.lastSeen))
+                                } else "未知"
+                                PandaActionRow(
+                                    title = device.deviceName.ifBlank { "手机" },
+                                    rightText = "上次同步 $lastText · 点击撤销信任",
+                                    isDanger = true,
+                                    onClick = {
+                                        if (onRevokeTrustedDevice(device.deviceId)) {
+                                            trustedDevices = trustedDevicesProvider()
+                                            Toast.makeText(
+                                                context,
+                                                "已撤销该设备信任，其令牌立即失效",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                )
+                            }
                         }
 
                         item { PandaSectionHeader("显示与声音") }
@@ -602,6 +679,15 @@ fun TvPandaSettingsScreen(
                         }
                         item {
                             PandaActionRow(
+                                title = if (securitySessionUnlocked)
+                                    "受保护内容已解锁（点击重新锁定）"
+                                else "解锁受保护内容（本次会话）",
+                                rightText = if (securitySessionUnlocked) "重新锁定" else "解锁",
+                                onClick = onToggleSecuritySessionUnlock
+                            )
+                        }
+                        item {
+                            PandaActionRow(
                                 title = "设置 / 修改访问密码",
                                 rightText = if (state.hasPassword) "已设密码" else "未设置（可选）",
                                 onClick = onRequestChangePin
@@ -759,7 +845,11 @@ fun TvPandaSourcesSplitScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(PandaBgTop, PandaBgBottom)))
+            .background(
+                Brush.verticalGradient(
+                    listOf(PandaBgTop.copy(alpha = 0.72f), PandaBgBottom.copy(alpha = 0.88f))
+                )
+            )
             .padding(horizontal = 48.dp, vertical = 28.dp)
     ) {
         Row(
@@ -768,7 +858,7 @@ fun TvPandaSourcesSplitScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "线路与直播",
+                text = "资源库 · 订阅与节目单",
                 color = PandaTextMain,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold
@@ -777,7 +867,6 @@ fun TvPandaSourcesSplitScreen(
         }
 
         Spacer(modifier = Modifier.height(16.dp))
-        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(PandaDivider))
         Spacer(modifier = Modifier.height(20.dp))
 
         Row(
@@ -799,8 +888,7 @@ fun TvPandaSourcesSplitScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(PandaDivider))
-                }
+                            }
                 if (vodSources.isEmpty()) {
                     item {
                         Text(
@@ -830,8 +918,7 @@ fun TvPandaSourcesSplitScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(PandaDivider))
-                }
+                            }
                 if (liveSources.isEmpty()) {
                     item {
                         Text(
@@ -852,13 +939,6 @@ fun TvPandaSourcesSplitScreen(
                     }
                 }
             }
-
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .fillMaxHeight()
-                    .background(PandaDivider)
-            )
 
             Column(
                 modifier = Modifier
@@ -890,11 +970,18 @@ fun TvPandaSourcesSplitScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(16.dp))
+                // 只显示地址与配对码，绝不把二维码 URL 里的 token/pairing 明文打在屏幕上。
                 Text(
-                    text = qrAccessUrl,
+                    text = qrAccessUrl.substringBefore("?"),
                     color = PandaMint,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "用手机 Bulusky 扫码连接；首次同步需在电视上确认",
+                    color = PandaTextSub,
+                    fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(10.dp))
@@ -910,7 +997,7 @@ fun TvPandaSourcesSplitScreen(
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "同一网络下扫码添加、推送或管理线路与直播源。配对后可直接打开此地址。",
+                    text = "同一网络下扫码同步订阅、挂载、历史与收藏。局域网明文 HTTP，只应在可信家庭网络使用。",
                     color = PandaTextSub,
                     fontSize = 14.sp,
                     textAlign = TextAlign.Center,
@@ -994,11 +1081,9 @@ private fun TvPandaLongTextScreen(
             PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
         }
         Spacer(modifier = Modifier.height(18.dp))
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = PandaRowBg.copy(alpha = 0.86f),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        Box(
             modifier = Modifier.fillMaxSize()
+                .tvGlassSurface(LocalTvGlassSpec.current, 18, PandaRowBg.copy(alpha = 0.86f))
         ) {
             val scrollScope = rememberCoroutineScope()
             Column(
@@ -1050,18 +1135,11 @@ private fun PandaActionRow(
     onRight: (() -> Unit)? = null
 ) {
     var focused by remember { mutableStateOf(false) }
-    val borderColor = when {
-        focused && isDanger -> PandaDanger
-        focused -> PandaMintBorder
-        else -> Color.White.copy(alpha = 0.06f)
-    }
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (focused) PandaRowBgFocused else PandaRowBg.copy(alpha = 0.86f),
-        border = BorderStroke(if (focused) 2.5.dp else 1.dp, borderColor),
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(62.dp)
+            .pandaRowSurface(focused, isDanger)
             .onFocusChanged { focused = it.isFocused }
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown) {
@@ -1112,16 +1190,11 @@ private fun PandaToggleRow(
     onToggle: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (focused) PandaRowBgFocused else PandaRowBg.copy(alpha = 0.86f),
-        border = BorderStroke(
-            width = if (focused) 2.5.dp else 1.dp,
-            color = if (focused) PandaMintBorder else Color.White.copy(alpha = 0.06f)
-        ),
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(62.dp)
+            .pandaRowSurface(focused)
             .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onToggle)
     ) {
@@ -1155,16 +1228,11 @@ private fun PandaFontSizeRow(
     val labels = listOf("标准 100%", "大号 115%", "超大 130%")
     val safeIdx = selectedIndex.coerceIn(0, labels.lastIndex)
 
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (focused) PandaRowBgFocused else PandaRowBg.copy(alpha = 0.86f),
-        border = BorderStroke(
-            width = if (focused) 2.5.dp else 1.dp,
-            color = if (focused) PandaMintBorder else Color.White.copy(alpha = 0.06f)
-        ),
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(66.dp)
+            .pandaRowSurface(focused)
             .onFocusChanged { focused = it.isFocused }
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown) {

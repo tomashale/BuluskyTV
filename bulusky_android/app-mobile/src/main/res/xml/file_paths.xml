@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- OTA 下载的 APK（外部文件目录 updates/ 与缓存目录 updates/） -->
+    <external-files-path name="ota_external" path="updates/" />
+    <cache-path name="ota_cache" path="updates/" />
+    <files-path name="ota_files" path="updates/" />
+</paths>

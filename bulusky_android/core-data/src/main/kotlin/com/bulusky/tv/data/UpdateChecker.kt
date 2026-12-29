@@ -85,12 +85,15 @@ object UpdateChecker {
             }
 
             val abiLower = preferredAbi.lowercase()
-            val pickedUrl = apkCandidates.firstOrNull { (n, _) ->
-                (!preferTvApk || n.contains("tv")) && (abiLower.isNotEmpty() && n.contains(abiLower))
-            }?.second
-                ?: apkCandidates.firstOrNull { (n, _) -> !preferTvApk || n.contains("tv") }?.second
-                ?: apkCandidates.firstOrNull { (n, _) -> abiLower.isNotEmpty() && n.contains(abiLower) }?.second
-                ?: apkCandidates.firstOrNull()?.second
+            // TV 包名含 androidtv/-tv-；手机端必须排除 TV 包，不能只靠 prefer 排序。
+            // ABI 用分隔符精确匹配，避免 x86 误命中 x86_64。
+            fun isTvApk(n: String) = n.contains("androidtv") || n.contains("-tv-") || n.contains("_tv")
+            fun abiMatches(n: String) = abiLower.isNotEmpty() &&
+                (n.contains("-$abiLower-") || n.contains("-$abiLower.") || n.contains("_$abiLower"))
+            val formMatches: (String) -> Boolean =
+                if (preferTvApk) { n -> isTvApk(n) } else { n -> !isTvApk(n) }
+            val pickedUrl = apkCandidates.firstOrNull { (n, _) -> formMatches(n) && abiMatches(n) }?.second
+                ?: apkCandidates.firstOrNull { (n, _) -> formMatches(n) }?.second
                 ?: htmlUrl
 
             val cleanCurrent = normalizeVersion(currentVersion)
@@ -232,18 +235,26 @@ object UpdateChecker {
         throw IllegalStateException("重定向次数过多")
     }
 
+    // 版本口径与 Windows/Apple 一致：基础版本相同再比较 -fixNN 后缀，
+    // 如 2.12.39-fix84 < 2.12.39-fix85（判定有更新）；无 fix 后缀按 fix0 计，
+    // 基础版本更高（如 2.12.40）仍大于任何低基础版本的 fix 包。
     private fun normalizeVersion(raw: String): String =
-        raw.removePrefix("v").removePrefix("V").substringBefore("-").trim()
+        raw.trim().removePrefix("v").removePrefix("V").trim()
+
+    private fun fixNumber(version: String): Int =
+        Regex("(?i)fix(\\d+)").find(version)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
 
     private fun compareVersion(a: String, b: String): Int {
-        val pa = a.split(".").map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
-        val pb = b.split(".").map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
+        val pa = a.substringBefore("-").split(".")
+            .map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
+        val pb = b.substringBefore("-").split(".")
+            .map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
         val maxLen = maxOf(pa.size, pb.size)
         for (i in 0 until maxLen) {
             val va = pa.getOrElse(i) { 0 }
             val vb = pb.getOrElse(i) { 0 }
             if (va != vb) return va.compareTo(vb)
         }
-        return 0
+        return fixNumber(a).compareTo(fixNumber(b))
     }
 }

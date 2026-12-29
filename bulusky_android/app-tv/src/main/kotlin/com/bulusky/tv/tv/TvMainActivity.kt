@@ -131,15 +131,15 @@ private val TvTextSecondary = Color(BuluskyDesignTokens.TEXT_SECONDARY)
  * 诚实边界：Haze 采样的是 Compose 背景层（整屏渐变），视频走 SurfaceView 不在采样范围内，
  * 因此玻璃面模糊的是背景渐变而非实时视频画面；不得宣称为视频采样模糊。
  */
-private data class TvGlassSpec(
+internal data class TvGlassSpec(
     val hazeState: HazeState,
     val useGlass: Boolean,
     val strength: Int
 )
 
-private val LocalTvGlassSpec = compositionLocalOf<TvGlassSpec?> { null }
+internal val LocalTvGlassSpec = compositionLocalOf<TvGlassSpec?> { null }
 
-private fun Modifier.tvGlassSurface(
+internal fun Modifier.tvGlassSurface(
     spec: TvGlassSpec?,
     cornerDp: Int,
     solidColor: Color
@@ -162,13 +162,13 @@ private fun Modifier.tvGlassSurface(
     }
 }
 
+// 顶栏规格：直播/影视库/收藏/搜索 + ⚙设置；资源库只在设置内（订阅与节目单、影视库与网盘）。
 private enum class TvTopTab(val label: String) {
     LIVE("直播"),
     LIBRARY("影视库"),
     FAVORITES("收藏"),
     SEARCH("搜索"),
-    RESOURCES("资源库"),
-    SETTINGS("设置")
+    SETTINGS("⚙ 设置")
 }
 
 private data class TvChannelItem(
@@ -208,7 +208,57 @@ class TvMainActivity : ComponentActivity() {
     private var onToggleChannelBar: (() -> Unit)? = null
     private var onOpenQrOrSettings: (() -> Unit)? = null
     private var onPushSubscription: ((String, String, Boolean) -> Unit)? = null
-    private var onSyncPayloadHandler: ((String) -> Unit)? = null
+    private var onSyncPayloadHandler: ((String) -> Boolean)? = null
+    // 界面未注册推送回调前的内存队列（不再把订阅 URL 明文落盘到 latest_url）。
+    private val pendingPushSubscriptions = mutableListOf<Triple<String, String, Boolean>>()
+
+    private class PendingSyncConfirmation(
+        val request: SyncConfirmationRequest,
+        val latch: java.util.concurrent.CountDownLatch =
+            java.util.concurrent.CountDownLatch(1)
+    ) {
+        @Volatile var approved: Boolean = false
+    }
+
+    private var pendingSyncConfirmation by mutableStateOf<PendingSyncConfirmation?>(null)
+
+    private fun resolveSyncConfirmation(approved: Boolean) {
+        val pending = pendingSyncConfirmation ?: return
+        pending.approved = approved
+        pendingSyncConfirmation = null
+        pending.latch.countDown()
+    }
+
+    /** 电视端确认：阻塞同步请求线程等遥控确认，60 秒超时自动拒绝。 */
+    private fun confirmSyncFromTv(request: SyncConfirmationRequest): Boolean {
+        val pending = PendingSyncConfirmation(request)
+        mainHandler.post { pendingSyncConfirmation = pending }
+        val answered = runCatching {
+            pending.latch.await(60, java.util.concurrent.TimeUnit.SECONDS)
+        }.getOrDefault(false)
+        if (!answered) {
+            mainHandler.post {
+                if (pendingSyncConfirmation === pending) pendingSyncConfirmation = null
+            }
+            return false
+        }
+        return pending.approved
+    }
+
+    /** apply 真完成才回 true：切主线程执行并等待结果，未注册/失败/超时回 false。 */
+    private fun applySyncFromServer(json: String): Boolean {
+        val handler = onSyncPayloadHandler ?: return false
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val result = java.util.concurrent.atomic.AtomicBoolean(false)
+        mainHandler.post {
+            result.set(runCatching { handler(json) }.getOrDefault(false))
+            latch.countDown()
+        }
+        val done = runCatching {
+            latch.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        }.getOrDefault(false)
+        return done && result.get()
+    }
     private var onHandleBackNavigation: (() -> Boolean)? = null
     private var isFullscreenLiveMode: (() -> Boolean)? = null
 
@@ -216,24 +266,21 @@ class TvMainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var qrServerUrlState by mutableStateOf("http://127.0.0.1:8899/")
 
-    private val qrSubscriptionServer = QrSubscriptionServer(onSubscriptionReceived = { name, url, replaceAll ->
-        mainHandler.post {
-            getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
-                .edit()
-                .putString("latest_name", name)
-                .putString("latest_url", url)
-                .putLong("latest_time", System.currentTimeMillis())
-                .apply()
-            onPushSubscription?.invoke(name, url, replaceAll)
-            val tip = if (replaceAll) "已替换为新订阅：$name" else "已收到推送订阅：$name"
-            Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
-        }
-    },
-        // 全量同步：服务端校验 token 后把 POST /sync 的加密 JSON 原样转发，
-        // 解密与合并在 TvLiveExperienceScreen.applySyncPayload 内完成。
-        onSyncPayload = { encryptedJson ->
-            mainHandler.post { onSyncPayloadHandler?.invoke(encryptedJson) }
-        }
+    private val qrSubscriptionServer = QrSubscriptionServer(
+        onSubscriptionReceived = { name, url, replaceAll ->
+            mainHandler.post {
+                // 不落盘明文 latest_url：回调已注册直接应用，未注册先内存排队。
+                val handler = onPushSubscription
+                if (handler != null) handler(name, url, replaceAll)
+                else pendingPushSubscriptions.add(Triple(name, url, replaceAll))
+                val tip = if (replaceAll) "已替换为新订阅：$name" else "已收到推送订阅：$name"
+                Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
+            }
+        },
+        // 全量同步：等 apply 真完成才回执；未注册回调回错误且不记可信。
+        onSyncPayload = { encryptedJson -> applySyncFromServer(encryptedJson) },
+        // 未可信设备：电视上弹确认，遥控确认/拒绝，超时自动拒绝。
+        onSyncConfirmationRequest = { request -> confirmSyncFromTv(request) }
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -255,6 +302,15 @@ class TvMainActivity : ComponentActivity() {
                 }
             }, "BuluskyQrStart").start()
         }, 300L)
+        // token 过期轮换后刷新二维码展示，旧码失效、新码自动上屏。
+        val qrRefreshRunnable = object : Runnable {
+            override fun run() {
+                val url = qrSubscriptionServer.currentUrl()
+                if (url != qrServerUrlState) qrServerUrlState = url
+                mainHandler.postDelayed(this, 30_000L)
+            }
+        }
+        mainHandler.postDelayed(qrRefreshRunnable, 30_000L)
 
         SmartPreloader.warmUpAfterFirstFrame(
             context = this,
@@ -280,8 +336,13 @@ class TvMainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize(),
                         color = TvBgPrimary
                     ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
                         TvLiveExperienceScreen(
                             qrAccessUrl = qrServerUrlState,
+                            trustedDevicesProvider = { qrSubscriptionServer.trustedSyncDevices() },
+                            onRevokeTrustedDevice = { deviceId ->
+                                qrSubscriptionServer.revokeTrustedDevice(deviceId)
+                            },
                             pairingCodeProvider = { qrSubscriptionServer.activePairingCode() },
                             adapterFactory = { onError ->
                                 Media3PlayerAdapter(this@TvMainActivity, Platform.ANDROID_TV, onError)
@@ -291,6 +352,11 @@ class TvMainActivity : ComponentActivity() {
                                 onToggleChannelBar = barCb
                                 onOpenQrOrSettings = menuCb
                                 onPushSubscription = pushCb
+                                if (pendingPushSubscriptions.isNotEmpty()) {
+                                    val queued = pendingPushSubscriptions.toList()
+                                    pendingPushSubscriptions.clear()
+                                    queued.forEach { (n, u, r) -> pushCb(n, u, r) }
+                                }
                             },
                             registerBackHandler = { handler ->
                                 onHandleBackNavigation = handler
@@ -316,6 +382,14 @@ class TvMainActivity : ComponentActivity() {
                                 }, "BuluskyQrRestart").start()
                             }
                         )
+                        pendingSyncConfirmation?.let { pending ->
+                            TvSyncConfirmationDialog(
+                                request = pending.request,
+                                onApprove = { resolveSyncConfirmation(true) },
+                                onReject = { resolveSyncConfirmation(false) }
+                            )
+                        }
+                        }
                     }
                 }
             }
@@ -340,6 +414,20 @@ class TvMainActivity : ComponentActivity() {
     var imeVisible: () -> Boolean = { false }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (pendingSyncConfirmation != null) {
+            // 同步确认弹窗期间只放行方向/确认/返回，其余按键吞掉防误操作底层。
+            when (keyCode) {
+                KeyEvent.KEYCODE_BACK -> {
+                    if ((event?.repeatCount ?: 0) == 0) resolveSyncConfirmation(false)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> return super.onKeyDown(keyCode, event)
+                else -> return true
+            }
+        }
         if (imeVisible()) return super.onKeyDown(keyCode, event)
         val repeat = event?.repeatCount ?: 0
         when (keyCode) {
@@ -352,7 +440,7 @@ class TvMainActivity : ComponentActivity() {
                 }
                 return super.onKeyDown(keyCode, event)
             }
-            KeyEvent.KEYCODE_MENU -> {
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_F9 -> {
                 if (repeat == 0) onOpenQrOrSettings?.invoke()
                 return true
             }
@@ -406,6 +494,10 @@ class TvMainActivity : ComponentActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (pendingSyncConfirmation != null) {
+            // 确认弹窗期间抬键只交给已聚焦按钮，避免无焦点时误触频道栏等底层动作。
+            return if (currentFocus != null) super.onKeyUp(keyCode, event) else true
+        }
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
             keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
             mainHandler.removeCallbacks(centerLongRunnable)
@@ -424,6 +516,8 @@ class TvMainActivity : ComponentActivity() {
 @Composable
 private fun TvLiveExperienceScreen(
     qrAccessUrl: String,
+    trustedDevicesProvider: () -> List<TrustedSyncDevice> = { emptyList() },
+    onRevokeTrustedDevice: (String) -> Boolean = { false },
     pairingCodeProvider: () -> Pair<String, Long> = { "------" to 0L },
     adapterFactory: ((String) -> Unit) -> Media3PlayerAdapter,
     registerHostCallbacks: (
@@ -433,7 +527,7 @@ private fun TvLiveExperienceScreen(
         ((String, String, Boolean) -> Unit)
     ) -> Unit,
     registerBackHandler: (() -> Boolean) -> Unit,
-    registerSyncHandler: ((String) -> Unit) -> Unit = {},
+    registerSyncHandler: (((String) -> Boolean)?) -> Unit = {},
     registerFullscreenCheck: (() -> Boolean) -> Unit,
     onRestartQrServer: ((String) -> Unit) -> Unit
 ) {
@@ -475,8 +569,25 @@ private fun TvLiveExperienceScreen(
     val liveFocusRequester = remember { FocusRequester() }
     val hazeState = rememberHazeState()
     fun touchChrome() { lastInteractionAt = System.currentTimeMillis(); chromeVisible = true }
+    // 敏感数据加密落盘助手：订阅 URL/历史 URL/收藏 URL/死线路 URL 等经
+    // TvCrypto（KeyStore AES-GCM）存 <key>_enc；旧明文读到后迁移并删明文键；
+    // 加密失败不回退明文（保留旧密文，调用方提示）。
+    fun putEncryptedPref(key: String, plain: String): Boolean {
+        val enc = TvCrypto.encrypt(plain)
+        if (enc.isEmpty()) return false
+        prefs.edit().putString(key + "_enc", enc).remove(key).apply()
+        return true
+    }
+    fun getEncryptedPref(key: String): String? {
+        val enc = prefs.getString(key + "_enc", null)
+        if (!enc.isNullOrBlank()) return TvCrypto.decrypt(enc).takeIf { it.isNotBlank() }
+        val legacy = prefs.getString(key, null) ?: return null
+        if (legacy.isNotBlank()) putEncryptedPref(key, legacy)
+        return legacy
+    }
+
     fun deadRouteMap(): MutableMap<String, LongArray> {
-        val raw = prefs.getString("dead_routes_json", null) ?: return mutableMapOf()
+        val raw = getEncryptedPref("dead_routes_json") ?: return mutableMapOf()
         val out = mutableMapOf<String, LongArray>()
         runCatching {
             val obj = JSONObject(raw)
@@ -490,7 +601,7 @@ private fun TvLiveExperienceScreen(
     fun saveDeadRouteMap(m: Map<String, LongArray>) {
         val obj = JSONObject()
         m.forEach { (k, v) -> obj.put(k, JSONArray().put(v[0]).put(v[1])) }
-        prefs.edit().putString("dead_routes_json", obj.toString()).apply()
+        putEncryptedPref("dead_routes_json", obj.toString())
         deadRouteTick++
     }
     fun isRoutePruned(url: String): Boolean {
@@ -522,7 +633,7 @@ private fun TvLiveExperienceScreen(
     var useUpdateMirror by remember { mutableStateOf(prefs.getBoolean("pref_update_mirror", true)) }
     var pinLockEnabled by remember { mutableStateOf(TvPinLockManager.isEnabled(context)) }
     var cacheSizeBytes by remember { mutableLongStateOf(CacheCleaner.getCacheSizeBytes(context)) }
-    var epgUrl by remember { mutableStateOf(prefs.getString("pref_epg_url", "https://epg.112114.xyz/pp.xml.gz") ?: "https://epg.112114.xyz/pp.xml.gz") }
+    var epgUrl by remember { mutableStateOf(getEncryptedPref("pref_epg_url") ?: "https://epg.112114.xyz/pp.xml.gz") }
     var epgProgramCount by remember { mutableIntStateOf(0) }
     var epgRefreshing by remember { mutableStateOf(false) }
     var epgRefreshTick by remember { mutableIntStateOf(0) }
@@ -548,6 +659,9 @@ private fun TvLiveExperienceScreen(
     var aiPanelTitle by remember { mutableStateOf("") }
     var aiPanelText by remember { mutableStateOf<String?>(null) }
     var mountManagerRequested by remember { mutableStateOf(false) }
+    var libraryBackTick by remember { mutableIntStateOf(0) }
+    var settingsBackTick by remember { mutableIntStateOf(0) }
+    var settingsSubPageOpen by remember { mutableStateOf(false) }
     var initialLoadDone by remember { mutableStateOf(false) }
     var focusedChannelIndex by remember { mutableIntStateOf(-1) }
     val uiModeNight = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -592,9 +706,15 @@ private fun TvLiveExperienceScreen(
         return out
     }
 
-    val displayedChannels = remember(activeTab, selectedCategory, searchQuery, allChannels.size, favoriteIds.size, pinLockEnabled, securitySessionUnlocked, customLockedGroups.size, deadRouteTick, mergeChannels) {
+    // remember 键含内容指纹（频道/收藏/自定义分组列表本身，data class 等值比较），
+    // 静默刷新同数内容变化、收藏/受保护同数变化都会重算，不再显示陈旧列表。
+    val displayedChannels = remember(
+        activeTab, selectedCategory, searchQuery, allChannels.toList(),
+        favoriteIds.toList(), pinLockEnabled, securitySessionUnlocked,
+        customLockedGroups, deadRouteTick, mergeChannels
+    ) {
         fun isAllowed(ch: TvChannelItem): Boolean {
-            val protectedCh = pinLockEnabled && TvPinLockManager.isGroupProtected(context, ch.group)
+            val protectedCh = TvPinLockManager.isChannelProtected(context, ch.name, ch.group)
             if (protectedCh && !(activeTab == TvTopTab.LIVE && securitySessionUnlocked)) return false
             if (isRoutePruned(ch.url)) {
                 val key = ch.tvgId.ifBlank { ch.name }
@@ -651,6 +771,9 @@ private fun TvLiveExperienceScreen(
     val latestRemoteNumberJump by rememberUpdatedState(remoteNumberJump)
     val latestIsFullscreenPreview by rememberUpdatedState(isFullscreenPreview)
     val latestDigitBuffer by rememberUpdatedState(digitBuffer)
+    val latestAiPanelText by rememberUpdatedState(aiPanelText)
+    val latestShowOverlayBar by rememberUpdatedState(showOverlayBar)
+    val latestSettingsSubPageOpen by rememberUpdatedState(settingsSubPageOpen)
 
     fun parseXmltvEpochMs(raw: String): Long? {
         val digits = raw.takeWhile { it.isDigit() }
@@ -722,10 +845,19 @@ private fun TvLiveExperienceScreen(
                     .put("isVod", sub.isVod)
             )
         }
-        val prev = prefs.getString("subscriptions_json", null)
+        // 订阅 URL 加密落盘（含备份）；加密失败保留旧密文不写明文并提示。
+        val prevEnc = prefs.getString("subscriptions_json_enc", null)
+        val enc = TvCrypto.encrypt(arr.toString())
+        if (enc.isEmpty()) {
+            statusNotice = "订阅保存失败：加密不可用，已保留原有订阅"
+            return
+        }
         val editor = prefs.edit()
-        if (!prev.isNullOrBlank()) editor.putString("subscriptions_json_backup", prev)
-        editor.putString("subscriptions_json", arr.toString()).apply()
+        if (!prevEnc.isNullOrBlank()) editor.putString("subscriptions_json_backup_enc", prevEnc)
+        editor.putString("subscriptions_json_enc", enc)
+            .remove("subscriptions_json")
+            .remove("subscriptions_json_backup")
+            .apply()
     }
 
     fun persistFavorites() {
@@ -735,11 +867,11 @@ private fun TvLiveExperienceScreen(
     fun persistStringList(key: String, list: List<String>) {
         val arr = JSONArray()
         list.forEach { arr.put(it) }
-        prefs.edit().putString(key, arr.toString()).apply()
+        putEncryptedPref(key, arr.toString())
     }
 
     fun recordWatchHistory(channel: TvChannelItem) {
-        if (pinLockEnabled && TvPinLockManager.isGroupProtected(context, channel.group)) return
+        if (TvPinLockManager.isChannelProtected(context, channel.name, channel.group)) return
         val entry = "${channel.name}|${channel.url}"
         watchHistory.remove(entry)
         watchHistory.add(0, entry)
@@ -937,7 +1069,7 @@ private fun TvLiveExperienceScreen(
     fun saveChannelsSnapshot(list: List<TvChannelItem>) {
         runCatching {
             val arr = JSONArray()
-            list.filter { !(pinLockEnabled && TvPinLockManager.isGroupProtected(context, it.group)) }.forEach { ch ->
+            list.filter { !TvPinLockManager.isChannelProtected(context, it.name, it.group) }.forEach { ch ->
                 arr.put(
                     JSONObject()
                         .put("id", ch.id)
@@ -1034,7 +1166,7 @@ private fun TvLiveExperienceScreen(
                 allChannels.addAll(collected)
                 // 同步收藏按 URL 对齐到新加载的频道 id（同步时频道可能尚未加载）
                 runCatching {
-                    val favArr = JSONArray(prefs.getString("sync_favorites_json", "[]") ?: "[]")
+                    val favArr = JSONArray(getEncryptedPref("sync_favorites_json") ?: "[]")
                     var favChanged = false
                     for (i in 0 until favArr.length()) {
                         val favUrl = favArr.optJSONObject(i)?.optString("url", "") ?: continue
@@ -1061,7 +1193,7 @@ private fun TvLiveExperienceScreen(
                 statusNotice = if (silent) "已静默更新 ${collected.size} 个频道" else "已加载 ${collected.size} 个频道"
                 if (!foundEpg.isNullOrBlank() && foundEpg != epgUrl) {
                     epgUrl = foundEpg!!
-                    prefs.edit().putString("pref_epg_url", epgUrl).apply()
+                    putEncryptedPref("pref_epg_url", epgUrl)
                 }
                 if (epgProgramCount == 0) {
                     refreshEpg(epgUrl, forceRefresh = false)
@@ -1091,11 +1223,9 @@ private fun TvLiveExperienceScreen(
             )
         )
         persistSubscriptions()
-        // 扫码推送的订阅已落入订阅表，清掉旧 prefs 里的明文 latest_url 副本。
-        val qrPrefs = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
-        if (qrPrefs.getString("latest_url", null) == cleanUrl) {
-            qrPrefs.edit().remove("latest_url").remove("latest_name").apply()
-        }
+        // 扫码推送的订阅已落入订阅表（加密），清掉旧 prefs 明文 latest_url 副本。
+        context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
+            .edit().remove("latest_url").remove("latest_name").remove("latest_time").apply()
         prefs.edit().putBoolean("default_sub_seeded_v1", true).apply()
         activeTab = TvTopTab.LIVE
         selectedCategory = "全部"
@@ -1155,16 +1285,16 @@ private fun TvLiveExperienceScreen(
      * 合并去重：只新增本地没有的订阅/挂载/历史/收藏，不删除、不覆盖本地已有项；
      * 挂载密码经 TvMountStore 加密存储；设置只接受白名单键，不接受 Key/密码类字段。
      */
-    fun applySyncPayload(encryptedJson: String) {
+    fun applySyncPayload(encryptedJson: String): Boolean {
         val root = runCatching { JSONObject(encryptedJson) }.getOrNull()
         if (root == null || root.optInt("v", 0) != 1 || !root.optBoolean("confirm", false)) {
             statusNotice = "同步数据无效，已忽略"
-            return
+            return false
         }
         val payloadEnc = root.optString("payloadEnc", "")
         if (payloadEnc.isBlank()) {
             statusNotice = "同步数据缺少加密载荷，已忽略"
-            return
+            return false
         }
         fun queryParam(url: String, key: String): String =
             Regex("[?&]$key=([^&]+)").find(url)?.groupValues?.getOrNull(1)
@@ -1188,7 +1318,7 @@ private fun TvLiveExperienceScreen(
         }.getOrNull()
         if (cipherBytes == null || cipherBytes.size <= 12) {
             statusNotice = "同步数据损坏，已忽略"
-            return
+            return false
         }
         var plainJson: String? = null
         outer@ for (code in codeCandidates) {
@@ -1213,7 +1343,7 @@ private fun TvLiveExperienceScreen(
         val payload = plainJson?.let { runCatching { JSONObject(it) }.getOrNull() }
         if (payload == null) {
             statusNotice = "同步解密失败：配对信息不匹配，请重新扫码"
-            return
+            return false
         }
 
         var addedSubs = 0
@@ -1290,7 +1420,7 @@ private fun TvLiveExperienceScreen(
         val incomingHistory = payload.optJSONArray("history")
         if (incomingHistory != null && incomingHistory.length() > 0) {
             val detail = runCatching {
-                JSONArray(prefs.getString("sync_history_json", "[]") ?: "[]")
+                JSONArray(getEncryptedPref("sync_history_json") ?: "[]")
             }.getOrDefault(JSONArray())
             val knownUrls = mutableSetOf<String>()
             for (i in 0 until detail.length()) {
@@ -1318,14 +1448,14 @@ private fun TvLiveExperienceScreen(
             }
             while (watchHistory.size > 50) watchHistory.removeAt(watchHistory.lastIndex)
             persistStringList("watch_history_json", watchHistory)
-            prefs.edit().putString("sync_history_json", detail.toString()).apply()
+            putEncryptedPref("sync_history_json", detail.toString())
         }
 
         var addedFavorites = 0
         val incomingFavorites = payload.optJSONArray("favorites")
         if (incomingFavorites != null && incomingFavorites.length() > 0) {
             val stored = runCatching {
-                JSONArray(prefs.getString("sync_favorites_json", "[]") ?: "[]")
+                JSONArray(getEncryptedPref("sync_favorites_json") ?: "[]")
             }.getOrDefault(JSONArray())
             val knownUrls = mutableSetOf<String>()
             for (i in 0 until stored.length()) {
@@ -1344,7 +1474,7 @@ private fun TvLiveExperienceScreen(
                     if (!favoriteIds.contains(ch.id)) favoriteIds.add(ch.id)
                 }
             }
-            prefs.edit().putString("sync_favorites_json", stored.toString()).apply()
+            putEncryptedPref("sync_favorites_json", stored.toString())
             persistFavorites()
         }
 
@@ -1391,7 +1521,7 @@ private fun TvLiveExperienceScreen(
                 editor.putInt("pref_glass_strength", glassStrength)
             }
             strOf("epgUrl", "epg_url")?.let {
-                epgUrl = it; editor.putString("pref_epg_url", it)
+                epgUrl = it; putEncryptedPref("pref_epg_url", it)
             }
             strOf("decodeMode", "decode_mode")?.let {
                 if (it in listOf("smart", "hardware", "software")) {
@@ -1408,13 +1538,15 @@ private fun TvLiveExperienceScreen(
             "历史 +$addedHistory、收藏 +$addedFavorites（本地已有内容保留）"
         showQrSplitScreen = false
         if (addedSubs > 0) reloadAllSubscriptions()
+        return true
     }
 
     // 同步回调注册：经 rememberUpdatedState 转发，始终调用最新一帧的 applySyncPayload。
-    val latestApplySyncPayload by rememberUpdatedState<(String) -> Unit>({ applySyncPayload(it) })
+    val latestApplySyncPayload by rememberUpdatedState<(String) -> Boolean>({ applySyncPayload(it) })
     DisposableEffect(Unit) {
         registerSyncHandler { json -> latestApplySyncPayload(json) }
-        onDispose { registerSyncHandler { } }
+        // 注销时传 null：服务端据此回错误且不记可信，不再静默丢弃假报成功。
+        onDispose { registerSyncHandler(null) }
     }
 
     LaunchedEffect(Unit) {
@@ -1427,7 +1559,7 @@ private fun TvLiveExperienceScreen(
             }
         }
         prefs.getStringSet("favorite_ids", null)?.let { favoriteIds.addAll(it) }
-        prefs.getString("watch_history_json", null)?.let { raw ->
+        getEncryptedPref("watch_history_json")?.let { raw ->
             runCatching {
                 val arr = JSONArray(raw)
                 for (i in 0 until arr.length()) {
@@ -1436,7 +1568,7 @@ private fun TvLiveExperienceScreen(
                 }
             }
         }
-        prefs.getString("search_history_json", null)?.let { raw ->
+        getEncryptedPref("search_history_json")?.let { raw ->
             runCatching {
                 val arr = JSONArray(raw)
                 for (i in 0 until arr.length()) {
@@ -1445,7 +1577,7 @@ private fun TvLiveExperienceScreen(
                 }
             }
         }
-        prefs.getString("subscriptions_json", null)?.let { rawJson ->
+        getEncryptedPref("subscriptions_json")?.let { rawJson ->
             runCatching {
                 val arr = JSONArray(rawJson)
                 for (i in 0 until arr.length()) {
@@ -1462,18 +1594,20 @@ private fun TvLiveExperienceScreen(
                 }
             }
         }
+        // 旧版明文 latest_url 一次性迁移：未消费的推送先入订阅表（加密），随后删明文键。
         val qrPrefs = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
         val latestUrl = qrPrefs.getString("latest_url", null)
         val latestName = qrPrefs.getString("latest_name", "扫码推送源")
         val latestTime = qrPrefs.getLong("latest_time", 0L)
         val consumedTime = prefs.getLong("qr_consumed_time", 0L)
+        qrPrefs.edit().remove("latest_url").remove("latest_name").remove("latest_time").apply()
         if (!latestUrl.isNullOrBlank() && latestTime > consumedTime && subscriptions.none { it.url == latestUrl }) {
             prefs.edit().putLong("qr_consumed_time", latestTime).apply()
             addOrPushSubscription(latestName ?: "扫码推送源", latestUrl, false)
         } else {
             if (subscriptions.isEmpty()) {
                 // 纯播放器不内置内容；解析失败时尝试备份，绝不覆盖原数据
-                val backup = prefs.getString("subscriptions_json_backup", null)
+                val backup = getEncryptedPref("subscriptions_json_backup")
                 if (!backup.isNullOrBlank()) {
                     runCatching {
                         val arr = JSONArray(backup)
@@ -1528,8 +1662,9 @@ private fun TvLiveExperienceScreen(
         }
     }
     // 焦点停留预览：焦点停在频道卡 700ms 后切换预览画面（悬停预览开关控制）
-    LaunchedEffect(focusedChannelIndex, hoverPreview) {
-        if (hoverPreview && focusedChannelIndex in displayedChannels.indices &&
+    LaunchedEffect(focusedChannelIndex, hoverPreview, activeTab) {
+        if (hoverPreview && activeTab == TvTopTab.LIVE &&
+            focusedChannelIndex in displayedChannels.indices &&
             focusedChannelIndex != currentChannelIndex
         ) {
             delay(700L)
@@ -1539,10 +1674,12 @@ private fun TvLiveExperienceScreen(
         }
     }
 
-    LaunchedEffect(activeChannel?.id, activeChannel?.url, activeTab) {
+    // 起播：直播页签自动起播；收藏/搜索点播进全屏后同样真切流到所点频道（不看旧流）。
+    LaunchedEffect(activeChannel?.id, activeChannel?.url, activeTab, isFullscreenPreview) {
         val ch = activeChannel ?: return@LaunchedEffect
-        if (activeTab != TvTopTab.LIVE) return@LaunchedEffect
-        if (pinLockEnabled && !TvPinLockManager.isGroupProtected(context, ch.group)) {
+        if (activeTab != TvTopTab.LIVE && !isFullscreenPreview) return@LaunchedEffect
+        if (!TvPinLockManager.isChannelProtected(context, ch.name, ch.group)) {
+            // 切到普通频道自动上锁并重新隐藏受保护内容。
             securitySessionUnlocked = false
         }
         homeCache.saveLastChannel(ch.id, ch.name, ch.url)
@@ -1578,6 +1715,13 @@ private fun TvLiveExperienceScreen(
     DisposableEffect(playerAdapter) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
+                // 解码类错误只走适配器软解重试：不记死线路、不触发换线，同错只处理一次。
+                if (Media3PlayerAdapter.isDecoderError(error)) {
+                    uiHandler.post {
+                        statusNotice = "解码异常，已尝试软解重试；仍失败可在设置切换解码模式"
+                    }
+                    return
+                }
                 val ch = latestActiveChannel
                 val currentUrl = latestActiveStreamUrl ?: ch?.url
                 if (latestAutoFailover && ch != null && !currentUrl.isNullOrBlank()) {
@@ -1586,8 +1730,11 @@ private fun TvLiveExperienceScreen(
                     val backup = failoverAggregator.nextBackup(ch.tvgId.ifBlank { null }, ch.name, currentUrl)
                     if (backup != null) {
                         uiHandler.post {
-                            statusNotice = "主线路异常，已自动切换备用线路：${ch.name}"
-                            playStreamDirect(backup.url, ch.name, ch.group, ch.tvgId, backup.headers)
+                            // 延迟执行前复核仍是同一条流，避免覆盖用户已切走的新频道。
+                            if (latestActiveStreamUrl == currentUrl) {
+                                statusNotice = "主线路异常，已自动切换备用线路：${ch.name}"
+                                playStreamDirect(backup.url, ch.name, ch.group, ch.tvgId, backup.headers)
+                            }
                         }
                         return
                     }
@@ -1678,19 +1825,24 @@ private fun TvLiveExperienceScreen(
                 !latestShowAdvancedDiagnostics &&
                 latestActivePinPrompt == null
         }
+        // 返回分层读最新状态（rememberUpdatedState），禁止首帧捕获：
+        // AI 面板先关面板、影视库/设置子页逐级关覆盖层、直播浏览态逐级退出不被吞。
         registerBackHandler {
             when {
                 latestActivePinPrompt != null -> { activePinPrompt = null; true }
-                aiPanelText != null -> { aiPanelText = null; true }
+                latestAiPanelText != null -> { aiPanelText = null; true }
                 latestShowChannelMenu -> { showChannelMenu = false; true }
                 latestDigitBuffer.isNotEmpty() -> { digitBuffer = ""; true }
-                latestShowMediaLibrary -> { showMediaLibrary = false; true }
+                latestShowMediaLibrary -> { libraryBackTick++; true }
                 latestShowQrSplitScreen -> { showQrSplitScreen = false; true }
                 latestShowAdvancedDiagnostics -> { showAdvancedDiagnostics = false; true }
-                latestActiveTab == TvTopTab.SETTINGS -> { activeTab = TvTopTab.LIVE; securitySessionUnlocked = false; true }
+                latestActiveTab == TvTopTab.SETTINGS && latestSettingsSubPageOpen -> {
+                    settingsBackTick++; true
+                }
+                latestActiveTab == TvTopTab.SETTINGS -> { activeTab = TvTopTab.LIVE; true }
                 latestIsFullscreenPreview -> { isFullscreenPreview = false; showOverlayBar = true; chromeVisible = true; true }
                 latestActiveTab != TvTopTab.LIVE -> { activeTab = TvTopTab.LIVE; showOverlayBar = true; true }
-                showOverlayBar -> { showOverlayBar = false; true }
+                latestShowOverlayBar -> { showOverlayBar = false; true }
                 else -> false
             }
         }
@@ -1742,10 +1894,9 @@ private fun TvLiveExperienceScreen(
                             subscriptions.removeAll { it.id == id }
                             persistSubscriptions()
                             if (removed != null) {
-                                val qrPrefs = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
-                                if (qrPrefs.getString("latest_url", null) == removed.url) {
-                                    qrPrefs.edit().remove("latest_url").remove("latest_name").apply()
-                                }
+                                context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
+                                    .edit().remove("latest_url").remove("latest_name")
+                                    .remove("latest_time").apply()
                             }
                             if (subscriptions.none { it.enabled }) {
                                 allChannels.clear()
@@ -1775,7 +1926,9 @@ private fun TvLiveExperienceScreen(
                             showMediaLibrary = false
                             mountManagerRequested = false
                         },
-                        initialShowMountManager = mountManagerRequested
+                        initialShowMountManager = mountManagerRequested,
+                        securityUnlocked = securitySessionUnlocked,
+                        backRequestTick = libraryBackTick
                     )
                 }
 
@@ -1880,10 +2033,9 @@ private fun TvLiveExperienceScreen(
                             subscriptions.removeAll { it.id == id }
                             persistSubscriptions()
                             if (removed != null) {
-                                val qrPrefs = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
-                                if (qrPrefs.getString("latest_url", null) == removed.url) {
-                                    qrPrefs.edit().remove("latest_url").remove("latest_name").apply()
-                                }
+                                context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
+                                    .edit().remove("latest_url").remove("latest_name")
+                                    .remove("latest_time").apply()
                             }
                             if (subscriptions.none { it.enabled }) {
                                 allChannels.clear()
@@ -2058,7 +2210,7 @@ private fun TvLiveExperienceScreen(
                         onSaveEpgUrl = { value ->
                             if (value.isNotBlank()) {
                                 epgUrl = value
-                                prefs.edit().putString("pref_epg_url", epgUrl).apply()
+                                putEncryptedPref("pref_epg_url", epgUrl)
                                 refreshEpg(epgUrl, forceRefresh = true)
                             }
                         },
@@ -2086,7 +2238,27 @@ private fun TvLiveExperienceScreen(
                         onOpenMountManager = {
                             mountManagerRequested = true
                             showMediaLibrary = true
-                        }
+                        },
+                        trustedDevicesProvider = trustedDevicesProvider,
+                        onRevokeTrustedDevice = onRevokeTrustedDevice,
+                        securitySessionUnlocked = securitySessionUnlocked,
+                        onToggleSecuritySessionUnlock = {
+                            if (securitySessionUnlocked) {
+                                securitySessionUnlocked = false
+                                Toast.makeText(context, "受保护内容已重新锁定", Toast.LENGTH_SHORT).show()
+                            } else if (AdultGateHelper.hasPassword(context)) {
+                                activePinPrompt = ActivePinPrompt(
+                                    purpose = PinPromptPurpose.UNLOCK_GROUP,
+                                    title = "解锁受保护内容",
+                                    subtitle = "请输入 4 位访问密码"
+                                )
+                            } else {
+                                securitySessionUnlocked = true
+                                Toast.makeText(context, "受保护内容已解锁，切到普通频道自动上锁", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        backRequestTick = settingsBackTick,
+                        onSubPageOpenChanged = { settingsSubPageOpen = it }
                     )
                 }
 
@@ -2185,9 +2357,7 @@ private fun TvLiveExperienceScreen(
                                             modifier = if (tab == TvTopTab.LIVE) Modifier.focusRequester(liveFocusRequester) else Modifier,
                                             onClick = {
                                                 if (tab == TvTopTab.LIBRARY) {
-                                                        showMediaLibrary = true
-                                                    } else if (tab == TvTopTab.RESOURCES) {
-                                                    showQrSplitScreen = true
+                                                    showMediaLibrary = true
                                                 } else {
                                                     activeTab = tab
                                                     currentChannelIndex = 0
@@ -2223,7 +2393,7 @@ private fun TvLiveExperienceScreen(
                                         activeChannel != null ->
                                             "${activeChannel.group} · ${statusNotice ?: "正在直播"}"
                                         else ->
-                                            "前往「资源库」或按遥控器菜单键进入设置与扫码推源"
+                                            "前往「⚙ 设置 → 资源库」扫码同步订阅与挂载"
                                     }
                                     Text(
                                         text = subLine,
@@ -2254,14 +2424,9 @@ private fun TvLiveExperienceScreen(
                                                 if (activeChannel != null) {
                                                     isFullscreenPreview = true
                                                 } else {
-                                                    showQrSplitScreen = true
+                                                    activeTab = TvTopTab.SETTINGS
                                                 }
                                             }
-                                        )
-                                        TvFocusChip(
-                                            label = "线路与扫码",
-                                            selected = false,
-                                            onClick = { showQrSplitScreen = true }
                                         )
                                         TvFocusChip(
                                             label = if (aiBusy) "AI 请求中…" else "AI 找片",
@@ -2348,29 +2513,6 @@ private fun TvLiveExperienceScreen(
                                                     }
                                                 )
                                             }
-                                            if (pinLockEnabled && allChannels.any { TvPinLockManager.isGroupProtected(context, it.group) }) {
-                                                item {
-                                                    TvFocusChip(
-                                                        label = if (securitySessionUnlocked) "受保护（已解锁）" else "🔒 受保护",
-                                                        selected = securitySessionUnlocked,
-                                                        onClick = {
-                                                            if (securitySessionUnlocked) {
-                                                                securitySessionUnlocked = false
-                                                            } else if (AdultGateHelper.hasPassword(context)) {
-                                                                activePinPrompt = ActivePinPrompt(
-                                                                    purpose = PinPromptPurpose.UNLOCK_GROUP,
-                                                                    title = "解锁受保护频道",
-                                                                    subtitle = "请输入 4 位访问密码",
-                                                                    targetGroup = null
-                                                                )
-                                                            } else {
-                                                                securitySessionUnlocked = true
-                                                                selectedCategory = "全部"
-                                                            }
-                                                        }
-                                                    )
-                                                }
-                                            }
                                         }
                                     }
 
@@ -2386,14 +2528,14 @@ private fun TvLiveExperienceScreen(
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Text(
-                                                    text = "暂无可展示频道，打开「线路与扫码」用手机扫码推送 M3U 订阅即可观看。",
+                                                    text = "暂无可展示频道，打开「⚙ 设置 → 资源库」用手机扫码同步订阅即可观看。",
                                                     color = TvTextSecondary,
                                                     style = MaterialTheme.typography.bodyMedium
                                                 )
                                                 TvFocusChip(
-                                                    label = "立即扫码推源",
+                                                    label = "前往设置 · 资源库",
                                                     selected = true,
-                                                    onClick = { showQrSplitScreen = true }
+                                                    onClick = { activeTab = TvTopTab.SETTINGS }
                                                 )
                                             }
                                         }
@@ -2410,8 +2552,15 @@ private fun TvLiveExperienceScreen(
                                                     surfaceAlpha = glassSurfaceAlpha,
                                                     onFocused = { focusedChannelIndex = idx },
                                                     onClick = {
+                                                        // 任何页签点播都真切流到所点频道，不看旧流。
                                                         currentChannelIndex = idx
                                                         isFullscreenPreview = true
+                                                        showOverlayBar = true
+                                                        touchChrome()
+                                                        playStreamDirect(
+                                                            ch.url, ch.name, ch.group,
+                                                            ch.tvgId, ch.headers
+                                                        )
                                                     }
                                                 )
                                             }
@@ -2434,12 +2583,15 @@ private fun TvLiveExperienceScreen(
             if (showChannelMenu && activeChannel != null) {
                 val ch = activeChannel
                 val isFav = favoriteIds.contains(ch.id)
+                val menuFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) { runCatching { menuFocus.requestFocus() } }
                 Surface(shape = RoundedCornerShape(18.dp), color = TvBgElevated.copy(alpha = 0.97f),
                     modifier = Modifier.align(Alignment.Center).width(420.dp)) {
                     Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(ch.name, color = TvTextPrimary, style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        TvFocusChip(label = if (isFav) "取消收藏" else "收藏频道", selected = isFav, onClick = {
+                        TvFocusChip(label = if (isFav) "取消收藏" else "收藏频道", selected = isFav,
+                            modifier = Modifier.focusRequester(menuFocus), onClick = {
                             if (isFav) favoriteIds.remove(ch.id) else favoriteIds.add(ch.id)
                             persistFavorites(); showChannelMenu = false
                         })
@@ -2462,6 +2614,8 @@ private fun TvLiveExperienceScreen(
                 }
             }
             if (aiPanelText != null && !showAdvancedDiagnostics) {
+                val aiCloseFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) { runCatching { aiCloseFocus.requestFocus() } }
                 Box(
                     modifier = Modifier.align(Alignment.Center).width(760.dp)
                         .tvGlassSurface(LocalTvGlassSpec.current, 20, TvBgElevated.copy(alpha = 0.97f))
@@ -2486,6 +2640,7 @@ private fun TvLiveExperienceScreen(
                         TvFocusChip(
                             label = "关闭",
                             selected = true,
+                            modifier = Modifier.focusRequester(aiCloseFocus),
                             onClick = { aiPanelText = null }
                         )
                     }
@@ -2525,6 +2680,7 @@ private fun TvLiveExperienceScreen(
                                 activePinPrompt = null
                             }
                             PinPromptPurpose.ENABLE_LOCK_SET_PIN -> {
+                                TvPinLockManager.setEnabled(context, true)
                                 pinLockEnabled = true
                                 unlockedGroups.clear()
                                 activePinPrompt = null
@@ -2533,6 +2689,7 @@ private fun TvLiveExperienceScreen(
                             PinPromptPurpose.DISABLE_LOCK_VERIFY -> {
                                 TvPinLockManager.setEnabled(context, false)
                                 pinLockEnabled = false
+                                securitySessionUnlocked = false
                                 activePinPrompt = null
                                 Toast.makeText(context, "已关闭分类密码锁", Toast.LENGTH_SHORT).show()
                             }
@@ -2544,7 +2701,7 @@ private fun TvLiveExperienceScreen(
                                 )
                             }
                             PinPromptPurpose.CHANGE_PIN_SET_NEW -> {
-                                pinLockEnabled = true
+                                pinLockEnabled = TvPinLockManager.isEnabled(context)
                                 activePinPrompt = null
                                 Toast.makeText(context, "访问密码已更新", Toast.LENGTH_SHORT).show()
                             }
@@ -2796,3 +2953,62 @@ private fun TvAdvancedDiagnosticsScreen(
     }
 }
 
+
+/**
+ * 同步电视端确认弹窗：未可信设备请求同步时弹出，初始焦点在「拒绝」（安全默认），
+ * 遥控左右移动、OK 确认、返回拒绝；60 秒超时由 Activity 自动拒绝。
+ * 只显示设备名与数据计数，不显示 token/pairing/载荷内容。
+ */
+@Composable
+private fun TvSyncConfirmationDialog(
+    request: SyncConfirmationRequest,
+    onApprove: () -> Unit,
+    onReject: () -> Unit
+) {
+    val rejectFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { rejectFocus.requestFocus() } }
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color(0xB3000000)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .width(640.dp)
+                .tvGlassSurface(LocalTvGlassSpec.current, 20, TvBgElevated.copy(alpha = 0.97f))
+                .padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "允许同步到这台电视？",
+                color = TvTextPrimary,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "设备「${request.deviceName}」请求同步：${request.summary}。" +
+                    "确认后将合并到本机（不删除本地已有内容），该设备记为可信；" +
+                    "可在「⚙ 设置 → 可信同步设备」中撤销。60 秒未操作自动拒绝。",
+                color = TvTextSecondary,
+                style = MaterialTheme.typography.bodyLarge
+            )
+            Text(
+                text = "局域网同步走明文 HTTP，只应在可信家庭网络确认。",
+                color = TvAccentCyan,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                TvFocusChip(
+                    label = "拒绝",
+                    selected = false,
+                    modifier = Modifier.focusRequester(rejectFocus),
+                    onClick = onReject
+                )
+                TvFocusChip(
+                    label = "确认同步",
+                    selected = true,
+                    onClick = onApprove
+                )
+            }
+        }
+    }
+}

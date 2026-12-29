@@ -20,7 +20,8 @@ class PairingManager(
     private var codeExpiresAt: Long = clock() + codeTtlMs
     private var failedAttempts: Int = 0
     private var lockedUntil: Long = 0L
-    private val validTokens = LinkedHashSet<String>()
+    // 已配对 token 带过期时间（默认 30 天），过期自动失效，不再永不过期。
+    private val validTokens = LinkedHashMap<String, Long>()
 
     @Synchronized
     fun getActiveCode(): Pair<String, Long> {
@@ -62,9 +63,10 @@ class PairingManager(
         currentCode = generateSixDigits()
         codeExpiresAt = now + codeTtlMs
         val token = generateToken()
-        validTokens.add(token)
+        pruneExpiredTokens(now)
+        validTokens[token] = now + TOKEN_TTL_MS
         if (validTokens.size > 16) {
-            validTokens.remove(validTokens.first())
+            validTokens.remove(validTokens.keys.first())
         }
         return PairResult.Success(token)
     }
@@ -75,10 +77,25 @@ class PairingManager(
         if (!authorizationHeader.startsWith("Bearer ", ignoreCase = true)) return false
         val token = authorizationHeader.substring(7).trim()
         if (token.isEmpty()) return false
+        val now = clock()
+        pruneExpiredTokens(now)
         val tokenBytes = token.toByteArray(Charsets.UTF_8)
-        return validTokens.any { saved ->
+        return validTokens.keys.any { saved ->
             val savedBytes = saved.toByteArray(Charsets.UTF_8)
             savedBytes.size == tokenBytes.size && MessageDigest.isEqual(savedBytes, tokenBytes)
+        }
+    }
+
+    /** 撤销某个已配对 token，撤销后立即失效。 */
+    @Synchronized
+    fun revokeToken(token: String) {
+        validTokens.remove(token.trim())
+    }
+
+    private fun pruneExpiredTokens(now: Long) {
+        val it = validTokens.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value <= now) it.remove()
         }
     }
 
@@ -87,5 +104,8 @@ class PairingManager(
     private fun generateToken(): String {
         val bytes = ByteArray(24).also { random.nextBytes(it) }
         return bytes.joinToString("") { "%02x".format(it) }
+    }
+    companion object {
+        const val TOKEN_TTL_MS: Long = 30L * 24 * 60 * 60 * 1000
     }
 }

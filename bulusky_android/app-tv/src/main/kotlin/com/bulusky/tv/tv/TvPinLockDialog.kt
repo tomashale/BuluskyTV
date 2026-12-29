@@ -46,9 +46,13 @@ object TvPinLockManager {
         "(?i)(成人|18\\+|福利|午夜|情色|伦理|adult|nsfw|xxx)"
     )
 
+    /**
+     * 受保护隔离默认开启：从未设置过开关时默认隔离敏感内容；
+     * 用户在隐藏安全段明确关闭后存 false 并被尊重（升级不覆盖其选择）。
+     */
     fun isEnabled(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_SEC, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_ENABLED, false)
+        return if (prefs.contains(KEY_ENABLED)) prefs.getBoolean(KEY_ENABLED, true) else true
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
@@ -80,6 +84,20 @@ object TvPinLockManager {
         if (trimmed.isEmpty() || trimmed == "全部频道") return false
         val custom = getCustomLockedGroups(context)
         return custom.contains(trimmed) || defaultSensitiveRegex.containsMatchIn(trimmed)
+    }
+
+    /** 频道级隔离：分组名或频道名任一命中敏感词/自定义分组即受保护（不只看分组名）。 */
+    fun isChannelProtected(context: Context, channelName: String, groupName: String): Boolean {
+        if (!isEnabled(context)) return false
+        if (isGroupProtected(context, groupName)) return true
+        val name = channelName.trim()
+        return name.isNotEmpty() && defaultSensitiveRegex.containsMatchIn(name)
+    }
+
+    /** 影视库条目隔离：标题/分类/类型/副标题任一命中敏感词即受保护。 */
+    fun isTitleProtected(context: Context, vararg fields: String): Boolean {
+        if (!isEnabled(context)) return false
+        return fields.any { it.isNotBlank() && defaultSensitiveRegex.containsMatchIn(it) }
     }
 
     fun getCustomLockedGroups(context: Context): Set<String> {

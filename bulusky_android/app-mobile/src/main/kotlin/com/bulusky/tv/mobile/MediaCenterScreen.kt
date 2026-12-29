@@ -79,6 +79,18 @@ fun PosterImage(entry: LibraryEntry, glass: GlassState, modifier: Modifier = Mod
                 modifier = Modifier.padding(8.dp)
             )
         }
+        if (entry.seasonCount > 0) {
+            Text(
+                text = "共 ${entry.seasonCount} 季",
+                color = Color.White,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .background(Color(0xAA000000), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
         if (entry.ratingText.isNotBlank()) {
             Text(
                 text = entry.ratingText,
@@ -133,7 +145,7 @@ fun LibraryPosterGrid(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val meta = listOf(entry.year, entry.sourceLabel).filter { it.isNotBlank() }.joinToString(" · ")
+                val meta = listOf(entry.year, entry.mediaType, entry.region, entry.sourceLabel).filter { it.isNotBlank() }.distinct().joinToString(" · ")
                 if (meta.isNotBlank()) {
                     Text(meta, color = glass.textSecondary, fontSize = 11.sp, maxLines = 1)
                 }
@@ -165,7 +177,7 @@ fun LibraryDetailPane(
                 )
                 Column(modifier = Modifier.padding(start = 14.dp)) {
                     Text(entry.title, color = glass.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    val meta = listOf(entry.year, entry.subText, entry.sourceLabel)
+                    val meta = listOf(entry.year, entry.mediaType, entry.region, entry.genres.joinToString("/"), entry.subText, entry.sourceLabel)
                         .filter { it.isNotBlank() }.distinct().joinToString(" · ")
                     if (meta.isNotBlank()) Text(meta, color = glass.textSecondary, fontSize = 13.sp)
                     if (entry.ratingText.isNotBlank()) {

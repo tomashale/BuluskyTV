@@ -43,12 +43,22 @@ data class TvWebDavConfig(
         return if (finalUrl.endsWith("/")) finalUrl else "$finalUrl/"
     }
 
+    /** 鉴权头：凭据只走 Authorization 头，绝不拼进播放/海报 URL 的 userinfo。 */
+    fun authHeaders(): Map<String, String> {
+        if (username.isBlank()) return emptyMap()
+        val token = Base64.encodeToString(
+            "$username:$password".toByteArray(Charsets.UTF_8), Base64.NO_WRAP
+        )
+        return mapOf("Authorization" to "Basic $token")
+    }
+
+    /** 播放 URL 只做 userinfo 剥离，不再把账号密码拼进 URL。 */
     fun buildPlayableUrl(rawUrl: String): String {
-        if (username.isBlank()) return rawUrl
         return try {
             val uri = URI(rawUrl)
-            val userInfo = "$username:$password"
-            URI(uri.scheme, userInfo, uri.host, uri.port, uri.path, uri.query, uri.fragment).toASCIIString()
+            if (uri.userInfo.isNullOrBlank()) rawUrl
+            else URI(uri.scheme, null, uri.host, uri.port, uri.path, uri.query, uri.fragment)
+                .toASCIIString()
         } catch (_: Exception) {
             rawUrl
         }
@@ -66,29 +76,65 @@ object TvWebDavScanner {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
 
+    private val legacyKeys = listOf(
+        "server_url", "path", "username", "password",
+        "server_url_backup", "path_backup", "username_backup", "password_backup"
+    )
+
+    /** 清除旧版单 WebDAV 配置的全部键（地址/账号/密码及备份、加密副本）。 */
+    fun clearLegacyConfig(context: Context) {
+        val editor = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+        legacyKeys.forEach { editor.remove(it) }
+        editor.remove("config_enc").apply()
+    }
+
     fun loadConfig(context: Context): TvWebDavConfig {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        return runCatching { TvWebDavConfig(
+        val enc = sp.getString("config_enc", null)
+        if (!enc.isNullOrBlank()) {
+            val plain = TvCrypto.decrypt(enc)
+            if (plain.isNotBlank()) {
+                return runCatching {
+                    val o = org.json.JSONObject(plain)
+                    TvWebDavConfig(
+                        serverUrl = o.optString("serverUrl", ""),
+                        path = o.optString("path", "/dav").ifBlank { "/dav" },
+                        username = o.optString("username", ""),
+                        password = o.optString("password", "")
+                    )
+                }.getOrDefault(TvWebDavConfig("", "/dav", "", ""))
+            }
+        }
+        val legacy = runCatching { TvWebDavConfig(
             serverUrl = sp.getString("server_url", "") ?: "",
             path = sp.getString("path", "/dav") ?: "/dav",
             username = sp.getString("username", "") ?: "",
             password = sp.getString("password", "") ?: ""
         ) }.getOrDefault(TvWebDavConfig("", "/dav", "", ""))
+        // 旧明文读到后迁移为加密存储并删除全部明文键（含备份）。
+        if (legacy.serverUrl.isNotBlank() || legacy.username.isNotBlank() ||
+            legacy.password.isNotBlank()
+        ) {
+            saveConfig(context, legacy)
+        }
+        return legacy
     }
 
+    /** 配置整体加密落盘（TvCrypto/KeyStore AES-GCM），不再明文存地址/账号/密码。 */
     fun saveConfig(context: Context, cfg: TvWebDavConfig) {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val json = org.json.JSONObject()
+            .put("serverUrl", cfg.serverUrl.trim())
+            .put("path", cfg.path.trim().ifEmpty { "/dav" })
+            .put("username", cfg.username.trim())
+            .put("password", cfg.password)
+            .toString()
+        val enc = TvCrypto.encrypt(json)
         val editor = sp.edit()
-        // 保存前备份上一版，升级/误改可恢复
-        listOf("server_url", "path", "username", "password").forEach { k ->
-            sp.getString(k, null)?.let { editor.putString(k + "_backup", it) }
-        }
-        editor
-            .putString("server_url", cfg.serverUrl.trim())
-            .putString("path", cfg.path.trim().ifEmpty { "/dav" })
-            .putString("username", cfg.username.trim())
-            .putString("password", cfg.password)
-            .commit()
+        legacyKeys.forEach { editor.remove(it) }
+        // 加密失败绝不回退明文：保留旧加密副本不动，避免凭据明文落盘。
+        if (enc.isNotEmpty()) editor.putString("config_enc", enc)
+        editor.commit()
     }
 
     suspend fun testConnection(cfg: TvWebDavConfig): Pair<Boolean, String> = withContext(Dispatchers.IO) {
@@ -172,10 +218,13 @@ object TvWebDavScanner {
 
     suspend fun loadPosterBitmap(context: Context, posterUrl: String, cfg: TvWebDavConfig, headers: Map<String, String> = emptyMap()): Bitmap? = withContext(Dispatchers.IO) {
         if (posterUrl.isBlank()) return@withContext null
-        memoryCache.get(posterUrl)?.let { return@withContext it }
+        // 缓存键含鉴权头哈希：不同挂载同 URL 不同凭据不串海报，键本身不含明文凭据。
+        val effectiveHeaders = headers.ifEmpty { cfg.authHeaders() }
+        val cacheKey = posterUrl + "|" + sha256Short(effectiveHeaders["Authorization"].orEmpty())
+        memoryCache.get(cacheKey)?.let { return@withContext it }
 
         val cacheDir = File(context.cacheDir, "bulusky_posters").apply { mkdirs() }
-        val file = File(cacheDir, sha256Short(posterUrl) + ".img")
+        val file = File(cacheDir, sha256Short(cacheKey) + ".img")
 
         val bytes: ByteArray? = if (posterUrl.startsWith("content://")) {
             runCatching {
@@ -189,11 +238,7 @@ object TvWebDavScanner {
                     connectTimeout = 6000
                     readTimeout = 8000
                     instanceFollowRedirects = true
-                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
-                    if (headers.isEmpty() && cfg.username.isNotBlank()) {
-                        val token = Base64.encodeToString("${cfg.username}:${cfg.password}".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-                        setRequestProperty("Authorization", "Basic $token")
-                    }
+                    effectiveHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
                 try {
                     if (conn.responseCode in 200..299) {
@@ -217,7 +262,7 @@ object TvWebDavScanner {
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        if (bmp != null) memoryCache.put(posterUrl, bmp)
+        if (bmp != null) memoryCache.put(cacheKey, bmp)
         bmp
     }
 
@@ -369,6 +414,11 @@ object TvWebDavScanner {
             val looksLikeSeries = videos.size >= 2 && videos.any { seasonEpRegex.containsMatchIn(it.name) }
             if (looksLikeSeries) {
                 val year = extractYear(folderTitle) ?: extractYear(videos.first().name) ?: ""
+                // 选集真填充：每集标题（SxxExx/第x集优先，否则文件名）+ 无 userinfo 的
+                // 播放 URL，鉴权走 item.headers，海报与播放共用同一组真实 headers。
+                val episodes = videos.map { v ->
+                    episodeTitle(v.name) to cfg.buildPlayableUrl(v.fullUrl)
+                }
                 result.add(
                     TvMediaItem(
                         id = dirUrl,
@@ -380,8 +430,10 @@ object TvWebDavScanner {
                         rating = "",
                         subText = "共 ${videos.size} 集",
                         posterUrl = poster,
-                        playUrl = cfg.buildPlayableUrl(videos.first().fullUrl),
-                        updatedAt = videos.maxOf { it.updatedAt }
+                        playUrl = episodes.first().second,
+                        updatedAt = videos.maxOf { it.updatedAt },
+                        headers = cfg.authHeaders(),
+                        episodes = episodes
                     )
                 )
             } else {
@@ -401,13 +453,29 @@ object TvWebDavScanner {
                             subText = listOf(year, quality).filter { it.isNotBlank() }.joinToString(" · "),
                             posterUrl = poster,
                             playUrl = cfg.buildPlayableUrl(v.fullUrl),
-                            updatedAt = v.updatedAt
+                            updatedAt = v.updatedAt,
+                            headers = cfg.authHeaders()
                         )
                     )
                 }
             }
         }
         return result.sortedByDescending { it.updatedAt }
+    }
+
+    private fun episodeTitle(fileName: String): String {
+        val base = fileName.substringBeforeLast('.')
+        val m = seasonEpRegex.find(base)
+        if (m != null) {
+            val season = m.groupValues.getOrNull(1)?.toIntOrNull()
+            val ep = m.groupValues.getOrNull(2)?.toIntOrNull()
+                ?: m.groupValues.getOrNull(3)?.toIntOrNull()
+                ?: m.groupValues.getOrNull(4)?.toIntOrNull()
+            if (ep != null) {
+                return if (season != null) "第${season}季 第${ep}集" else "第${ep}集"
+            }
+        }
+        return cleanTitle(base).ifBlank { base }
     }
 
     private fun cleanTitle(raw: String): String {

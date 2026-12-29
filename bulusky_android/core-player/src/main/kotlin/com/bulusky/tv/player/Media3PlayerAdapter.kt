@@ -13,6 +13,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -67,7 +68,20 @@ class Media3PlayerAdapter(
     private val platform: Platform,
     private val onPlaybackError: (categoryMessage: String) -> Unit
 ) {
-    private companion object {
+    companion object {
+        /**
+         * 解码类错误判定（单一事实源）：外部容错链据此分流——解码错误只走本适配器
+         * 软解重试，绝不记死线路、不触发换线；同一次错误只处理一次。
+         */
+        fun isDecoderError(error: PlaybackException): Boolean =
+            error.errorCode in listOf(
+                PlaybackException.ERROR_CODE_DECODING_FAILED,
+                PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+            )
+
         const val DEFAULT_USER_AGENT = "BuluskyTV/1.0 (Android)"
         val SENSITIVE_HEADERS = setOf(
             "authorization",
@@ -105,6 +119,9 @@ class Media3PlayerAdapter(
     private var currentChannel: Channel? = null
     private var softwareMode: Boolean = false
     private var softRetryDoneForUrl: String? = null
+    // 起播代次：软解重试的延迟重建只对仍为当前代次的频道生效，
+    // 用户已切台/切线时旧重试不得覆盖新流。
+    private var playGeneration: Long = 0L
     private val decodePrefs by lazy { context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE) }
     private fun channelKey(ch: Channel): String = ch.tvgId?.ifBlank { null } ?: ch.name
     private fun renderersFactory(softPreferred: Boolean): DefaultRenderersFactory {
@@ -151,23 +168,37 @@ class Media3PlayerAdapter(
             .build()
             .also { player ->
                 player.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        // 成功起播后清掉该 URL 的软解重试标记，后续再失败可再次重试。
+                        if (playbackState == Player.STATE_READY &&
+                            softRetryDoneForUrl == currentChannel?.streamUrl
+                        ) {
+                            softRetryDoneForUrl = null
+                        }
+                    }
+
                     override fun onPlayerError(error: PlaybackException) {
-                        val decoderError = error.errorCode in listOf(
-                            PlaybackException.ERROR_CODE_DECODING_FAILED,
-                            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-                            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-                            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
-                        )
+                        val decoderError = isDecoderError(error)
                         val ch = currentChannel
                         if (decoderError && ch != null && !softwareMode && decodeMode() == "smart" && softRetryDoneForUrl != ch.streamUrl) {
                             softRetryDoneForUrl = ch.streamUrl
                             decodePrefs.edit().putBoolean("soft_" + channelKey(ch), true).apply()
                             onPlaybackError("硬解失败，正在切换软解重试")
+                            val generationAtError = playGeneration
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                rebuildPlayer(softPreferred = true)
-                                playChannel(ch)
+                                // 已切到别的频道/线路则放弃旧重试，不覆盖新流。
+                                if (playGeneration == generationAtError &&
+                                    currentChannel?.streamUrl == ch.streamUrl
+                                ) {
+                                    rebuildPlayer(softPreferred = true)
+                                    playChannel(ch)
+                                }
                             }
+                            return
+                        }
+                        if (decoderError) {
+                            // 解码问题不是线路问题：只提示，不让外部记死线路/换线。
+                            onPlaybackError("解码失败，可在设置中切换解码模式后重试")
                             return
                         }
                         val httpStatus = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
@@ -233,7 +264,31 @@ class Media3PlayerAdapter(
     fun decodeMode(): String =
         decodePrefs.getString("pref_decode_mode", "smart") ?: "smart"
 
-    fun playChannel(channel: Channel) {
+    /**
+     * 剥离 URL 内嵌 userinfo 凭据并转 Authorization 头：播放 URL 不带明文账号密码。
+     * 已有 Authorization 头时以已有头为准；解析失败原样返回。
+     */
+    private fun stripUserInfo(channel: Channel): Channel {
+        val uri = runCatching { java.net.URI(channel.streamUrl) }.getOrNull()
+            ?: return channel
+        val userInfo = uri.userInfo ?: return channel
+        if (userInfo.isBlank()) return channel
+        val cleanUrl = runCatching {
+            java.net.URI(uri.scheme, null, uri.host, uri.port, uri.path, uri.query, uri.fragment)
+                .toASCIIString()
+        }.getOrNull() ?: return channel
+        val hasAuth = channel.httpHeaders.keys.any { it.equals("Authorization", true) }
+        val headers = if (hasAuth) channel.httpHeaders else channel.httpHeaders + (
+            "Authorization" to "Basic " + android.util.Base64.encodeToString(
+                userInfo.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
+            )
+            )
+        return channel.copy(streamUrl = cleanUrl, httpHeaders = headers)
+    }
+
+    fun playChannel(rawChannel: Channel) {
+        val channel = stripUserInfo(rawChannel)
+        playGeneration++
         currentChannel = channel
         val wantSoft = when (decodeMode()) {
             "software" -> true
@@ -251,13 +306,17 @@ class Media3PlayerAdapter(
         val remainingHeaders = nonSensitiveHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
 
         val client = buildChannelHttpClient(channel.streamUrl, channel.httpHeaders)
-        val dataSourceFactory = OkHttpDataSource.Factory(client)
+        val httpFactory = OkHttpDataSource.Factory(client)
             .setUserAgent(userAgent)
             .apply {
                 if (remainingHeaders.isNotEmpty()) {
                     setDefaultRequestProperties(remainingHeaders)
                 }
             }
+        // DefaultDataSource 按 scheme 分流：http/https 走上面的 OkHttp（带 headers），
+        // content://（本地 SAF）走 ContentDataSource、file:// 走 FileDataSource，
+        // 本地挂载条目因此能真播，不再把 content:// 塞给只支持 http 的 OkHttp。
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
         val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
             .createMediaSource(MediaItem.fromUri(channel.streamUrl))

@@ -77,9 +77,12 @@ data class TvMediaItem(
 fun TvMediaLibraryScreen(
     onPlayVideo: (playUrl: String, title: String, headers: Map<String, String>) -> Unit,
     onBack: () -> Unit = {},
-    initialShowMountManager: Boolean = false
+    initialShowMountManager: Boolean = false,
+    // 安全会话已解锁才显示受保护影视条目；未解锁一律隔离（与直播同一口径）。
+    securityUnlocked: Boolean = false,
+    // 主屏返回键分层信号：递增一次只关一层覆盖层，无覆盖层才退出影视库。
+    backRequestTick: Int = 0
 ) {
-    BackHandler { onBack() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -91,6 +94,21 @@ fun TvMediaLibraryScreen(
     var editingMount by remember { mutableStateOf<TvMount?>(null) }
     var episodeItem by remember { mutableStateOf<TvMediaItem?>(null) }
 
+    // 返回分层：表单 > 选集 > 挂载管理 > 退出影视库，逐级关闭不被吞、不跳级。
+    fun handleLibraryBack() {
+        when {
+            editingMount != null -> editingMount = null
+            episodeItem != null -> episodeItem = null
+            showMountManager -> showMountManager = false
+            else -> onBack()
+        }
+    }
+    BackHandler { handleLibraryBack() }
+    val initialBackTick = remember { backRequestTick }
+    LaunchedEffect(backRequestTick) {
+        if (backRequestTick > initialBackTick) handleLibraryBack()
+    }
+
     var selCat by remember { mutableStateOf("全部") }
     var selSort by remember { mutableStateOf("最新更新") }
     var selGenre by remember { mutableStateOf("全部") }
@@ -100,8 +118,8 @@ fun TvMediaLibraryScreen(
     // 凭据只走 TvMountStore 加密存储；旧版单 WebDAV prefs 的明文密码键在迁移/保存后清除，
     // 不再把明文写回旧 prefs（旧 prefs 仅保留非凭据字段供回退识别）。
     fun clearLegacyPlaintextCredentials() {
-        context.getSharedPreferences("bulusky_tv_webdav_prefs", android.content.Context.MODE_PRIVATE)
-            .edit().remove("password").remove("password_backup").apply()
+        // 旧单 WebDAV 配置全部键清除（地址/账号/密码/备份/加密副本），防删光复活。
+        TvWebDavScanner.clearLegacyConfig(context)
     }
 
     fun persistMounts(next: List<TvMount>) {
@@ -198,8 +216,13 @@ fun TvMediaLibraryScreen(
         }
     }
 
-    val filtered = remember(items, selCat, selSort, selGenre, selRegion, selYear) {
-        val base = items.filter { item ->
+    val filtered = remember(items, selCat, selSort, selGenre, selRegion, selYear, securityUnlocked) {
+        val visible = if (securityUnlocked) items else items.filter { item ->
+            !TvPinLockManager.isTitleProtected(
+                context, item.title, item.category, item.genre, item.subText
+            )
+        }
+        val base = visible.filter { item ->
             val matchCat = selCat == "全部" || item.category == selCat
             val matchGenre = selGenre == "全部" || item.genre == selGenre
             val matchRegion = selRegion == "全部" || item.region == selRegion
@@ -223,9 +246,13 @@ fun TvMediaLibraryScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            // 半透明连续渐变叠主屏整屏背景，卡片/胶囊走玻璃面，无分块分割线。
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0xFF1F222E), Color(0xFF12141B))
+                    colors = listOf(
+                        Color(0xFF1F222E).copy(alpha = 0.72f),
+                        Color(0xFF12141B).copy(alpha = 0.88f)
+                    )
                 )
             )
     ) {
@@ -260,7 +287,7 @@ fun TvMediaLibraryScreen(
                     TvActionCapsule(label = if (isScanning) "扫描中..." else "刷新扫描") {
                         if (!isScanning) triggerScan()
                     }
-                    TvActionCapsule(label = "返回") { onBack() }
+                    TvActionCapsule(label = "返回") { handleLibraryBack() }
                     TvActionCapsule(label = "挂载管理（${mounts.size}）") {
                         showMountManager = true
                     }
@@ -461,12 +488,13 @@ private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
     var isFocused by remember { mutableStateOf(false) }
     var posterBitmap by remember(item.posterUrl) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(item.posterUrl) {
-        if (item.posterUrl.isNotBlank()) {
-            posterBitmap = TvWebDavScanner.loadPosterBitmap(
+    // 海报带条目真实 headers（WebDAV Basic / Emby Authorization）加载，需登录的库不再空白。
+    LaunchedEffect(item.posterUrl, item.headers) {
+        posterBitmap = if (item.posterUrl.isNotBlank()) {
+            TvWebDavScanner.loadPosterBitmap(
                 context, item.posterUrl, TvWebDavConfig(), item.headers
             )
-        }
+        } else null
     }
 
     Column(
@@ -478,11 +506,10 @@ private fun TvPosterCard(item: TvMediaItem, onClick: () -> Unit) {
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF232838))
+                .tvGlassSurface(LocalTvGlassSpec.current, 10, Color(0xFF232838))
                 .border(
-                    width = if (isFocused) 2.5.dp else 1.dp,
-                    color = if (isFocused) Color.White else Color(0x22FFFFFF),
+                    width = if (isFocused) 2.5.dp else 0.dp,
+                    color = if (isFocused) Color.White else Color.Transparent,
                     shape = RoundedCornerShape(10.dp)
                 )
         ) {
@@ -555,9 +582,17 @@ private fun TvActionCapsule(
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(if (focused) Color.White else Color(0x26FFFFFF))
-            .border(1.5.dp, if (focused) Color.White else Color(0x33FFFFFF), RoundedCornerShape(18.dp))
+            .then(
+                if (focused) Modifier.clip(RoundedCornerShape(18.dp)).background(Color.White)
+                else Modifier.tvGlassSurface(
+                    LocalTvGlassSpec.current, 18, Color(0xFF232838).copy(alpha = 0.86f)
+                )
+            )
+            .border(
+                if (focused) 1.5.dp else 0.dp,
+                if (focused) Color.White else Color.Transparent,
+                RoundedCornerShape(18.dp)
+            )
             .onFocusChanged { focused = it.isFocused }
             .clickable { onClick() }
             .padding(horizontal = 16.dp, vertical = 7.dp)
@@ -604,12 +639,16 @@ private fun TvFilterPillRow(
                 var isFocused by remember { mutableStateOf(false) }
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(
+                        .then(
                             when {
-                                isSel -> Color.White
-                                isFocused -> Color(0x44FFFFFF)
-                                else -> Color.Transparent
+                                isSel -> Modifier.clip(RoundedCornerShape(18.dp))
+                                    .background(Color.White)
+                                isFocused -> Modifier.clip(RoundedCornerShape(18.dp))
+                                    .background(Color(0x44FFFFFF))
+                                else -> Modifier.tvGlassSurface(
+                                    LocalTvGlassSpec.current, 18,
+                                    Color(0xFF232838).copy(alpha = 0.72f)
+                                )
                             }
                         )
                         .border(
@@ -652,9 +691,7 @@ private fun TvMountManagerOverlay(
         Column(
             modifier = Modifier
                 .width(720.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xFF1E2230))
-                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(18.dp))
+                .tvGlassSurface(LocalTvGlassSpec.current, 18, Color(0xFF1E2230).copy(alpha = 0.96f))
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -731,9 +768,7 @@ private fun TvEpisodeOverlay(
         Column(
             modifier = Modifier
                 .width(560.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xFF1E2230))
-                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(18.dp))
+                .tvGlassSurface(LocalTvGlassSpec.current, 18, Color(0xFF1E2230).copy(alpha = 0.96f))
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -831,9 +866,7 @@ private fun TvMountFormOverlay(
         Column(
             modifier = Modifier
                 .width(560.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xFF1E2230))
-                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(18.dp))
+                .tvGlassSurface(LocalTvGlassSpec.current, 18, Color(0xFF1E2230).copy(alpha = 0.96f))
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {

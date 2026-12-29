@@ -488,7 +488,7 @@ fun SyncConfirmDialog(
                 Text("· 影视挂载 ${counts.mounts} 个（含账号密码，加密传输）", color = glass.textPrimary, fontSize = 14.sp)
                 Text("· 观看记录 ${counts.history} 条", color = glass.textPrimary, fontSize = 14.sp)
                 Text("· 收藏 ${counts.favorites} 个", color = glass.textPrimary, fontSize = 14.sp)
-                Text("· 设置 ${counts.settings} 项（外观与受保护分组）", color = glass.textPrimary, fontSize = 14.sp)
+                Text("· 设置 ${counts.settings} 项（自动更新/合并/解码/玻璃/EPG 等）", color = glass.textPrimary, fontSize = 14.sp)
                 Spacer(Modifier.height(2.dp))
                 Text(
                     "首次配对需在此确认；确认后该设备记为可信设备，后续可在设置中一键再次同步。",

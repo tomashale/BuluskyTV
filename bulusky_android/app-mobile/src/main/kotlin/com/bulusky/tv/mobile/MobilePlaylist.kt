@@ -75,13 +75,20 @@ object MobilePlaylist {
      * TXT（#genre# 分组、多线路 # 分隔）、JSON（频道 + lives 引用再拉一层）。
      * 返回频道与需要跟进拉取的 JSON 引用列表 (名称, 地址, UA)。
      */
-    fun parseContent(raw: String, sourceId: String): Pair<List<MobileChannel>, List<Triple<String, String, String>>> {
+    /** 一份订阅解析结果：频道 + JSON 引用 + 订阅声明的 EPG 地址（不再丢弃）。 */
+    data class ParsedContent(
+        val channels: List<MobileChannel>,
+        val refs: List<Triple<String, String, String>>,
+        val epgUrls: List<String> = emptyList()
+    )
+
+    fun parseContent(raw: String, sourceId: String): ParsedContent {
         val text = raw.trimStart('\uFEFF')
         val head = text.take(512).trimStart()
         return when {
             head.startsWith("{") || head.startsWith("[") -> {
                 val result = runCatching { JsonLiveParser.parse(text) }.getOrNull()
-                    ?: return emptyList<MobileChannel>() to emptyList()
+                    ?: return ParsedContent(emptyList(), emptyList())
                 val channels = result.channels.mapIndexed { idx, ch ->
                     MobileChannel(
                         id = "${sourceId}_json_$idx",
@@ -94,10 +101,13 @@ object MobilePlaylist {
                     )
                 }
                 val refs = result.playlists.map { Triple(it.name, it.url, it.userAgent) }
-                channels to refs
+                // JSON 频道/引用自带的 epg/epg_url 保留，供 EPG 拉取
+                val epgUrls = (result.channels.map { it.epgUrl } + result.playlists.map { it.epgUrl })
+                    .map { it.trim() }.filter { it.startsWith("http", true) }.distinct()
+                ParsedContent(channels, refs, epgUrls)
             }
             text.contains("#EXTINF", ignoreCase = true) || head.startsWith("#EXTM3U", ignoreCase = true) -> {
-                val (parsed, _) = M3uSubscriptionParser.parse(text, sourceId)
+                val (parsed, report) = M3uSubscriptionParser.parse(text, sourceId)
                 // core 解析器不处理 #EXTHTTP，补一遍：按出现顺序把请求头挂到下一条频道
                 val extHttp = extractExtHttpHeaders(text)
                 val channels = parsed.mapIndexed { idx, ch ->
@@ -113,7 +123,9 @@ object MobilePlaylist {
                         sourceId = sourceId
                     )
                 }
-                channels to emptyList()
+                // #EXTM3U x-tvg-url/url-tvg 声明的 EPG 地址保留（此前丢弃）
+                ParsedContent(channels, emptyList(),
+                    listOfNotNull(report.epgUrl?.trim()?.takeIf { it.startsWith("http", true) }))
             }
             else -> {
                 val channels = TxtLiveParser.parse(text).mapIndexed { idx, ch ->
@@ -125,7 +137,7 @@ object MobilePlaylist {
                         sourceId = sourceId
                     )
                 }
-                channels to emptyList()
+                ParsedContent(channels, emptyList())
             }
         }
     }
@@ -156,24 +168,29 @@ object MobilePlaylist {
         return out
     }
 
+    data class SubscriptionLoad(val channels: List<MobileChannel>, val epgUrls: List<String>)
+
     /** 拉取一个订阅（含 JSON 引用一层跟进），失败抛异常由调用方保留旧列表。 */
-    fun loadSubscription(sub: MobileSubscription): List<MobileChannel> {
+    fun loadSubscription(sub: MobileSubscription): SubscriptionLoad {
         val url = normalizeXtreamUrl(sub.url)
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
             // 直接粘贴的列表文本
-            return parseContent(url, sub.id).first
+            val parsed = parseContent(url, sub.id)
+            return SubscriptionLoad(parsed.channels, parsed.epgUrls)
         }
         val body = fetchText(url)
-        val (channels, refs) = parseContent(body, sub.id)
-        if (refs.isEmpty()) return channels
-        val all = channels.toMutableList()
-        for ((_, refUrl, refUa) in refs) {
+        val parsed = parseContent(body, sub.id)
+        val all = parsed.channels.toMutableList()
+        val epgUrls = parsed.epgUrls.toMutableList()
+        for ((_, refUrl, refUa) in parsed.refs) {
             runCatching {
                 val refBody = fetchText(normalizeXtreamUrl(refUrl), refUa)
-                all.addAll(parseContent(refBody, sub.id).first)
+                val refParsed = parseContent(refBody, sub.id)
+                all.addAll(refParsed.channels)
+                epgUrls.addAll(refParsed.epgUrls)
             }
         }
-        return all
+        return SubscriptionLoad(all, epgUrls.distinct())
     }
 
     private fun normalizeName(name: String): String =
@@ -196,6 +213,7 @@ object MobilePlaylist {
             MergedChannel(
                 key = key,
                 name = first.name,
+                tvgId = usable.firstOrNull { it.tvgId.isNotBlank() }?.tvgId.orEmpty(),
                 group = first.group,
                 logoUrl = usable.firstOrNull { it.logoUrl.isNotBlank() }?.logoUrl.orEmpty(),
                 routes = usable

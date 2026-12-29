@@ -1,0 +1,363 @@
+package com.bulusky.tv.mobile
+
+import android.app.Activity
+import android.content.Context
+import android.media.AudioManager
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import com.bulusky.tv.player.Media3PlayerAdapter
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+
+private fun formatMs(ms: Long): String {
+    if (ms <= 0L) return "00:00"
+    val totalSec = ms / 1000
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
+private data class TrackOption(
+    val label: String,
+    val selected: Boolean,
+    val groupIndex: Int,
+    val trackIndex: Int
+)
+
+/**
+ * 播放器控件层（覆盖在 PlayerView 上）：进度拖动、倍速、音轨/字幕轨真列表选择、
+ * 手势（横滑进度、左半屏上下亮度、右半屏上下音量）、缓冲指示。
+ * 直播不可回看时不显示无意义进度拖动，只显示直播标识；可回看（seekable）才给进度条。
+ */
+@Composable
+fun PlayerControlsOverlay(
+    adapter: Media3PlayerAdapter,
+    isLiveHint: Boolean,
+    modifier: Modifier = Modifier,
+    onFullscreen: (() -> Unit)? = null,
+    onNotice: (String) -> Unit = {}
+) {
+    val context = LocalContext.current
+    var controlsVisible by remember { mutableStateOf(true) }
+    var lastTapAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
+    var bufferedMs by remember { mutableLongStateOf(0L) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var buffering by remember { mutableStateOf(false) }
+    var seekable by remember { mutableStateOf(false) }
+    var isLive by remember { mutableStateOf(isLiveHint) }
+    var speed by remember { mutableFloatStateOf(1f) }
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember { mutableFloatStateOf(0f) }
+    var gestureText by remember { mutableStateOf<String?>(null) }
+    var showSpeed by remember { mutableStateOf(false) }
+    var trackDialogType by remember { mutableIntStateOf(-1) } // C.TRACK_TYPE_*，-1 不显示
+    var viewWidth by remember { mutableIntStateOf(1) }
+    var viewHeight by remember { mutableIntStateOf(1) }
+
+    fun player(): Player? = runCatching { adapter.getOrCreatePlayer() }.getOrNull()
+
+    LaunchedEffect(adapter) {
+        while (true) {
+            val exo = player()
+            if (exo != null) {
+                if (!scrubbing) positionMs = exo.currentPosition.coerceAtLeast(0L)
+                durationMs = exo.duration.takeIf { it > 0L } ?: 0L
+                bufferedMs = exo.bufferedPosition.coerceAtLeast(0L)
+                isPlaying = exo.isPlaying
+                buffering = exo.playbackState == Player.STATE_BUFFERING
+                seekable = exo.isCurrentMediaItemSeekable && durationMs > 0L
+                isLive = isLiveHint || exo.isCurrentMediaItemLive
+                speed = exo.playbackParameters.speed
+            }
+            delay(500L)
+        }
+    }
+    LaunchedEffect(controlsVisible, lastTapAt, isPlaying) {
+        if (controlsVisible && isPlaying) {
+            delay(4500L)
+            controlsVisible = false
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onSizeChanged { viewWidth = it.width.coerceAtLeast(1); viewHeight = it.height.coerceAtLeast(1) }
+            .clickable {
+                controlsVisible = !controlsVisible
+                lastTapAt = System.currentTimeMillis()
+            }
+            .pointerInput(isLive, seekable, durationMs, viewWidth, viewHeight) {
+                var totalX = 0f
+                var totalY = 0f
+                var startX = 0f
+                var startPosition = 0L
+                var startBrightness = -1f
+                var startVolume = -1
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        totalX = 0f; totalY = 0f; startX = offset.x
+                        startPosition = player()?.currentPosition ?: 0L
+                        val activity = context as? Activity
+                        startBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
+                        if (startBrightness < 0f) startBrightness = 0.5f
+                        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                        startVolume = audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+                        controlsVisible = true
+                        lastTapAt = System.currentTimeMillis()
+                    },
+                    onDragEnd = {
+                        // 横滑结束才真正 seek（点播/可回看）
+                        if (abs(totalX) > abs(totalY) && seekable && durationMs > 0L) {
+                            val deltaMs = (totalX / viewWidth * durationMs).toLong()
+                            val target = (startPosition + deltaMs).coerceIn(0L, durationMs)
+                            player()?.seekTo(target)
+                            positionMs = target
+                        }
+                        gestureText = null
+                    },
+                    onDragCancel = { gestureText = null }
+                ) { change, dragAmount ->
+                    change.consume()
+                    totalX += dragAmount.x
+                    totalY += dragAmount.y
+                    if (abs(totalX) > abs(totalY)) {
+                        // 左右滑动：进度（直播不可回看时诚实提示）
+                        if (seekable && durationMs > 0L) {
+                            val deltaMs = (totalX / viewWidth * durationMs).toLong()
+                            val target = (startPosition + deltaMs).coerceIn(0L, durationMs)
+                            gestureText = "${formatMs(target)} / ${formatMs(durationMs)}"
+                        } else if (isLive) {
+                            gestureText = "直播不可回看"
+                        }
+                    } else {
+                        // 上下滑动：左半屏亮度、右半屏音量
+                        val fraction = -totalY / viewHeight
+                        if (startX < viewWidth / 2f) {
+                            val activity = context as? Activity
+                            val target = (startBrightness + fraction).coerceIn(0.05f, 1f)
+                            activity?.window?.let { window ->
+                                window.attributes = window.attributes.apply { screenBrightness = target }
+                            }
+                            gestureText = "亮度 ${(target * 100).toInt()}%"
+                        } else {
+                            val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                            if (audio != null && startVolume >= 0) {
+                                val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                val target = (startVolume + (fraction * maxVol).toInt()).coerceIn(0, maxVol)
+                                audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                                gestureText = "音量 ${if (maxVol > 0) target * 100 / maxVol else 0}%"
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
+        if (buffering) {
+            CircularProgressIndicator(
+                color = Color.White,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+        gestureText?.let { text ->
+            Text(
+                text, color = Color.White, fontSize = 15.sp,
+                modifier = Modifier.align(Alignment.Center)
+                    .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            )
+        }
+        if (controlsVisible) {
+            Column(
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .background(Color(0x80000000))
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                if (seekable) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(formatMs(positionMs), color = Color.White, fontSize = 12.sp)
+                        Slider(
+                            value = if (scrubbing) scrubValue
+                            else if (durationMs > 0L) positionMs.toFloat() / durationMs else 0f,
+                            onValueChange = { scrubbing = true; scrubValue = it },
+                            onValueChangeFinished = {
+                                val target = (scrubValue * durationMs).toLong()
+                                player()?.seekTo(target)
+                                positionMs = target
+                                scrubbing = false
+                                lastTapAt = System.currentTimeMillis()
+                            },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                        )
+                        Text(formatMs(durationMs), color = Color.White, fontSize = 12.sp)
+                    }
+                } else if (isLive) {
+                    Text(
+                        "直播" + if (buffering) " · 缓冲中…" else "",
+                        color = Color(0xFFFF8A80), fontSize = 12.sp
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    TextButton(onClick = {
+                        val exo = player()
+                        if (exo?.isPlaying == true) exo.pause() else exo?.play()
+                        lastTapAt = System.currentTimeMillis()
+                    }) { Text(if (isPlaying) "暂停" else "播放", color = Color.White) }
+                    TextButton(onClick = { showSpeed = true }) {
+                        Text("倍速 ${speed}x", color = Color.White)
+                    }
+                    TextButton(onClick = { trackDialogType = C.TRACK_TYPE_AUDIO }) {
+                        Text("音轨", color = Color.White)
+                    }
+                    TextButton(onClick = { trackDialogType = C.TRACK_TYPE_TEXT }) {
+                        Text("字幕", color = Color.White)
+                    }
+                    Box(Modifier.weight(1f))
+                    if (bufferedMs > positionMs && seekable) {
+                        Text("已缓冲 ${formatMs(bufferedMs)}", color = Color(0xFFB0BEC5), fontSize = 11.sp)
+                    }
+                    if (onFullscreen != null) {
+                        TextButton(onClick = onFullscreen) { Text("全屏", color = Color.White) }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSpeed) {
+        AlertDialog(
+            onDismissRequest = { showSpeed = false },
+            title = { Text("播放倍速") },
+            text = {
+                Column {
+                    listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { option ->
+                        TextButton(onClick = {
+                            player()?.setPlaybackSpeed(option)
+                            speed = option
+                            showSpeed = false
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                "${option}x" + if (option == speed) "（当前）" else "",
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSpeed = false }) { Text("关闭") } }
+        )
+    }
+
+    if (trackDialogType >= 0) {
+        val type = trackDialogType
+        val exo = player()
+        val options = mutableListOf<TrackOption>()
+        exo?.currentTracks?.groups?.forEachIndexed { groupIndex, group ->
+            if (group.type == type) {
+                for (i in 0 until group.length) {
+                    val format = group.getTrackFormat(i)
+                    val label = listOfNotNull(
+                        format.label?.takeIf { it.isNotBlank() },
+                        format.language?.takeIf { it.isNotBlank() },
+                        format.codecs?.takeIf { it.isNotBlank() },
+                        if (format.channelCount > 0) "${format.channelCount} 声道" else null
+                    ).joinToString(" · ").ifBlank { "轨道 ${options.size + 1}" }
+                    options.add(TrackOption(label, group.isTrackSelected(i), groupIndex, i))
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { trackDialogType = -1 },
+            title = { Text(if (type == C.TRACK_TYPE_AUDIO) "选择音轨" else "选择字幕") },
+            text = {
+                if (options.isEmpty()) {
+                    Text(if (type == C.TRACK_TYPE_AUDIO) "当前内容无可选音轨" else "当前内容无字幕轨")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                        if (type == C.TRACK_TYPE_TEXT) {
+                            item {
+                                TextButton(onClick = {
+                                    exo?.let { p ->
+                                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                            .build()
+                                    }
+                                    trackDialogType = -1
+                                    onNotice("字幕已关闭")
+                                }, modifier = Modifier.fillMaxWidth()) { Text("关闭字幕") }
+                            }
+                        }
+                        items(options) { option ->
+                            TextButton(onClick = {
+                                val p = exo
+                                val group = p?.currentTracks?.groups?.getOrNull(option.groupIndex)
+                                if (p != null && group != null) {
+                                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                                        .setTrackTypeDisabled(type, false)
+                                        .setOverrideForType(
+                                            TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex)
+                                        )
+                                        .build()
+                                }
+                                trackDialogType = -1
+                            }, modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    option.label + if (option.selected) "（当前）" else "",
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { trackDialogType = -1 }) { Text("关闭") } }
+        )
+    }
+}

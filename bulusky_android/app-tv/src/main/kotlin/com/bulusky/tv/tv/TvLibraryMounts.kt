@@ -103,21 +103,40 @@ object TvCrypto {
 
 /**
  * 多挂载存储：JSON 存 SharedPreferences，密码/令牌加密落盘，保存前备份上一版。
- * 首次加载若无多挂载记录但有旧版单 WebDAV 配置，自动迁移为一条挂载（旧配置不删除）。
+ * 旧版单 WebDAV 配置只迁移一次（迁移标记落盘）：迁移后清除旧 prefs 全部
+ * 地址/账号/密码键；挂载记录键已存在（含删光后的空数组）时绝不再迁移，
+ * 删除最后一挂载不会复活。记录损坏时尝试备份，备份也坏则返回空且不覆盖原数据。
  */
 object TvMountStore {
     private const val PREF_NAME = "bulusky_tv_mounts"
     private const val KEY_JSON = "mounts_json"
     private const val KEY_BACKUP = "mounts_json_backup"
+    private const val KEY_MIGRATION_DONE = "legacy_webdav_migration_done_v1"
 
     @Synchronized
     fun load(context: Context): List<TvMount> {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val raw = sp.getString(KEY_JSON, null)
-        val parsed = if (!raw.isNullOrBlank()) parse(raw) else emptyList()
-        if (parsed.isNotEmpty()) return parsed
-        // 迁移旧版单 WebDAV 配置（不覆盖、不删除旧记录）
+        if (sp.contains(KEY_JSON)) {
+            // 已有挂载记录（含空数组=用户删光）：只做旧凭据清理，永不迁移复活。
+            if (!sp.getBoolean(KEY_MIGRATION_DONE, false)) {
+                sp.edit().putBoolean(KEY_MIGRATION_DONE, true).apply()
+                TvWebDavScanner.clearLegacyConfig(context)
+            }
+            val raw = sp.getString(KEY_JSON, null)
+            if (raw.isNullOrBlank()) return emptyList()
+            val parsed = parse(raw)
+            if (parsed.isNotEmpty() || raw.trim() == "[]") return parsed
+            // 主记录损坏：尝试备份；备份也不可用则返回空且不覆盖、不迁移。
+            val backup = sp.getString(KEY_BACKUP, null)
+            return if (!backup.isNullOrBlank()) parse(backup) else emptyList()
+        }
+        if (sp.getBoolean(KEY_MIGRATION_DONE, false)) {
+            TvWebDavScanner.clearLegacyConfig(context)
+            return emptyList()
+        }
+        // 首次且无挂载记录：迁移旧版单 WebDAV 配置一次，随后清旧键并落标记。
         val legacy = TvWebDavScanner.loadConfig(context)
+        sp.edit().putBoolean(KEY_MIGRATION_DONE, true).apply()
         if (legacy.serverUrl.isNotBlank()) {
             val migrated = listOf(
                 TvMount(
@@ -129,8 +148,10 @@ object TvMountStore {
                 )
             )
             save(context, migrated)
+            TvWebDavScanner.clearLegacyConfig(context)
             return migrated
         }
+        TvWebDavScanner.clearLegacyConfig(context)
         return emptyList()
     }
 
@@ -155,7 +176,11 @@ object TvMountStore {
         }
         val editor = sp.edit()
         sp.getString(KEY_JSON, null)?.let { editor.putString(KEY_BACKUP, it) }
-        editor.putString(KEY_JSON, arr.toString()).apply()
+        editor.putString(KEY_JSON, arr.toString())
+            .putBoolean(KEY_MIGRATION_DONE, true)
+            .apply()
+        // 保存（含删光）后清旧单 WebDAV 配置全部键，杜绝删光后迁移复活。
+        TvWebDavScanner.clearLegacyConfig(context)
     }
 
     /**

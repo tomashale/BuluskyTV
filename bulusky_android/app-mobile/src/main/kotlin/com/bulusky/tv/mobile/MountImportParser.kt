@@ -305,7 +305,8 @@ object MountImportParser {
 /**
  * Bulusky 全量同步推送（手机 -> 其他端）：确认后加密推送
  * 直播订阅 + 挂载（含解密后密码，仅加密传输）+ 观看记录 + 收藏 + 设置。
- * 协议：POST {base}/sync，body {v:1, deviceId, deviceName, confirm:true, payloadEnc}，
+ * 协议：POST {base}/sync，body {v:1, deviceId, deviceName, confirm, payloadEnc}，
+ * 首次配对 confirm=true（对方确认）；已可信设备 confirm=false 免确认自动同步。
  * payloadEnc = Base64(IV(12) || AES-256-GCM(明文JSON))，
  * 密钥 = SHA-256(pairingCode + token)，QR 无 pairingCode 时 pairingCode 取 token。
  */
@@ -321,19 +322,19 @@ object BuluskySyncClient {
         mounts = store.mountCount(),
         history = store.history.size,
         favorites = store.favoriteKeys.size + store.likedLibraryIds.size,
-        settings = 4 // 玻璃模式/强度、受保护开关、受保护分组
+        settings = 12 // 自动更新/间隔/合并/死链/自动换线/解码/玻璃/EPG/受保护等白名单项
     )
 
     /** 明文载荷从 MobileStore 真实数据组装；密码哈希不外发。 */
     fun buildPayload(store: MobileStore): JSONObject {
         val mounts = JSONArray()
-        store.allWebDavMounts().forEach { m ->
+        store.allWebDavMounts(includeDisabled = true).forEach { m ->
             mounts.put(JSONObject()
                 .put("type", "WebDAV").put("name", m.name)
                 .put("serverUrl", m.serverUrl).put("path", m.path)
                 .put("username", m.username).put("password", m.password))
         }
-        store.allMediaServers().forEach { m ->
+        store.allMediaServers(includeDisabled = true).forEach { m ->
             mounts.put(JSONObject()
                 .put("type", m.type).put("name", m.name)
                 .put("serverUrl", m.serverUrl)
@@ -349,17 +350,27 @@ object BuluskySyncClient {
             .put("history", JSONArray().apply {
                 store.history.forEach { h ->
                     put(JSONObject().put("title", h.title).put("url", h.url).put("kind", h.kind)
-                        .put("ts", h.ts).put("posterUrl", h.posterUrl).put("refId", h.refId))
+                        .put("ts", h.ts).put("posterUrl", h.posterUrl).put("refId", h.refId)
+                        .put("positionMs", h.positionMs).put("durationMs", h.durationMs))
                 }
             })
             .put("favorites", JSONObject()
                 .put("live", JSONArray(store.favoriteKeys.toList()))
                 .put("library", JSONArray(store.likedLibraryIds.toList())))
+            // 设置白名单与 TV 接收端对齐（键名/取值格式按 TV applySyncPayload）；
+            // 绝不外发 AI Key、密码哈希、媒体服务器 token/userId
             .put("settings", JSONObject()
-                .put("glassMode", store.glassMode.name)
-                .put("glassStrength", store.glassStrength.toDouble())
+                .put("glassMode", store.glassMode.name.lowercase())
+                .put("glassStrength", (store.glassStrength * 100).toInt())
                 .put("protectedEnabled", store.protectedEnabled)
-                .put("protectedGroups", JSONArray(store.protectedGroups.toList())))
+                .put("protectedGroups", JSONArray(store.protectedGroups.toList()))
+                .put("subAutoUpdate", store.subAutoUpdate)
+                .put("subIntervalHours", store.subIntervalHours)
+                .put("mergeChannels", store.mergeChannels)
+                .put("deadRoutePrune", store.deadRoutePrune)
+                .put("autoFailover", store.autoFailover)
+                .put("decodeMode", store.decodeMode)
+                .put("epgUrl", store.epgUrl))
     }
 
     fun encryptPayload(plainJson: String, pairingCode: String, token: String): String {
@@ -373,8 +384,12 @@ object BuluskySyncClient {
         return Base64.encodeToString(iv + body, Base64.NO_WRAP)
     }
 
-    /** 真推送；返回 (是否成功, 可展示说明)。 */
-    suspend fun push(store: MobileStore, target: BuluskySyncTarget): Pair<Boolean, String> =
+    /** 真推送；confirm=false 仅用于已可信设备免确认自动同步。返回 (是否成功, 说明)。 */
+    suspend fun push(
+        store: MobileStore,
+        target: BuluskySyncTarget,
+        confirm: Boolean = true
+    ): Pair<Boolean, String> =
         withContext(Dispatchers.IO) {
             val base = target.baseUrl.trimEnd('/')
             val endpoint = if (base.endsWith("/sync")) base else "$base/sync"
@@ -385,7 +400,7 @@ object BuluskySyncClient {
                 .put("v", 1)
                 .put("deviceId", store.deviceId)
                 .put("deviceName", Build.MODEL ?: "Android 手机")
-                .put("confirm", true)
+                .put("confirm", confirm)
                 .put("payloadEnc", payloadEnc)
             var conn: HttpURLConnection? = null
             try {

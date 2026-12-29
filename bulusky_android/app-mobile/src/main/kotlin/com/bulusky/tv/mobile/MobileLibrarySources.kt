@@ -112,7 +112,40 @@ object MobileWebDavScanner {
     }
 
     private data class RawFile(val name: String, val fullUrl: String, val isDir: Boolean)
-    private data class NfoInfo(val title: String = "", val year: String = "", val rating: String = "", val plot: String = "", val thumb: String = "")
+    private data class NfoInfo(
+        val title: String = "", val year: String = "", val rating: String = "",
+        val plot: String = "", val thumb: String = "",
+        val genres: List<String> = emptyList(), val region: String = "",
+        val mediaType: String = ""
+    )
+
+    /** 从路径分段真实派生媒体类型（动漫/综艺/演唱会/纪录片等目录名），派生不出返回空。 */
+    private fun mediaTypeFromPath(segments: List<String>, fallback: String): String {
+        val joined = segments.joinToString("/").lowercase()
+        return when {
+            listOf("动漫", "动画", "anime", "番剧").any { joined.contains(it) } -> "动漫"
+            listOf("综艺", "variety").any { joined.contains(it) } -> "综艺"
+            listOf("演唱会", "concert", "live演出").any { joined.contains(it) } -> "演唱会"
+            listOf("纪录片", "纪录", "documentary").any { joined.contains(it) } -> "纪录片"
+            listOf("电视剧", "剧集", "连续剧").any { joined.contains(it) } -> "电视剧"
+            listOf("电影", "movie", "film").any { joined.contains(it) } -> "电影"
+            else -> fallback
+        }
+    }
+
+    private fun regionFromPath(segments: List<String>): String {
+        val keywords = listOf("国产", "内地", "港台", "香港", "台湾", "欧美", "美国", "英国", "日韩", "日本", "韩国", "泰国", "印度")
+        return segments.firstNotNullOfOrNull { seg -> keywords.firstOrNull { seg.contains(it) } }.orEmpty()
+    }
+
+    /** 季数：选集名 Sxx 的最大季号；剧集无季号标记时为 1 季（真实集数另在 subText）。 */
+    private fun seasonCountOf(names: List<String>): Int {
+        val seasons = names.mapNotNull {
+            Regex("S(\\d{1,2})E\\d{1,3}", RegexOption.IGNORE_CASE).find(it)
+                ?.groupValues?.getOrNull(1)?.toIntOrNull()
+        }
+        return seasons.maxOrNull() ?: 1
+    }
 
     suspend fun scan(mount: WebDavMount, maxDepth: Int = 6, maxVideos: Int = 5000): Pair<List<LibraryEntry>, String?> =
         withContext(Dispatchers.IO) {
@@ -195,7 +228,7 @@ object MobileWebDavScanner {
                     val poster = folderPosters[dirUrl] ?: nfo.thumb
                     result.add(
                         LibraryEntry(
-                            id = "webdav:$dirUrl",
+                            id = "${mount.mountKey()}:webdav:$dirUrl",
                             title = nfo.title.ifBlank { cleanTitle(folderTitle) },
                             playUrl = videos.first().fullUrl,
                             posterUrl = poster,
@@ -207,7 +240,13 @@ object MobileWebDavScanner {
                             sourceLabel = "WebDAV",
                             headers = auth,
                             episodes = videos.map { LibraryEpisode(cleanTitle(it.name.substringBeforeLast('.')), it.fullUrl, auth) },
-                            updatedAt = System.currentTimeMillis()
+                            updatedAt = System.currentTimeMillis(),
+                            mediaType = nfo.mediaType.ifBlank {
+                                mediaTypeFromPath(segs, "电视剧")
+                            },
+                            genres = nfo.genres,
+                            region = nfo.region.ifBlank { regionFromPath(segs) },
+                            seasonCount = seasonCountOf(videos.map { it.name })
                         )
                     )
                 } else {
@@ -217,7 +256,7 @@ object MobileWebDavScanner {
                         val poster = sameNamePosters[baseName.lowercase()] ?: folderPosters[dirUrl] ?: nfo.thumb
                         result.add(
                             LibraryEntry(
-                                id = "webdav:${v.fullUrl}",
+                                id = "${mount.mountKey()}:webdav:${v.fullUrl}",
                                 title = nfo.title.ifBlank { cleanTitle(baseName) },
                                 playUrl = v.fullUrl,
                                 posterUrl = poster,
@@ -229,7 +268,12 @@ object MobileWebDavScanner {
                                     .filter { it.isNotBlank() }.joinToString(" · "),
                                 sourceLabel = "WebDAV",
                                 headers = auth,
-                                updatedAt = System.currentTimeMillis()
+                                updatedAt = System.currentTimeMillis(),
+                                mediaType = nfo.mediaType.ifBlank {
+                                    mediaTypeFromPath(segs + baseName, "电影")
+                                },
+                                genres = nfo.genres,
+                                region = nfo.region.ifBlank { regionFromPath(segs) }
                             )
                         )
                     }
@@ -252,6 +296,11 @@ object MobileWebDavScanner {
             }
         }.getOrDefault("")
         if (text.isBlank()) return NfoInfo()
+        val rootType = when {
+            text.contains("<tvshow", true) -> "电视剧"
+            text.contains("<movie", true) -> "电影"
+            else -> ""
+        }
         fun tag(name: String): String =
             Regex("<$name[^>]*>(.*?)</$name>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
                 .find(text)?.groupValues?.getOrNull(1)
@@ -259,12 +308,23 @@ object MobileWebDavScanner {
         val ratingRaw = tag("rating").ifBlank { tag("value") }
         val rating = ratingRaw.toDoubleOrNull()?.takeIf { it > 0 }?.let { String.format("%.1f", it) } ?: ""
         val thumb = tag("thumb").takeIf { it.startsWith("http", true) } ?: ""
+        val genres = Regex("<genre[^>]*>(.*?)</genre>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(text).map { it.groupValues[1].replace(Regex("<[^>]+>"), "").trim() }
+            .filter { it.isNotBlank() }.distinct().toList()
         return NfoInfo(
             title = tag("title").ifBlank { tag("originaltitle") },
             year = tag("year").ifBlank { tag("premiered").take(4) },
             rating = rating,
             plot = tag("plot").ifBlank { tag("outline") },
-            thumb = thumb
+            thumb = thumb,
+            genres = genres,
+            region = tag("country"),
+            mediaType = when {
+                genres.any { it.contains("动画") || it.equals("Animation", true) } &&
+                    rootType == "电视剧" -> "动漫"
+                genres.any { it.contains("纪录") || it.equals("Documentary", true) } -> "纪录片"
+                else -> rootType
+            }
         )
     }
 
@@ -464,7 +524,8 @@ object MobileMediaServerClient {
         }
         try {
             val headers = authHeader(mount.token)
-            val query = "Recursive=true&IncludeItemTypes=Movie,Series&Fields=Overview,ProductionYear,CommunityRating&Limit=1000"
+            val query = "Recursive=true&IncludeItemTypes=Movie,Series" +
+                "&Fields=Overview,ProductionYear,CommunityRating,Genres,ProductionLocations,ChildCount,PremiereDate&Limit=1000"
             val (code, body) = request("$root/Users/${mount.userId}/Items?$query", headers = headers)
             if (code !in 200..299) {
                 return@withContext emptyList<LibraryEntry>() to
@@ -484,30 +545,45 @@ object MobileMediaServerClient {
                 val year = item.optInt("ProductionYear", 0).takeIf { it > 0 }?.toString().orEmpty()
                 val rating = item.optDouble("CommunityRating", 0.0).takeIf { it > 0 }
                     ?.let { String.format("%.1f", it) }.orEmpty()
+                val genres = item.optJSONArray("Genres")?.let { ga ->
+                    (0 until ga.length()).mapNotNull { ga.optString(it).takeIf { g -> g.isNotBlank() } }
+                } ?: emptyList()
+                val region = item.optJSONArray("ProductionLocations")?.optString(0).orEmpty()
+                val isSeries = type.equals("Series", true)
+                val mediaType = when {
+                    genres.any { it.contains("纪录") || it.equals("Documentary", true) } -> "纪录片"
+                    genres.any { it.contains("演唱会") || it.equals("Concert", true) } -> "演唱会"
+                    isSeries && genres.any { it.contains("动画") || it.equals("Animation", true) } -> "动漫"
+                    isSeries -> "电视剧"
+                    else -> "电影"
+                }
                 if (type.equals("Series", true)) {
                     val episodes = fetchEpisodes(root, mount, id, playHeaders)
                     result.add(
                         LibraryEntry(
-                            id = "mediaserver:$id", title = name,
+                            id = "${mount.mountKey()}:mediaserver:$id", title = name,
                             playUrl = episodes.firstOrNull()?.url.orEmpty(),
                             posterUrl = poster, posterHeaders = playHeaders,
                             year = year, ratingText = rating,
                             overview = item.optString("Overview"),
                             subText = if (episodes.isNotEmpty()) "共 ${episodes.size} 集" else "剧集",
                             sourceLabel = mount.type, headers = playHeaders,
-                            episodes = episodes, updatedAt = System.currentTimeMillis()
+                            episodes = episodes, updatedAt = System.currentTimeMillis(),
+                            mediaType = mediaType, genres = genres, region = region,
+                            seasonCount = item.optInt("ChildCount", 0).takeIf { it > 0 } ?: 1
                         )
                     )
                 } else {
                     result.add(
                         LibraryEntry(
-                            id = "mediaserver:$id", title = name,
+                            id = "${mount.mountKey()}:mediaserver:$id", title = name,
                             playUrl = "$root/Videos/$id/stream?static=true",
                             posterUrl = poster, posterHeaders = playHeaders,
                             year = year, ratingText = rating,
                             overview = item.optString("Overview"),
                             subText = year, sourceLabel = mount.type,
-                            headers = playHeaders, updatedAt = System.currentTimeMillis()
+                            headers = playHeaders, updatedAt = System.currentTimeMillis(),
+                            mediaType = mediaType, genres = genres, region = region
                         )
                     )
                 }
