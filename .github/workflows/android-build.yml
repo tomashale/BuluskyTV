@@ -9,11 +9,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '鎸囧畾鐗堟湰鍙凤紙浠呭湪鍕鹃€夊彂甯冩垨鎵撴爣绛炬椂鐢熸晥锛岀暀绌鸿嚜鍔ㄩ€掑锛?
+        description: '指定版本号（仅在勾选发布或打标签时生效，留空自动递增）'
         required: false
         default: ''
       publish_release:
-        description: '鏋勫缓涓庢牎楠屽叏閮ㄩ€氳繃鍚庡彂甯冨埌 GitHub Releases'
+        description: '构建与校验全部通过后发布到 GitHub Releases'
         type: boolean
         default: false
 
@@ -298,7 +298,7 @@ jobs:
               zip_dir(tmp, out_ipa)
               shutil.rmtree(tmp, ignore_errors=True)
 
-          log_summary("### Apple 骞冲彴鏋勫缓鎶ュ憡锛堟湭绛惧悕褰掓。浜х墿 鈥?闇€鑷湁璇佷功/绛惧悕宸ュ叿閲嶇锛屼笉鍙涓洪€氱敤鍙洿瑁呯増鏈級")
+          log_summary("### Apple 平台构建报告（未签名归档产物 — 需自有证书/签名工具重签，不可视为通用可直装版本）")
 
           for pyml in root.rglob("project.yml"):
               if any(p in ignore_parts for p in pyml.parts):
@@ -314,7 +314,7 @@ jobs:
           targets = workspaces if workspaces else projects
 
           if not targets:
-              log_summary("- [FAIL] 鏈娴嬪埌 Apple 宸ョ▼锛岀姝㈠亣缁胯烦杩囥€?)
+              log_summary("- [FAIL] 未检测到 Apple 工程，禁止假绿跳过。")
               raise SystemExit(1)
 
           built = []
@@ -323,7 +323,7 @@ jobs:
               flag = "-workspace" if proj.suffix == ".xcworkspace" else "-project"
               res = subprocess.run(["xcodebuild", flag, str(proj), "-list", "-json"], capture_output=True, text=True)
               if res.returncode != 0:
-                  errors.append(f"{proj.name} 鏃犳硶璇诲彇 scheme")
+                  errors.append(f"{proj.name} 无法读取 scheme")
                   continue
               info = json.loads(res.stdout)
               container = info.get("workspace") or info.get("project") or {}
@@ -352,11 +352,11 @@ jobs:
                       f"CURRENT_PROJECT_VERSION={os.environ.get('CURRENT_PROJECT_VERSION', '1')}", "build"
                   ])
                   if r.returncode != 0:
-                      errors.append(f"{scheme} ({label}) 缂栬瘧澶辫触")
+                      errors.append(f"{scheme} ({label}) 编译失败")
                       continue
                   apps = list((dd / "Build" / "Products").rglob("*.app"))
                   if not apps:
-                      errors.append(f"{scheme} ({label}) 鏈骇鍑?.app")
+                      errors.append(f"{scheme} ({label}) 未产出 .app")
                       continue
                   safe = "".join(c if (c.isalnum() or c in "-_") else "-" for c in scheme)
                   if pkg == "ipa":
@@ -366,12 +366,12 @@ jobs:
                       out = dist / f"BuluskyTV-{safe}-{label}-unsigned.zip"
                       zip_dir(apps[0], out, root_inside=apps[0].name)
                   built.append(out.name)
-                  log_summary(f"- 宸蹭骇鍑哄綊妗?`{out.name}`锛堟湭绛惧悕锛?)
+                  log_summary(f"- 已产出归档 `{out.name}`（未签名）")
 
           if len(built) != 4:
               errors.append(f"Apple app packages incomplete: {len(built)}/4")
           for err in errors:
-              log_summary(f"- 鏋勫缓寮傚父锛歿err}")
+              log_summary(f"- 构建异常：{err}")
           if errors:
               raise SystemExit(1)
           PYEOF
