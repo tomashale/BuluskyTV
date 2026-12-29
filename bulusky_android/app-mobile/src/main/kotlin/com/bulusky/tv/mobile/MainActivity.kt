@@ -1,5 +1,7 @@
 package com.bulusky.tv.mobile
 
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.util.Rational
@@ -173,7 +175,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupOptimizer.markAppStart()
-        androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen(this)
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -1290,7 +1292,7 @@ private fun MobileAppShell() {
                                             tint = if (tab == item) glass.accent else glass.textSecondary
                                         )
                                     },
-                                    label = item.label,
+                                    label = { Text(item.label) },
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = glass.accent,
                                         selectedTextColor = glass.textPrimary,
