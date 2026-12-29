@@ -177,11 +177,11 @@ jobs:
               d = Path(app) / "build/outputs/apk/release"
               found = sorted(d.glob("*.apk")) if d.is_dir() else []
               for abi in abis:
-                  hits = [a for a in found if abi in a.name]
+                  hits = [a for a in found if f"-{abi}-" in a.name]
                   if len(hits) != 1:
                       raise SystemExit(f"[FAIL] expected exactly 1 {label} APK for {abi}, found {len(hits)}: {[h.name for h in hits]}")
                   expected[(label, abi)] = hits[0]
-              extra = [a for a in found if not any(abi in a.name for abi in abis)]
+              extra = [a for a in found if not any(f"-{abi}-" in a.name for abi in abis)]
               if extra:
                   raise SystemExit(f"[FAIL] unexpected extra {label} APKs: {[e.name for e in extra]}")
           if len(expected) != 8:
