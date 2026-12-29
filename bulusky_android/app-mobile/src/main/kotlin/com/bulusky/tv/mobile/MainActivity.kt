@@ -570,28 +570,6 @@ private fun MobileAppShell() {
         }
     }
 
-    // ---- 扫码结果分发：Bulusky 同步码 -> 确认页；其余 -> 挂载导入预览 ----
-    fun onScanResult(text: String) {
-        scanOpen = false
-        val syncTarget = MountImportParser.parseSyncTarget(text)
-        if (syncTarget != null) {
-            syncResult = null
-            // 已可信设备（地址 + token 哈希匹配）：免确认直接同步 confirm=false
-            val trusted = store.trustedDevices.any { device ->
-                device.address.trimEnd('/').equals(syncTarget.baseUrl.trimEnd('/'), true) &&
-                    device.tokenHash == MobileCrypto.sha256Hex(syncTarget.token)
-            }
-            if (trusted) {
-                notice = "已识别可信设备，正在自动同步…"
-                pushSync(syncTarget, confirm = false)
-            } else {
-                pendingSync = syncTarget // 首次配对仍弹确认页
-            }
-        } else {
-            pendingMount = MountImportParser.parse(text)
-        }
-    }
-
     fun pushSync(target: BuluskySyncTarget, confirm: Boolean = true) {
         if (syncBusy) return
         persist() // 先把界面状态落回 store，载荷才与当前数据一致
@@ -621,6 +599,28 @@ private fun MobileAppShell() {
                 syncResult = message
                 notice = message
             }
+        }
+    }
+
+    // ---- 扫码结果分发：Bulusky 同步码 -> 确认页；其余 -> 挂载导入预览 ----
+    fun onScanResult(text: String) {
+        scanOpen = false
+        val syncTarget = MountImportParser.parseSyncTarget(text)
+        if (syncTarget != null) {
+            syncResult = null
+            // 已可信设备（地址 + token 哈希匹配）：免确认直接同步 confirm=false
+            val trusted = store.trustedDevices.any { device ->
+                device.address.trimEnd('/').equals(syncTarget.baseUrl.trimEnd('/'), true) &&
+                    device.tokenHash == MobileCrypto.sha256Hex(syncTarget.token)
+            }
+            if (trusted) {
+                notice = "已识别可信设备，正在自动同步…"
+                pushSync(syncTarget, confirm = false)
+            } else {
+                pendingSync = syncTarget // 首次配对仍弹确认页
+            }
+        } else {
+            pendingMount = MountImportParser.parse(text)
         }
     }
 
@@ -2734,9 +2734,10 @@ private fun OtaSettingsSection(glass: GlassState, currentVersion: String, onNoti
                         )
                     }
                     checking = false
-                    if (result.errorMessage != null) {
-                        statusText = result.errorMessage
-                        onNotice(result.errorMessage)
+                    val updateError = result.errorMessage
+                    if (updateError != null) {
+                        statusText = updateError
+                        onNotice(updateError)
                     } else {
                         latestVersion = result.latestVersion
                         // -fixNN 比较补齐：core 比较会漏掉 fix 递增
