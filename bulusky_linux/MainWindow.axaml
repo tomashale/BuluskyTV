@@ -4,6 +4,53 @@
         x:Class="Bulusky.Linux.MainWindow"
         Title="Bulusky" Icon="/Assets/icon-3d.png"
         Width="1500" Height="920" MinWidth="1024" MinHeight="640">
+  <!-- Buttons (Android v20): no dark tray when unfocused, text only;
+       hover / keyboard focus gets the highlight. Selected nav is accent
+       text. Floating overlays keep a surface (they need a carrier). -->
+  <Window.Styles>
+    <Style Selector="Button.bare">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="14,8" />
+      <Setter Property="CornerRadius" Value="999" />
+    </Style>
+    <Style Selector="Button.bare:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#2638BDF8" />
+    </Style>
+    <Style Selector="Button.bare:focus /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#4038BDF8" />
+    </Style>
+    <Style Selector="Button.bare:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#6638BDF8" />
+    </Style>
+    <Style Selector="Button.bare.selected">
+      <Setter Property="Foreground" Value="#38BDF8" />
+      <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+    <Style Selector="Button.tile">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="#335E7E96" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="14" />
+      <Setter Property="Padding" Value="8,10" />
+    </Style>
+    <Style Selector="Button.tile:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#2638BDF8" />
+    </Style>
+    <Style Selector="Button.tile:focus /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#4038BDF8" />
+    </Style>
+    <Style Selector="Button.tile.selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#4038BDF8" />
+    </Style>
+    <Style Selector="Button.tile.selected">
+      <Setter Property="BorderBrush" Value="#38BDF8" />
+      <Setter Property="Foreground" Value="#38BDF8" />
+      <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+  </Window.Styles>
+
   <!-- Whole-screen continuous aurora background: no panel segmentation.
        Video fills the entire window; chrome floats above it. -->
   <Grid x:Name="RootGrid">
@@ -16,31 +63,31 @@
       </LinearGradientBrush>
     </Grid.Background>
 
+    <!-- Background poster layer (library focus/hover): real poster,
+         heavily darkened so it never presses over the wall (v20). -->
+    <Image x:Name="BackdropImage" Stretch="UniformToFill" Opacity="0.32"
+           IsVisible="False" />
+    <Border x:Name="BackdropShade" Background="#B307111F" IsVisible="False" />
+
     <vlc:VideoView x:Name="PlayerView" IsVisible="False" />
 
-    <!-- Browsing layout: floating top bar + left info rail + content.
-         Desktop form factor: wide multi-column walls, mouse hover preview. -->
+    <!-- Browsing layout. Top bar has NO whole-bar tray and the logo does
+         not take its own tall row: icon only at top-left (letters live in
+         the splash animation), five nav items as bare text buttons.
+         Search lives on its own page (no duplicate search box). -->
     <Grid x:Name="MainLayout" RowDefinitions="Auto,*">
-      <ExperimentalAcrylicBorder x:Name="TopBarGlass" Margin="18,14,18,6" CornerRadius="20">
-        <ExperimentalAcrylicBorder.Material>
-          <ExperimentalAcrylicMaterial BackgroundSource="Digger" TintColor="#0A2438"
-                                       TintOpacity="0.55" MaterialOpacity="0.65"
-                                       FallbackColor="#0A2438" />
-        </ExperimentalAcrylicBorder.Material>
-        <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*,Auto" Margin="18,8">
-          <Image x:Name="LogoImage" Source="/Assets/logo-3d-dark.png" Height="40"
-                 VerticalAlignment="Center" Margin="0,0,22,0" />
-          <Button x:Name="NavLiveButton" Grid.Column="1" Content="直播" Margin="0,0,8,0" />
-          <Button x:Name="NavLibraryButton" Grid.Column="2" Content="影视库" Margin="0,0,8,0" />
-          <Button x:Name="NavMineButton" Grid.Column="3" Content="我的" Margin="0,0,8,0" />
-          <Button x:Name="NavSettingsButton" Grid.Column="4" Content="设置" />
-          <TextBox x:Name="SearchBox" Grid.Column="5" Margin="26,0" MinWidth="220"
-                   Watermark="搜索频道或影片" VerticalAlignment="Center" />
-          <TextBlock x:Name="StatusText" Grid.Column="6" Text=""
-                     Foreground="#B9D6E8" VerticalAlignment="Center" MaxWidth="340"
-                     TextWrapping="Wrap" />
-        </Grid>
-      </ExperimentalAcrylicBorder>
+      <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*,Auto" Margin="20,12,20,2">
+        <Image x:Name="LogoImage" Source="/Assets/icon-3d.png" Height="34" Width="34"
+               VerticalAlignment="Center" Margin="0,0,18,0" />
+        <Button x:Name="NavLiveButton" Classes="bare" Grid.Column="1" Content="直播" />
+        <Button x:Name="NavLibraryButton" Classes="bare" Grid.Column="2" Content="影视库" />
+        <Button x:Name="NavFavoritesButton" Classes="bare" Grid.Column="3" Content="收藏" />
+        <Button x:Name="NavSearchButton" Classes="bare" Grid.Column="4" Content="搜索" />
+        <Button x:Name="NavSettingsButton" Classes="bare" Grid.Column="5" Content="设置" />
+        <TextBlock x:Name="StatusText" Grid.Column="7" Text=""
+                   Foreground="#B9D6E8" VerticalAlignment="Center" MaxWidth="420"
+                   TextWrapping="Wrap" TextAlignment="Right" />
+      </Grid>
 
       <Grid Grid.Row="1" ColumnDefinitions="308,*">
         <!-- Left info rail: transparent, part of the same continuous surface -->
@@ -62,20 +109,21 @@
       </Grid>
     </Grid>
 
-    <!-- Playback controls: appear on mouse move / key, hide when idle -->
+    <!-- Playback controls: appear on mouse move / key, hide when idle.
+         Floating overlay, so it keeps a translucent carrier surface. -->
     <Border x:Name="ControlsBar" VerticalAlignment="Bottom" Margin="28,0,28,26"
             CornerRadius="18" Background="#B30A1E30" Padding="18,12" IsVisible="False">
       <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*,Auto,Auto">
-        <Button x:Name="BackButton" Content="返回" Margin="0,0,10,0" />
-        <Button x:Name="PlayPauseButton" Grid.Column="1" Content="暂停" Margin="0,0,10,0" />
-        <Button x:Name="StopButton" Grid.Column="2" Content="停止" Margin="0,0,10,0" />
-        <Button x:Name="RouteButton" Grid.Column="3" Content="线路" Margin="0,0,10,0" />
-        <Button x:Name="FavButton" Grid.Column="4" Content="喜欢" Margin="0,0,10,0" />
+        <Button x:Name="BackButton" Classes="bare" Content="返回" Margin="0,0,10,0" />
+        <Button x:Name="PlayPauseButton" Classes="bare" Grid.Column="1" Content="暂停" Margin="0,0,10,0" />
+        <Button x:Name="StopButton" Classes="bare" Grid.Column="2" Content="停止" Margin="0,0,10,0" />
+        <Button x:Name="RouteButton" Classes="bare" Grid.Column="3" Content="线路" Margin="0,0,10,0" />
+        <Button x:Name="FavButton" Classes="bare" Grid.Column="4" Content="喜欢" Margin="0,0,10,0" />
         <TextBlock x:Name="NowPlayingText" Grid.Column="5" Text="" Foreground="#EAF7FF"
                    VerticalAlignment="Center" TextWrapping="Wrap" />
         <Slider x:Name="VolumeSlider" Grid.Column="6" Width="130" Minimum="0" Maximum="100"
                 VerticalAlignment="Center" Margin="12,0" />
-        <Button x:Name="FullscreenButton" Grid.Column="7" Content="全屏" />
+        <Button x:Name="FullscreenButton" Classes="bare" Grid.Column="7" Content="全屏" />
       </Grid>
     </Border>
 
@@ -99,21 +147,40 @@
             <TextBlock x:Name="DetailOverview" Text="" Foreground="#D7ECF7"
                        TextWrapping="Wrap" MaxHeight="180" />
             <StackPanel Orientation="Horizontal" Spacing="10">
-              <Button x:Name="DetailPlayButton" Content="播放" />
-              <Button x:Name="DetailLikeButton" Content="喜欢" />
-              <Button x:Name="DetailCloseButton" Content="关闭" />
+              <Button x:Name="DetailPlayButton" Classes="bare" Content="播放" />
+              <Button x:Name="DetailLikeButton" Classes="bare" Content="喜欢" />
+              <Button x:Name="DetailCloseButton" Classes="bare" Content="关闭" />
             </StackPanel>
           </StackPanel>
         </Grid>
       </ExperimentalAcrylicBorder>
     </Border>
 
-    <!-- Splash: brand 3D logo, about 2 seconds, click to skip -->
+    <!-- Splash: icon first, then B-u-l-u-s-k-y whole letters one by one
+         (never half-letters), click / any key skips. Transparent icon
+         asset: no white square, no big triangle. -->
     <Border x:Name="SplashOverlay" Background="#07111F">
-      <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="18">
-        <Image Source="/Assets/logo-3d-dark.png" Width="520" HorizontalAlignment="Center" />
-        <TextBlock Text="正在打开你的影音世界" Foreground="#8FD8F2" FontSize="16"
-                   HorizontalAlignment="Center" />
+      <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="20">
+        <Image x:Name="SplashIcon" Source="/Assets/icon-3d.png" Width="132" Height="132"
+               HorizontalAlignment="Center" Opacity="0" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="2">
+          <TextBlock x:Name="SplashLetter0" Text="B" FontSize="54" FontWeight="Bold"
+                     Foreground="#EAF7FF" Opacity="0" />
+          <TextBlock x:Name="SplashLetter1" Text="u" FontSize="54" FontWeight="Bold"
+                     Foreground="#EAF7FF" Opacity="0" />
+          <TextBlock x:Name="SplashLetter2" Text="l" FontSize="54" FontWeight="Bold"
+                     Foreground="#EAF7FF" Opacity="0" />
+          <TextBlock x:Name="SplashLetter3" Text="u" FontSize="54" FontWeight="Bold"
+                     Foreground="#EAF7FF" Opacity="0" />
+          <TextBlock x:Name="SplashLetter4" Text="s" FontSize="54" FontWeight="Bold"
+                     Foreground="#EAF7FF" Opacity="0" />
+          <TextBlock x:Name="SplashLetter5" Text="k" FontSize="54" FontWeight="Bold"
+                     Foreground="#EAF7FF" Opacity="0" />
+          <TextBlock x:Name="SplashLetter6" Text="y" FontSize="54" FontWeight="Bold"
+                     Foreground="#EAF7FF" Opacity="0" />
+        </StackPanel>
+        <TextBlock x:Name="SplashHint" Text="正在打开你的影音世界" Foreground="#8FD8F2"
+                   FontSize="16" HorizontalAlignment="Center" Opacity="0" />
       </StackPanel>
     </Border>
   </Grid>

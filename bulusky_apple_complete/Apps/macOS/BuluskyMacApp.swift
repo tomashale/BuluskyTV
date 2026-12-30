@@ -32,7 +32,7 @@ struct BuluskyMacApp: App {
 
         Settings {
             NavigationStack {
-                BuluskySettingsView(state: state)
+                BuluskySettingsView(state: state, formFactor: .desktop)
             }
             .environmentObject(state)
             .environmentObject(vodStore)
@@ -43,15 +43,17 @@ struct BuluskyMacApp: App {
 
 private enum MacSection: String, CaseIterable, Identifiable {
     case live = "直播"
-    case vod = "点播"
-    case my = "我的"
+    case library = "影视库"
+    case favorites = "收藏"
+    case search = "搜索"
     case settings = "设置"
     var id: String { rawValue }
     var systemImage: String {
         switch self {
         case .live: return "play.tv.fill"
-        case .vod: return "film.stack.fill"
-        case .my: return "person.crop.circle.fill"
+        case .library: return "film.stack.fill"
+        case .favorites: return "star.fill"
+        case .search: return "magnifyingglass"
         case .settings: return "gearshape.fill"
         }
     }
@@ -71,7 +73,9 @@ struct MacWorkspaceView: View {
         NavigationSplitView {
             List(selection: $section) {
                 Section {
-                    BuluskyLogoView(height: 38)
+                    // Letters kept on desktop, inline in the sidebar row:
+                    // no tray and no independent top-bar height.
+                    BuluskyLogoView(height: 26)
                         .listRowBackground(Color.clear)
                     if let current = state.selectedChannel {
                         VStack(alignment: .leading, spacing: 2) {
@@ -125,12 +129,22 @@ struct MacWorkspaceView: View {
         switch section {
         case .live:
             liveWall
-        case .vod:
-            NavigationStack { VodHubView(store: vodStore) }
-        case .my:
-            BuluskyMyView(state: state)
+        case .library:
+            NavigationStack {
+                BuluskyLibraryView(state: state, formFactor: .desktop)
+            }
+        case .favorites:
+            NavigationStack {
+                BuluskyFavoritesView(state: state, formFactor: .desktop)
+            }
+        case .search:
+            NavigationStack {
+                BuluskySearchView(state: state, formFactor: .desktop)
+            }
         case .settings:
-            NavigationStack { BuluskySettingsView(state: state) }
+            NavigationStack {
+                BuluskySettingsView(state: state, formFactor: .desktop)
+            }
         }
     }
 

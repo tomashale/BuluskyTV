@@ -6,6 +6,7 @@ public enum BuluskyPlatform: String, Codable, CaseIterable {
     case ios = "ios"
     case ipados = "ipados"
     case macos = "macos"
+    case tvos = "tvos"
     case windows = "windows"
 }
 

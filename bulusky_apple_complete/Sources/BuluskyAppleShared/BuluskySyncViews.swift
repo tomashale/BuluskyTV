@@ -27,32 +27,78 @@ public struct BuluskyLogoView: View {
     }
 }
 
-/// ~2 second brand splash, then hands over to the main interface.
+/// Icon-only brand mark (no letters) for the phone floating corner and the
+/// splash. Drawn as a vector so it never shows a white square backing.
+public struct BuluskyIconMarkView: View {
+    var size: CGFloat
+    public init(size: CGFloat = 34) { self.size = size }
+    public var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .stroke(BuluskyTheme.accent, lineWidth: max(2, size * 0.07))
+                .background(
+                    Color(red: 0.03, green: 0.10, blue: 0.20).opacity(0.72),
+                    in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                )
+            Image(systemName: "play.fill")
+                .font(.system(size: size * 0.42, weight: .bold))
+                .foregroundStyle(BuluskyTheme.accent)
+                .offset(x: size * 0.04)
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel("Bulusky")
+    }
+}
+
+/// Brand splash: icon first, then the whole letters B-u-l-u-s-k-y one by
+/// one (never half-letter slices). Tappable / remote-select to skip.
 public struct BuluskySplashView: View {
-    @State private var appeared = false
+    @State private var step = 0
     public init() {}
+
+    private let letters = ["B", "u", "l", "u", "s", "k", "y"]
+
     public var body: some View {
         ZStack {
             BuluskyAmbientBackground()
-            BuluskyLogoView(height: 92)
-                .scaleEffect(appeared ? 1.0 : 0.86)
-                .opacity(appeared ? 1.0 : 0.0)
+            VStack(spacing: 22) {
+                BuluskyIconMarkView(size: 96)
+                    .scaleEffect(step >= 1 ? 1.0 : 0.8)
+                    .opacity(step >= 1 ? 1.0 : 0.0)
+                HStack(spacing: 2) {
+                    ForEach(Array(letters.enumerated()), id: \.offset) { index, letter in
+                        Text(letter)
+                            .font(.system(size: 54, weight: .bold, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .opacity(step >= index + 2 ? 1.0 : 0.0)
+                            .offset(y: step >= index + 2 ? 0 : 14)
+                    }
+                }
+            }
         }
-        .onAppear {
-            withAnimation(.spring(response: 0.7, dampingFraction: 0.82)) {
-                appeared = true
+        .task {
+            // Driven by elapsed steps, not first-frame timing, so heavy
+            // first composition cannot skip the sequence.
+            for next in 1...8 {
+                try? await Task.sleep(nanoseconds: 160_000_000)
+                if Task.isCancelled { return }
+                withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) {
+                    step = next
+                }
             }
         }
     }
 }
 
-/// Floating glass top bar carrying the logo; apps hide it during playback.
+/// Floating brand row with NO tray/bar behind it: the logo sits directly on
+/// the continuous whole-screen background. Desktop/tablet keep the letters;
+/// phone uses BuluskyFloatingIcon instead (no letters, no bar).
 public struct BuluskyFloatingTopBar: View {
     var title: String
     public init(title: String = "") { self.title = title }
     public var body: some View {
         HStack(spacing: 12) {
-            BuluskyLogoView(height: 30)
+            BuluskyLogoView(height: 28)
             if !title.isEmpty {
                 Text(title)
                     .font(.headline)
@@ -61,10 +107,19 @@ public struct BuluskyFloatingTopBar: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .buluskyGlassCard(cornerRadius: 20)
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
+        .padding(.vertical, 6)
+    }
+}
+
+/// Phone: icon only, floating at the top-left, no letters and no bar.
+public struct BuluskyFloatingIcon: View {
+    public init() {}
+    public var body: some View {
+        BuluskyIconMarkView(size: 34)
+            .padding(.leading, 14)
+            .padding(.top, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .allowsHitTesting(false)
     }
 }
 
@@ -81,20 +136,32 @@ public struct BuluskyRootContainer<Content: View>: View {
     public var body: some View {
         ZStack {
             BuluskyAmbientBackground()
+            // Content stays mounted under the splash so first-frame work
+            // cannot swallow the animation; the splash overlays it.
+            content()
             if showSplash {
                 BuluskySplashView()
                     .transition(.opacity)
-            } else {
-                content()
-                    .transition(.opacity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissSplash() }
+                    #if os(tvOS)
+                    .focusable()
+                    .onPlayPauseCommand { dismissSplash() }
+                    #endif
             }
         }
         .buluskyGlassMode(state.glassMode)
+        .buluskyGlassIntensity(state.glassIntensity)
         .preferredColorScheme(state.themeMode.preferredColorScheme)
         .task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            withAnimation(.easeInOut(duration: 0.35)) { showSplash = false }
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            dismissSplash()
         }
+    }
+
+    private func dismissSplash() {
+        guard showSplash else { return }
+        withAnimation(.easeInOut(duration: 0.35)) { showSplash = false }
     }
 }
 
@@ -103,11 +170,14 @@ public struct BuluskyRootContainer<Content: View>: View {
 public struct CachedPosterImage: View {
     let urlString: String?
     var headers: [String: String] = [:]
+    var verifyCert: Bool = true
     @State private var data: Data?
 
-    public init(urlString: String?, headers: [String: String] = [:]) {
+    public init(urlString: String?, headers: [String: String] = [:],
+                verifyCert: Bool = true) {
         self.urlString = urlString
         self.headers = headers
+        self.verifyCert = verifyCert
     }
 
     public var body: some View {
@@ -124,7 +194,7 @@ public struct CachedPosterImage: View {
         }
         .task(id: urlString ?? "") {
             guard let urlString, !urlString.isEmpty else { return }
-            data = await PosterCache.fetchData(for: urlString, headers: headers)
+            data = await PosterCache.fetchData(for: urlString, headers: headers, verifyCert: verifyCert)
         }
     }
 
@@ -158,13 +228,16 @@ public struct FixedCategoryRow: View {
                     Button {
                         state.selectFixedCategory(category)
                     } label: {
+                        // Unfocused: text only, no dark tray. Selected page
+                        // keeps a light accent hint; true remote focus gets
+                        // the strong highlight via BuluskyBareChip.
                         Label(category.displayName, systemImage: category.systemImage)
                             .font(large ? .title3.weight(.semibold) : .caption.weight(.medium))
-                            .padding(.horizontal, large ? 22 : 12)
-                            .padding(.vertical, large ? 12 : 7)
-                            .background(selected ? BuluskyTheme.accent : BuluskyTheme.card)
-                            .foregroundStyle(selected ? Color.white : Color.primary)
-                            .clipShape(Capsule())
+                            .modifier(BuluskyBareChip(
+                                selected: selected,
+                                horizontal: large ? 22 : 12,
+                                vertical: large ? 12 : 7
+                            ))
                     }
                     .buttonStyle(.plain)
                 }
@@ -188,17 +261,25 @@ public struct ChannelGroupRow: View {
 
     public var body: some View {
         HStack(spacing: 12) {
-            CachedPosterImage(urlString: group.logoUrl)
-                .frame(width: large ? 72 : 44, height: large ? 72 : 44)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(group.name)
-                    .font(large ? .title3.weight(.semibold) : .body.weight(.medium))
-                    .lineLimit(1)
-                Text(group.lines.count > 1 ? "\(group.lines.count) 条线路，可切换" : "直播")
-                    .font(large ? .callout : .caption2)
-                    .foregroundStyle(.secondary)
+            Button {
+                if let first = group.lines.first { state.playChannel(first) }
+            } label: {
+                HStack(spacing: 12) {
+                    CachedPosterImage(urlString: group.logoUrl)
+                        .frame(width: large ? 72 : 44, height: large ? 72 : 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(group.name)
+                            .font(large ? .title3.weight(.semibold) : .body.weight(.medium))
+                            .lineLimit(1)
+                        Text(group.lines.count > 1 ? "\(group.lines.count) 条线路，可切换" : "直播")
+                            .font(large ? .callout : .caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             Spacer(minLength: 8)
             if group.lines.count > 1 {
                 Menu {
@@ -219,10 +300,6 @@ public struct ChannelGroupRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isLiked ? "取消喜欢" : "喜欢")
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if let first = group.lines.first { state.playChannel(first) }
         }
     }
 
@@ -245,8 +322,10 @@ public struct BuluskyMyView: View {
             VStack(alignment: .leading, spacing: 22) {
                 section(title: "观看历史", groups: state.historyGroups,
                         empty: "暂无观看历史，播放任意频道后会显示在这里。")
+                    .focusSection()
                 section(title: "我喜欢的", groups: state.likedGroups,
                         empty: "暂无喜欢的频道，点频道旁的星标即可添加。")
+                    .focusSection()
             }
             .padding(large ? 48 : 16)
         }
@@ -276,6 +355,7 @@ public struct SubscriptionManagerView: View {
     @State private var newUrl = ""
     @State private var pasteText = ""
     @State private var isWorking = false
+    @FocusState private var focusedField: Int?
     public init(state: BuluskyAppState) { self.state = state }
 
     public var body: some View {
@@ -283,6 +363,7 @@ public struct SubscriptionManagerView: View {
             Section("添加订阅（M3U / TXT / JSON / Xtream）") {
                 TextField("订阅地址", text: $newUrl)
                     .autocorrectionDisabled(true)
+                    .focused($focusedField, equals: 0)
                 Button(isWorking ? "正在拉取…" : "添加并拉取") {
                     isWorking = true
                     Task {
@@ -333,6 +414,7 @@ public struct SubscriptionManagerView: View {
             }
         }
         .navigationTitle("订阅")
+        .defaultFocus($focusedField, 0)
     }
 }
 
@@ -383,53 +465,44 @@ public struct HiddenPrivacyView: View {
     }
 }
 
-// MARK: - Settings (appearance, sources, LAN sync, hidden trigger on version)
+// MARK: - Settings: eight confirmed categories, original Form layout
+// 播放与画质 / 订阅与节目单 / 影视库与网盘 / 声音与字幕 / 主题 /
+// 网络与缓存 / 更新与关于 / 支持与打赏. Hidden safety section stays hidden
+// (version row x5 within 3s; tvOS Menu x5 while the row is focused).
 
 public struct BuluskySettingsView: View {
     @ObservedObject var state: BuluskyAppState
+    var formFactor: BuluskyFormFactor = .phone
+    /// tvOS only: a lone Menu press on the focused version row exits to the
+    /// live tab (Menu is also Back, so x5 is counted before exiting).
+    var onTvMenuExit: (() -> Void)?
     @State private var trigger = HiddenTriggerTracker()
+    @State private var menuTrigger = HiddenTriggerTracker()
+    @State private var menuExitTask: Task<Void, Never>?
     @State private var showHidden = false
     @State private var unlockPassword = ""
     @State private var unlockMessage = ""
     @State private var needsPassword = false
+    @State private var cacheText = ""
+    @State private var hasCrashLog = false
 
-    public init(state: BuluskyAppState) { self.state = state }
+    public init(state: BuluskyAppState, formFactor: BuluskyFormFactor = .phone,
+                onTvMenuExit: (() -> Void)? = nil) {
+        self.state = state
+        self.formFactor = formFactor
+        self.onTvMenuExit = onTvMenuExit
+    }
 
     public var body: some View {
         Form {
-            Section("外观") {
-                Picker("玻璃效果", selection: $state.glassMode) {
-                    ForEach(BuluskyGlassMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                Picker("外观模式", selection: $state.themeMode) {
-                    ForEach(BuluskyThemeMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                Text("开启系统“降低透明度”时自动降级为实心。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("播放") {
-                Picker("默认画质", selection: $state.qualityPreset) {
-                    ForEach(QualityPreset.allCases) { preset in
-                        Text(preset.rawValue).tag(preset)
-                    }
-                }
-                Picker("Dolby Vision", selection: $state.dolbyVisionMode) {
-                    ForEach(DolbyVisionMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue.uppercased()).tag(mode)
-                    }
-                }
-                Text("智能解码：硬解优先，失败自动软解重试，并按频道记忆。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("内容来源") {
-                NavigationLink("直播订阅") { SubscriptionManagerView(state: state) }
-                NavigationLink("WebDAV 挂载") { WebDavLibraryView(state: state) }
-                NavigationLink("扫码同步（局域网）") { LanSyncView(state: state) }
-            }
+            playbackSection
+            subscriptionSection
+            librarySection
+            audioSubtitleSection
+            themeSection
+            networkCacheSection
+            updateAboutSection
+            supportSection
             if needsPassword && !state.privacyUnlocked {
                 Section("请输入密码") {
                     SecureField("密码", text: $unlockPassword)
@@ -453,20 +526,9 @@ public struct BuluskySettingsView: View {
                     NavigationLink("安全与隐私") { HiddenPrivacyView(state: state) }
                 }
             }
-            Section("关于") {
-                HStack {
-                    Text("Bulusky")
-                    Spacer()
-                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0")
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { registerHiddenTrigger() }
-                Text("纯播放器：只播放你导入或挂载的内容，不内置节目源。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
         }
         .navigationTitle("设置")
+        .onAppear { refreshCacheText() }
         #if os(macOS)
         .onKeyPress { press in
             if press.key == KeyEquivalent("9") && press.modifiers.contains(.function) {
@@ -477,6 +539,232 @@ public struct BuluskySettingsView: View {
         }
         #endif
     }
+
+    private var playbackSection: some View {
+        Section("播放与画质") {
+            Picker("画质", selection: $state.qualityPreset) {
+                ForEach(QualityPreset.allCases) { preset in
+                    Text(preset.rawValue).tag(preset)
+                }
+            }
+            Text("只限制可选线路/版本的上限，不把低清假装成高清。")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("解码方式", selection: $state.decodeMode) {
+                ForEach(BuluskyDecodeMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            Picker("播放缓冲", selection: $state.bufferMode) {
+                ForEach(BuluskyBufferMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            Toggle("自动播放下一集", isOn: $state.autoPlayNext)
+            Picker("Dolby Vision", selection: $state.dolbyVisionMode) {
+                ForEach(DolbyVisionMode.allCases, id: \.self) { mode in
+                    Text(mode.rawValue.uppercased()).tag(mode)
+                }
+            }
+        }
+    }
+
+    private var subscriptionSection: some View {
+        Section("订阅与节目单") {
+            NavigationLink("直播订阅") { SubscriptionManagerView(state: state) }
+            Stepper(
+                "自动更新间隔：\(state.subscriptionRefreshHours) 小时",
+                value: $state.subscriptionRefreshHours, in: 1...48
+            )
+            Text("更新失败保留旧列表，不清空频道。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var librarySection: some View {
+        Section("影视库与网盘") {
+            NavigationLink {
+                BuluskyMountManagerView(state: state, formFactor: formFactor)
+            } label: {
+                HStack {
+                    Text("挂载管理")
+                    Spacer()
+                    Text("\(state.mounts.count) 个挂载")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            NavigationLink("扫码同步（局域网）") { LanSyncView(state: state) }
+            Button("刷新扫描影视库") {
+                state.libraryStore.manualRefresh(state: state)
+            }
+            .disabled(state.libraryStore.isScanning || state.mounts.isEmpty)
+            if !state.libraryStore.statusText.isEmpty {
+                Text(state.libraryStore.statusText)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var audioSubtitleSection: some View {
+        Section("声音与字幕") {
+            #if os(tvOS)
+            Stepper(
+                "默认音量：\(Int(state.defaultVolume * 100))%",
+                value: $state.defaultVolume, in: 0...1, step: 0.1
+            )
+            #else
+            HStack {
+                Text("默认音量")
+                Slider(value: $state.defaultVolume, in: 0...1)
+                Text("\(Int(state.defaultVolume * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            #endif
+            Toggle("显示字幕", isOn: $state.subtitleEnabled)
+            Picker("音轨语言偏好", selection: $state.audioLanguage) {
+                Text("跟随片源").tag("")
+                Text("中文").tag("zh")
+                Text("英语").tag("en")
+                Text("日语").tag("ja")
+                Text("韩语").tag("ko")
+            }
+            Text("音轨/字幕按片源实际轨道选择，片源没有对应轨道时保持默认。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var themeSection: some View {
+        Section("主题") {
+            Picker("玻璃效果", selection: $state.glassMode) {
+                ForEach(BuluskyGlassMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            Picker("外观模式", selection: $state.themeMode) {
+                ForEach(BuluskyThemeMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            #if os(tvOS)
+            Stepper(
+                "玻璃强度：\(Int(state.glassIntensity * 100))%",
+                value: $state.glassIntensity, in: 0...1, step: 0.1
+            )
+            #else
+            HStack {
+                Text("玻璃强度")
+                Slider(value: $state.glassIntensity, in: 0...1)
+            }
+            #endif
+            Text("液态玻璃为真实背景采样模糊；开启系统“降低透明度”时自动降级为实心。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var networkCacheSection: some View {
+        Section("网络与缓存") {
+            HStack {
+                Text("海报缓存")
+                Spacer()
+                Text(cacheText).foregroundStyle(.secondary)
+            }
+            Picker("缓存上限", selection: $state.posterCacheLimitMB) {
+                Text("128 MB").tag(128)
+                Text("256 MB").tag(256)
+                Text("512 MB").tag(512)
+                Text("1 GB").tag(1024)
+                Text("2 GB").tag(2048)
+            }
+            Button("清理海报缓存") {
+                PosterCache.clear()
+                refreshCacheText()
+            }
+            Text("清理海报不影响挂载、订阅与影视库扫描结果。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var updateAboutSection: some View {
+        Section("更新与关于") {
+            // Focusable on tvOS (a plain HStack + onTapGesture can never
+            // receive remote focus). OK x5 or Menu x5 within 3s triggers
+            // the hidden section; a lone Menu press exits to Live.
+            Button {
+                registerHiddenTrigger()
+            } label: {
+                HStack {
+                    Text("Bulusky")
+                    Spacer()
+                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.12.39")
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            #if os(tvOS)
+            .onExitCommand { registerMenuPress() }
+            #endif
+            Toggle("自动检查更新", isOn: $state.autoCheckUpdate)
+            VersionAndUpdateCard(
+                device: AppleDeviceDetector.detect(for: BuluskyPlatform.currentApple),
+                autoCheck: state.autoCheckUpdate
+            )
+            .environmentObject(state)
+            if hasCrashLog {
+                HStack {
+                    Text("崩溃日志已落盘（不含账号与地址）")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清除") {
+                        BuluskyCrashLog.clear()
+                        hasCrashLog = false
+                    }
+                    .font(.caption)
+                }
+            }
+            Text("纯播放器：只播放你导入或挂载的内容，不内置节目源。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var supportSection: some View {
+        Section("支持与打赏") {
+            Text("Bulusky 免费使用，打赏完全自愿且不解锁任何功能。打赏二维码尚未配置，配置后会在这里按语言显示。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func refreshCacheText() {
+        let bytes = PosterCache.totalBytes
+        cacheText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        hasCrashLog = BuluskyCrashLog.hasLog
+        PosterCache.trim(limitMB: state.posterCacheLimitMB)
+    }
+
+    #if os(tvOS)
+    private func registerMenuPress() {
+        if menuTrigger.register() {
+            menuExitTask?.cancel()
+            registerHiddenTriggerDirect()
+            return
+        }
+        menuExitTask?.cancel()
+        menuExitTask = Task {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { onTvMenuExit?() }
+        }
+    }
+
+    private func registerHiddenTriggerDirect() {
+        if state.hasPrivacyPassword && !state.privacyUnlocked {
+            needsPassword = true
+        } else {
+            _ = state.unlockPrivacy(password: "")
+            showHidden = true
+        }
+    }
+    #endif
 
     private func registerHiddenTrigger() {
         guard trigger.register() else { return }

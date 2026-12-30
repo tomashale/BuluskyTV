@@ -31,6 +31,7 @@ public sealed class CloudMountOptions
     public string Token { get; set; } = "";      // RefreshToken / AccessToken / Cookie（内存中为明文，落盘加密）
     public string RootPath { get; set; } = "";   // 根目录路径（通用连接器/百度）或根文件夹标识
     public string Extra { get; set; } = "";      // driveId / userId / 已探测协议等非敏感标识
+    public bool VerifyCert { get; set; } = true; // v20: 绿联自签证书可关；默认校验，旧存档无字段按 true
     public string AccountName { get; set; } = ""; // v16 登录后回填账号名，供本地档案昵称（显示脱敏）
     public string AvatarUrl { get; set; } = "";   // v16 网盘头像地址，无则档案用首字母
 }
@@ -168,10 +169,24 @@ public static class CloudDriveService
         return Convert.ToHexString(hash).Substring(0, 16);
     }
 
+    // v20: only a mount whose user explicitly disabled certificate
+    // verification (e.g. UGREEN self-signed) uses this client; the shared
+    // default client and every other mount keep full TLS validation.
+    private static readonly Lazy<HttpClient> InsecureHttp = new(() => new HttpClient(
+        new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+        })
+    { Timeout = TimeSpan.FromSeconds(60) });
+
+    private static HttpClient HttpFor(HttpClient http, CloudMountOptions opt) =>
+        opt.VerifyCert ? http : InsecureHttp.Value;
+
     // ---------- 对外入口 ----------
 
     public static async Task<CloudTestResult> TestAsync(HttpClient http, CloudMountOptions opt, CancellationToken ct = default)
     {
+        http = HttpFor(http, opt); // v20 per-mount cert policy
         var entries = await ListAsync(http, opt, "", ct);
         int videos = entries.Count(e => !e.IsDirectory && IsVideoName(e.Name));
         return new CloudTestResult
@@ -191,6 +206,7 @@ public static class CloudDriveService
         HttpClient http, CloudMountOptions opt, string sourceLabel, CancellationToken ct = default,
         Action<int, int, List<MediaCatalogItem>>? onProgress = null)
     {
+        http = HttpFor(http, opt); // v20 per-mount cert policy
         if (MediaServerTypes.Contains(opt.Type, StringComparer.OrdinalIgnoreCase))
         {
             var serverItems = await ScanMediaServerAsync(http, opt, sourceLabel, ct);
@@ -269,6 +285,7 @@ public static class CloudDriveService
     public static async Task<List<CloudEntry>> ListAsync(
         HttpClient http, CloudMountOptions opt, string parentId, CancellationToken ct = default)
     {
+        http = HttpFor(http, opt); // v20 per-mount cert policy
         return opt.Type switch
         {
             "Emby" or "Jellyfin" => await ListMediaServerAsync(http, opt, parentId, ct),
@@ -285,6 +302,7 @@ public static class CloudDriveService
     public static async Task<string> ResolvePlayUrlAsync(
         HttpClient http, CloudMountOptions opt, string fileId, string existingDirectUrl, CancellationToken ct = default)
     {
+        http = HttpFor(http, opt); // v20 per-mount cert policy
         if (!string.IsNullOrWhiteSpace(existingDirectUrl) &&
             (existingDirectUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
              existingDirectUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))

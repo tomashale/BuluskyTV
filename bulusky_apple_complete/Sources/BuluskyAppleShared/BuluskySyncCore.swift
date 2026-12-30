@@ -277,12 +277,31 @@ public struct BuluskyPersistedState: Codable {
     public var glassMode: BuluskyGlassMode = .liquidGlass
     public var themeMode: BuluskyThemeMode = .followSystem
     public var webDavConfigs: [WebDavConfig] = []
+    // v20: unified 8-kind mounts (credentials stripped, Keychain only),
+    // library favourites and the eight-category settings. All optional on
+    // decode so older config files keep loading untouched.
+    public var mounts: [BuluskyMountConfig] = []
+    public var favoriteLibraryIds: [String] = []
+    public var qualityPresetRaw: String = ""
+    public var decodeModeRaw: String = "smart"
+    public var bufferModeRaw: String = "balanced"
+    public var autoPlayNext: Bool = true
+    public var defaultVolume: Double = 1.0
+    public var subtitleEnabled: Bool = true
+    public var audioLanguage: String = ""
+    public var glassIntensity: Double = 0.5
+    public var subscriptionRefreshHours: Int = 6
+    public var posterCacheLimitMB: Int = 512
+    public var autoCheckUpdate: Bool = true
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case channels, favoriteKeys, recentChannelKeys, subscriptions, protectedChannelKeys
         case deadRoutes, softDecodeChannelKeys, glassMode, themeMode, webDavConfigs
+        case mounts, favoriteLibraryIds, qualityPresetRaw, decodeModeRaw, bufferModeRaw
+        case autoPlayNext, defaultVolume, subtitleEnabled, audioLanguage, glassIntensity
+        case subscriptionRefreshHours, posterCacheLimitMB, autoCheckUpdate
     }
 
     public init(from decoder: Decoder) throws {
@@ -297,6 +316,19 @@ public struct BuluskyPersistedState: Codable {
         glassMode = try c.decodeIfPresent(BuluskyGlassMode.self, forKey: .glassMode) ?? .liquidGlass
         themeMode = try c.decodeIfPresent(BuluskyThemeMode.self, forKey: .themeMode) ?? .followSystem
         webDavConfigs = try c.decodeIfPresent([WebDavConfig].self, forKey: .webDavConfigs) ?? []
+        mounts = try c.decodeIfPresent([BuluskyMountConfig].self, forKey: .mounts) ?? []
+        favoriteLibraryIds = try c.decodeIfPresent([String].self, forKey: .favoriteLibraryIds) ?? []
+        qualityPresetRaw = try c.decodeIfPresent(String.self, forKey: .qualityPresetRaw) ?? ""
+        decodeModeRaw = try c.decodeIfPresent(String.self, forKey: .decodeModeRaw) ?? "smart"
+        bufferModeRaw = try c.decodeIfPresent(String.self, forKey: .bufferModeRaw) ?? "balanced"
+        autoPlayNext = try c.decodeIfPresent(Bool.self, forKey: .autoPlayNext) ?? true
+        defaultVolume = try c.decodeIfPresent(Double.self, forKey: .defaultVolume) ?? 1.0
+        subtitleEnabled = try c.decodeIfPresent(Bool.self, forKey: .subtitleEnabled) ?? true
+        audioLanguage = try c.decodeIfPresent(String.self, forKey: .audioLanguage) ?? ""
+        glassIntensity = try c.decodeIfPresent(Double.self, forKey: .glassIntensity) ?? 0.5
+        subscriptionRefreshHours = try c.decodeIfPresent(Int.self, forKey: .subscriptionRefreshHours) ?? 6
+        posterCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .posterCacheLimitMB) ?? 512
+        autoCheckUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdate) ?? true
     }
 }
 
@@ -465,17 +497,64 @@ public enum PosterCache {
         return try? Data(contentsOf: file)
     }
 
-    public static func fetchData(for urlString: String, headers: [String: String] = [:]) async -> Data? {
+    public static func fetchData(
+        for urlString: String, headers: [String: String] = [:], verifyCert: Bool = true
+    ) async -> Data? {
         if let cached = cachedData(for: urlString) { return cached }
         guard let url = URL(string: urlString) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 15)
         for (key, value) in headers { req.setValue(value, forHTTPHeaderField: key) }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await BuluskyMountHTTP.data(
+                  for: req, verifyCert: verifyCert
+              ),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               !data.isEmpty else { return nil }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let file = directory.appendingPathComponent(SecurityStore.sha256Hex(urlString))
         try? data.write(to: file, options: [.atomic])
         return data
+    }
+}
+
+public extension PosterCache {
+    static var totalBytes: Int64 {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey]
+        ) else { return 0 }
+        return files.reduce(Int64(0)) { sum, url in
+            sum + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+    }
+
+    static func clear() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Delete oldest posters until the cache fits the user's limit.
+    static func trim(limitMB: Int) {
+        let limit = Int64(max(limitMB, 16)) * 1024 * 1024
+        let fm = FileManager.default
+        guard var files = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else { return }
+        func size(_ url: URL) -> Int64 {
+            Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        var total = files.reduce(Int64(0)) { $0 + size($1) }
+        guard total > limit else { return }
+        files.sort {
+            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            return a < b
+        }
+        for url in files {
+            if total <= limit { break }
+            total -= size(url)
+            try? fm.removeItem(at: url)
+        }
     }
 }

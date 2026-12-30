@@ -159,7 +159,10 @@ fun BuluskyGlassCapsule(
             label,
             color = if (selected) Color(0xFF04222B) else glass.textPrimary,
             fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            // 胶囊文字不换行不切半字，横滑行靠 contentPadding 露全首尾
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

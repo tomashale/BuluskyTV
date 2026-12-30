@@ -63,6 +63,7 @@ import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -136,6 +137,50 @@ internal fun tvMetaLine(item: TvMediaItem): String = listOf(
 ).filter { it.isNotBlank() && it != "未知" }.distinct().joinToString(" · ")
 
 /**
+ * 扫描/刮削异常落盘（与 LocalCrashReporter 同一文件 bulusky_crash.log）：
+ * 只写异常类与堆栈帧（类/方法/行号），不写消息正文，防地址凭据入日志。
+ */
+internal fun tvAppendLibraryErrorLog(
+    context: android.content.Context, where: String, e: Exception
+) {
+    runCatching {
+        val frames = e.stackTrace.take(12).joinToString("\n") {
+            "  at ${it.className}.${it.methodName}(${it.fileName}:${it.lineNumber})"
+        }
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            .format(Date())
+        java.io.File(context.filesDir, "bulusky_crash.log").appendText(
+            "[$ts] Library $where: ${e.javaClass.name}\n$frames\n---\n"
+        )
+    }
+}
+
+/**
+ * 真重复去重：同一挂载内播放地址（或整组集地址）完全相同只留一张卡。
+ * 同名但地址不同（不同目录/版本）不合并，宁可多一张不误删。
+ */
+internal fun tvDedupeLibraryItems(
+    list: List<TvMediaItem>
+): List<TvMediaItem> {
+    val seen = HashSet<String>()
+    return list.filter { item ->
+        val urls = if (item.episodes.isNotEmpty()) {
+            item.episodes.map { it.second.trim() }.sorted()
+        } else {
+            listOf(item.playUrl.trim())
+        }
+        if (urls.all { it.isBlank() }) {
+            true
+        } else {
+            seen.add(
+                item.id.removePrefix("mount:").substringBefore(':') +
+                    "|" + urls.joinToString("|")
+            )
+        }
+    }
+}
+
+/**
  * 静音真实片段预览：约 30 秒循环，从续播点或中段起播；
  * 不写历史、不改续播进度（只读 resumeMs）；失活即停，离开组合即释放。
  */
@@ -207,14 +252,22 @@ internal fun TvPreviewPlayer(
                 context, DefaultHttpDataSource.Factory()
             )
         }
-        val source = DefaultMediaSourceFactory(dataSourceFactory)
-            .createMediaSource(MediaItem.fromUri(playUrl))
-        player.stop()
-        player.clearMediaItems()
-        player.setMediaSource(source)
-        player.volume = 0f
-        player.prepare()
-        player.playWhenReady = true
+        // 预览拉流失败只停预览，绝不让异常冒泡崩掉整页。
+        try {
+            val source = DefaultMediaSourceFactory(dataSourceFactory)
+                .createMediaSource(MediaItem.fromUri(playUrl))
+            player.stop()
+            player.clearMediaItems()
+            player.setMediaSource(source)
+            player.volume = 0f
+            player.prepare()
+            player.playWhenReady = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            tvAppendLibraryErrorLog(context, "preview", e)
+            runCatching { player.pause() }
+        }
     }
     LaunchedEffect(active, playUrl) {
         while (active && playUrl.isNotBlank()) {
@@ -336,7 +389,13 @@ fun TvMediaLibraryScreen(
             val target = lastFocusedItemId?.let { cardFocusRequesters[it] }
             val restored = target != null &&
                 runCatching { target.requestFocus() }.isSuccess
-            if (!restored) runCatching { initialFocus.requestFocus() }
+            if (!restored) {
+                val first = items.firstOrNull()?.id
+                    ?.let { cardFocusRequesters[it] }
+                val okFirst = first != null &&
+                    runCatching { first.requestFocus() }.isSuccess
+                if (!okFirst) runCatching { initialFocus.requestFocus() }
+            }
         }
     }
     BackHandler { handleLibraryBack() }
@@ -345,18 +404,33 @@ fun TvMediaLibraryScreen(
         if (backRequestTick > initialBackTick) handleLibraryBack()
     }
     var initialCacheLoaded by remember { mutableStateOf(false) }
-    LaunchedEffect(items) {
+    // 上次缓存是否完整扫描保存（决定自动增量策略与单挂载保存口径）。
+    var cacheComplete by remember { mutableStateOf(false) }
+    LaunchedEffect(items, isScanning) {
         // 初始缓存加载后空墙也同步主屏（停用/删除撤墙不残留主屏）。
         if (items.isNotEmpty() || initialCacheLoaded) onItemsChanged(items)
-        // 在线刮削：缓存先补空字段上墙（不覆盖 NFO/服务端数据），
-        // 缺海报/简介后台限速入队，边刮边更新；受保护内容引擎内过滤。
-        if (items.isNotEmpty()) {
-            val enriched = items.map { TvMetadataScraper.enrich(context, it) }
-            if (enriched != items) {
-                items = enriched
-            } else {
-                TvMetadataScraper.enqueue(context, items)
+        // 扫描期间不做全量 enrich/enqueue：publish 每批都触发全表映射+
+        // 入队检查会挤占主线程，遥控按键排队表现为焦点卡死；扫完
+        // isScanning 翻转后本效应重跑，一次补齐。防抖合并连续 publish。
+        if (items.isEmpty() || isScanning) return@LaunchedEffect
+        delay(800L)
+        try {
+            val snapshot = items
+            val enriched = withContext(Dispatchers.Default) {
+                snapshot.map { TvMetadataScraper.enrich(context, it) }
             }
+            if (enriched != snapshot) {
+                // 期间墙面又变了就不覆盖新墙，下一轮效应再合并。
+                if (items == snapshot) items = enriched
+            } else {
+                withContext(Dispatchers.Default) {
+                    TvMetadataScraper.enqueue(context, snapshot)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            tvAppendLibraryErrorLog(context, "enrich", e)
         }
     }
     // 刮削新结果到达：重新合并上墙；空集表示整库重刮请求，重新入队。
@@ -364,13 +438,28 @@ fun TvMediaLibraryScreen(
     DisposableEffect(Unit) {
         TvMetadataScraper.onResultsUpdated = { _ ->
             scope.launch {
-                val current = latestItems
-                if (current.isNotEmpty()) {
-                    val enriched = current.map {
-                        TvMetadataScraper.enrich(context, it)
+                // 刮削回调节流：批量结果连续到达时只合并最后一轮，
+                // 映射移出主线程，异常隔离不崩页。
+                delay(600L)
+                try {
+                    val current = latestItems
+                    if (current.isNotEmpty()) {
+                        val enriched = withContext(Dispatchers.Default) {
+                            current.map {
+                                TvMetadataScraper.enrich(context, it)
+                            }
+                        }
+                        if (enriched != current && latestItems == current) {
+                            items = enriched
+                        }
+                        withContext(Dispatchers.Default) {
+                            TvMetadataScraper.enqueue(context, enriched)
+                        }
                     }
-                    if (enriched != current) items = enriched
-                    TvMetadataScraper.enqueue(context, enriched)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    tvAppendLibraryErrorLog(context, "scrape-callback", e)
                 }
             }
         }
@@ -410,7 +499,12 @@ fun TvMediaLibraryScreen(
      * 单挂载重扫只替换该挂载结果。WebDAV 走 scanIncremental 边扫边上墙
      * （批次回调切主线程 + 进度），目录缓存复用，探测路径自动填回保存。
      */
-    fun triggerScan(targets: List<TvMount> = mounts, onlyMountId: String? = null) {
+    fun triggerScan(
+        targets: List<TvMount> = mounts,
+        onlyMountId: String? = null,
+        // 手动刷新=true：WebDAV 不读目录缓存真全量；自动增量=false。
+        fullRefresh: Boolean = false
+    ) {
         val enabled = targets.filter {
             it.enabled && (onlyMountId == null || it.id == onlyMountId)
         }
@@ -443,19 +537,78 @@ fun TvMediaLibraryScreen(
             val partialWarnings = mutableListOf<String>()
             var anyFailedOrPartial = false
             var lastPublishMs = 0L
-            fun publish() {
+            // 扫描中稳定顺序：已上墙条目位置不动，新条目追加在后；
+            // 每批按 updatedAt 重排会让焦点卡在遥控下漂移/丢失，
+            // 表现为方向键失效。全部扫完才 final 一次排序。
+            var stableOrder = items.map { it.id }
+            var lastPartialSaveMs = 0L
+            var partialSaveJob: Job? = null
+            // 增量合并：新扫条目按 id 覆盖旧条目，旧条目保留；
+            // 已删除条目只在该挂载完整扫描 SUCCESS 整表替换时移除，
+            // partial/失败/扫描中途绝不让墙面数量回退从头涨。
+            fun mergeMountItems(
+                mountId: String, fresh: List<TvMediaItem>
+            ): List<TvMediaItem> {
+                val byId = LinkedHashMap<String, TvMediaItem>()
+                oldWall[mountId].orEmpty().forEach { byId[it.id] = it }
+                fresh.forEach { byId[it.id] = it }
+                return byId.values.toList()
+            }
+            fun publish(final: Boolean = false) {
                 if (!TvMountScanGate.isCurrent(gateToken)) return
-                items = byMount.values.flatten()
-                    .distinctBy { it.id }
-                    .sortedByDescending { it.updatedAt }
+                val merged = byMount.values.flatten().distinctBy { it.id }
+                items = if (final) {
+                    merged.sortedByDescending { it.updatedAt }
+                } else {
+                    val rank = HashMap<String, Int>(stableOrder.size)
+                    stableOrder.forEachIndexed { idx, id -> rank[id] = idx }
+                    merged.sortedWith(
+                        compareBy<TvMediaItem> { rank[it.id] ?: Int.MAX_VALUE }
+                            .thenByDescending { it.updatedAt }
+                    )
+                }
+                stableOrder = items.map { it.id }
                 lastPublishMs = System.currentTimeMillis()
+                // partial 节流落盘（8 秒一次，IO 线程序列化）：
+                // 崩溃/退出后下次打开显示已扫部分，不从零开始；
+                // complete=false 如实标注未完成，不冒充完整扫描。
+                if (!final && items.isNotEmpty() &&
+                    lastPublishMs - lastPartialSaveMs >= 8_000L
+                ) {
+                    lastPartialSaveMs = lastPublishMs
+                    val snapshot = items
+                    val mountsSnapshot = mounts
+                    partialSaveJob = scope.launch {
+                        try {
+                            TvLibraryCache.save(
+                                context, mountsSnapshot, snapshot,
+                                complete = false
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            tvAppendLibraryErrorLog(
+                                context, "cache-partial-save", e
+                            )
+                        }
+                    }
+                }
             }
             fun publishThrottled() {
-                if (System.currentTimeMillis() - lastPublishMs >= 500L) publish()
+                if (System.currentTimeMillis() - lastPublishMs >= 1500L) {
+                    publish()
+                }
             }
             // recordScan 只合并 lastScan 到最新落盘列表，防旧快照覆盖并发改动。
             fun recordScan(mount: TvMount, ok: Boolean, message: String) {
-                val merged = tvRecordMountScan(context, mount.id, message, mount)
+                val merged = try {
+                    tvRecordMountScan(context, mount.id, message, mount)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    tvAppendLibraryErrorLog(context, "record-scan", e)
+                    null
+                }
                 if (merged != null) {
                     mounts = merged
                 } else {
@@ -472,9 +625,12 @@ fun TvMediaLibraryScreen(
                 }
             }
             try {
+                // 目录缓存跨重启载入后再扫，ETag 增量校验才生效。
+                TvWebDavSharedCache.ensureLoaded(context)
                 for (mount in enabled) {
                     if (!TvMountScanGate.isCurrent(gateToken)) break
                     statusText = "${mount.displayName()}：正在扫描，已显示 ${items.size} 部"
+                    try {
                     when (mount.type) {
                         TvMountType.WEBDAV -> {
                             val batchItems = mutableListOf<TvMediaItem>()
@@ -495,7 +651,8 @@ fun TvMediaLibraryScreen(
                                 concurrency = 6,
                                 maxDirs = 100_000,
                                 cache = webDavDirCache,
-                                context = context
+                                context = context,
+                                forceRefresh = fullRefresh
                             ) { batch, progress ->
                                 synchronized(batchItems) {
                                     batchItems.addAll(mapWebDavItems(batch))
@@ -505,12 +662,14 @@ fun TvMediaLibraryScreen(
                                         return@launch
                                     }
                                     if (System.currentTimeMillis() -
-                                        lastPublishMs >= 500L
+                                        lastPublishMs >= 1500L
                                     ) {
-                                        byMount[mount.id] =
+                                        byMount[mount.id] = mergeMountItems(
+                                            mount.id,
                                             synchronized(batchItems) {
                                                 batchItems.toList()
                                             }
+                                        )
                                         publish()
                                         statusText =
                                             "${mount.displayName()}：正在扫描，" +
@@ -532,7 +691,8 @@ fun TvMediaLibraryScreen(
                                 }
                                 TvWebDavScanStatus.PARTIAL -> {
                                     anyFailedOrPartial = true
-                                    byMount[mount.id] = mapped
+                                    byMount[mount.id] =
+                                        mergeMountItems(mount.id, mapped)
                                     publish()
                                 }
                                 TvWebDavScanStatus.SUCCESS -> {
@@ -646,7 +806,8 @@ fun TvMediaLibraryScreen(
                                     }
                                 ) { batch ->
                                     if (TvMountScanGate.isCurrent(gateToken)) {
-                                        byMount[mount.id] = batch
+                                        byMount[mount.id] =
+                                            mergeMountItems(mount.id, batch)
                                         publishThrottled()
                                         statusText =
                                             "${mount.displayName()}：正在扫描，" +
@@ -668,7 +829,9 @@ fun TvMediaLibraryScreen(
                                 }
                                 TvLibraryFetchStatus.PARTIAL -> {
                                     anyFailedOrPartial = true
-                                    byMount[mount.id] = result.items
+                                    byMount[mount.id] = mergeMountItems(
+                                        mount.id, result.items
+                                    )
                                     publish()
                                     partialWarnings.add(
                                         "${mount.displayName()}：结果不完整" +
@@ -734,7 +897,8 @@ fun TvMediaLibraryScreen(
                                 onTruncated = { localTruncated = true }
                             ) { batch ->
                                 if (TvMountScanGate.isCurrent(gateToken)) {
-                                    byMount[mount.id] = batch
+                                    byMount[mount.id] =
+                                        mergeMountItems(mount.id, batch)
                                     publishThrottled()
                                     statusText =
                                         "${mount.displayName()}：正在扫描，" +
@@ -745,9 +909,12 @@ fun TvMediaLibraryScreen(
                                 anyFailedOrPartial = true
                                 publish()
                             } else {
-                                // 真空目录 SUCCESS 清墙；截断 PARTIAL 标注。
+                                // 真空目录 SUCCESS 清墙；截断 PARTIAL
+                                // 与旧墙合并保留，不误删未扫到条目。
                                 if (localTruncated) anyFailedOrPartial = true
-                                byMount[mount.id] = scanned
+                                byMount[mount.id] = if (localTruncated) {
+                                    mergeMountItems(mount.id, scanned)
+                                } else scanned
                                 publish()
                             }
                             if (localTruncated) {
@@ -783,14 +950,54 @@ fun TvMediaLibraryScreen(
                             )
                         }
                     }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // 单挂载异常隔离：保留该挂载旧墙、如实报错、
+                        // 继续扫其他挂载，绝不整页崩溃退出。
+                        tvAppendLibraryErrorLog(context, "scan-mount", e)
+                        anyFailedOrPartial = true
+                        // 保留已合并的 partial（旧墙+已扫），不回退。
+                        if (byMount[mount.id] == null) {
+                            byMount[mount.id] = oldWall[mount.id].orEmpty()
+                        }
+                        publish()
+                        runCatching {
+                            recordScan(
+                                mount, false,
+                                "扫描异常，已保留上次结果（日志已落盘）"
+                            )
+                        }
+                    }
                 }
-                // 只有全 SUCCESS 才整表写缓存；FAILED/PARTIAL 不覆盖旧全量缓存。
-                if (!anyFailedOrPartial &&
-                    TvMountScanGate.isCurrent(gateToken)
-                ) {
-                    TvLibraryCache.save(
-                        context, TvMountStore.load(context), items
-                    )
+                publish(final = true)
+                // 目录缓存兜底落盘，下次打开增量校验跨重启可用。
+                try {
+                    TvWebDavSharedCache.flush(context)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    tvAppendLibraryErrorLog(context, "dir-cache-flush", e)
+                }
+                // 结果必落盘：全量完整成功才标 complete；partial/失败
+                // 保存已合并墙面并标未完成，下次打开不从零开始。
+                // 单挂载成功保留此前完整性（其他挂载状态未变）。
+                // 等在途 partial 保存落盘，避免其迟到覆盖 complete 标记。
+                partialSaveJob?.join()
+                if (TvMountScanGate.isCurrent(gateToken)) {
+                    val nowComplete = !anyFailedOrPartial &&
+                        (onlyMountId == null || cacheComplete)
+                    try {
+                        TvLibraryCache.save(
+                            context, TvMountStore.load(context), items,
+                            complete = nowComplete
+                        )
+                        cacheComplete = nowComplete
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        tvAppendLibraryErrorLog(context, "cache-save", e)
+                    }
                 }
                 val baseStatus = when {
                     errors.isNotEmpty() && items.isNotEmpty() ->
@@ -808,7 +1015,31 @@ fun TvMediaLibraryScreen(
                 } ?: baseStatus
             } catch (e: CancellationException) {
                 statusText = "扫描已取消，已显示 ${items.size} 部（保留已扫结果）"
+                // 取消也落盘已扫部分（标未完成），下次打开续显不重扫。
+                withContext(NonCancellable) {
+                    partialSaveJob?.join()
+                    try {
+                        if (items.isNotEmpty()) {
+                            TvLibraryCache.save(
+                                context, TvMountStore.load(context), items,
+                                complete = false
+                            )
+                            cacheComplete = false
+                        }
+                        TvWebDavSharedCache.flush(context)
+                    } catch (ignored: Exception) {
+                        tvAppendLibraryErrorLog(
+                            context, "cache-cancel-save", ignored
+                        )
+                    }
+                }
                 throw e
+            } catch (e: Exception) {
+                // 扫描兜底：任何未预期异常只报错保留墙面，不崩溃退出，
+                // 不报成功；日志落盘供下次定位。
+                tvAppendLibraryErrorLog(context, "scan", e)
+                statusText = "扫描异常，已显示 ${items.size} 部" +
+                    "（保留已扫结果，日志已落盘）"
             } finally {
                 isScanning = false
                 TvMountScanGate.release(gateToken)
@@ -880,18 +1111,38 @@ fun TvMediaLibraryScreen(
 
     LaunchedEffect(Unit) {
         TvMediaServerClient.bindContext(context)
+        TvWebDavSharedCache.bind(context)
         // 旧单 WebDAV 配置只在挂载 save 回读校验通过后由 store 清理，
         // 进页面禁止无条件清（迁移未落盘时会丢旧配置）。
-        // 先上缓存墙，后台增量刷新，禁止白屏全量重扫。
+        // 打开先上缓存墙；自动扫描策略克制，禁止每次打开全量重扫：
+        // 缓存为空/上次未完成/距上次完整扫描超 12 小时才后台增量，
+        // 完整且新鲜只显示缓存（手动「刷新扫描」才全量）。
         // 缓存墙只保留启用且仍存在的挂载条目（停用/删除即撤墙）。
         initialCacheLoaded = true
         val enabledMountIds = mounts.filter { it.enabled }
             .map { it.id }.toSet()
-        val cached = TvLibraryCache.load(context, mounts)
+        val snapshot = TvLibraryCache.loadSnapshot(context, mounts)
+        val cached = snapshot.items
             .filter { mountIdOf(it) in enabledMountIds }
+        cacheComplete = snapshot.complete
         if (cached.isNotEmpty()) {
-            items = cached
-            statusText = "已显示上次扫描的 ${cached.size} 部，正在后台刷新..."
+            items = cached.sortedByDescending { it.updatedAt }
+        }
+        val staleMs = 12L * 60 * 60 * 1000
+        val needAutoScan = enabledMountIds.isNotEmpty() && (
+            cached.isEmpty() || !snapshot.complete ||
+                System.currentTimeMillis() - snapshot.lastCompleteAtMs > staleMs
+            )
+        if (cached.isNotEmpty()) {
+            statusText = when {
+                !snapshot.complete ->
+                    "上次扫描未完成，已显示 ${cached.size} 部，" +
+                        "正在后台增量续扫..."
+                needAutoScan ->
+                    "已显示上次扫描的 ${cached.size} 部，" +
+                        "正在后台增量检查..."
+                else -> "已显示上次扫描的 ${cached.size} 部"
+            }
         }
         val directType = initialMountType?.let { raw ->
             TvMountType.values().firstOrNull {
@@ -912,7 +1163,7 @@ fun TvMediaLibraryScreen(
             showMountManager = true
             openAddForm(directType)
         }
-        triggerScan()
+        if (needAutoScan) triggerScan()
     }
     DisposableEffect(Unit) {
         onDispose { scanJob?.cancel() }
@@ -941,13 +1192,17 @@ fun TvMediaLibraryScreen(
         val base = if (securityUnlocked) items else items.filter { item ->
             !tvIsProtectedItem(context, item)
         }
-        base.sortedByDescending { it.updatedAt }
+        // 顺序由 publish/缓存加载决定，扫描中不再重排（焦点稳定）；
+        // 真重复（同挂载同地址）只留一张。
+        tvDedupeLibraryItems(base)
     }
     val selectedItem = visibleItems.firstOrNull { it.id == selectedId }
         ?: visibleItems.firstOrNull()
     // 快速移动防抖：停稳 450ms 才拉流预览，详情随选中同步切换。
-    LaunchedEffect(selectedItem?.id) {
-        if (selectedItem == null) {
+    LaunchedEffect(selectedItem?.id, isScanning) {
+        // 扫描期间不拉流预览：与扫描抢带宽/解码器是卡顿与崩溃
+        // 嫌疑之一；只显示海报背景，扫完恢复停稳预览。
+        if (selectedItem == null || isScanning) {
             previewId = null
         } else {
             delay(450L)
@@ -955,12 +1210,34 @@ fun TvMediaLibraryScreen(
         }
     }
     val previewItem = visibleItems.firstOrNull { it.id == previewId }
+    var initialWallFocusDone by remember { mutableStateOf(false) }
     LaunchedEffect(visibleItems.isEmpty(), showMountManager) {
-        if (!showMountManager && editingMount == null) {
-            delay(80L)
-            if (lastFocusedItemId == null) {
-                runCatching { initialFocus.requestFocus() }
+        if (!showMountManager && editingMount == null &&
+            !initialWallFocusDone
+        ) {
+            // 只在墙面首次出现时请求焦点（未组合完成则短重试）；
+            // 扫描 publish 不再抢焦点、不随首项漂移。
+            var attempt = 0
+            while (attempt < 12 && lastFocusedItemId == null &&
+                !initialWallFocusDone
+            ) {
+                delay(90L)
+                attempt++
+                val firstId = visibleItems.firstOrNull()?.id
+                val target = firstId?.let { cardFocusRequesters[it] }
+                val ok = target != null &&
+                    runCatching { target.requestFocus() }.isSuccess
+                if (ok || lastFocusedItemId != null) {
+                    initialWallFocusDone = true
+                } else if (visibleItems.isEmpty() && attempt >= 3) {
+                    if (runCatching { initialFocus.requestFocus() }
+                            .isSuccess
+                    ) {
+                        initialWallFocusDone = true
+                    }
+                }
             }
+            if (lastFocusedItemId != null) initialWallFocusDone = true
         }
     }
 
@@ -982,7 +1259,7 @@ fun TvMediaLibraryScreen(
                 playUrl = previewEpisode.second,
                 headers = previewItem.headers,
                 resumeMs = previewEpisode.third,
-                active = !overlayOpen,
+                active = !overlayOpen && !isScanning,
                 modifier = Modifier.fillMaxSize(),
                 verifyCert = previewConfig.verifyCert,
                 digestUsername = previewConfig.username,
@@ -990,17 +1267,18 @@ fun TvMediaLibraryScreen(
             )
         } else if (selectedItem != null && selectedItem.posterUrl.isNotBlank()) {
             TvLibraryPoster(
-                selectedItem, Modifier.fillMaxSize(),
-                config = posterConfigFor(selectedItem), maxWidth = 1280
+                selectedItem,
+                Modifier.fillMaxSize().graphicsLayer { alpha = 0.5f },
+                config = posterConfigFor(selectedItem), maxWidth = 960
             )
         }
         Box(
             modifier = Modifier.fillMaxSize().background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF0B0E14).copy(alpha = 0.62f),
-                        Color(0xFF0B0E14).copy(alpha = 0.45f),
-                        Color(0xFF0B0E14).copy(alpha = 0.90f)
+                        Color(0xFF0B0E14).copy(alpha = 0.80f),
+                        Color(0xFF0B0E14).copy(alpha = 0.68f),
+                        Color(0xFF0B0E14).copy(alpha = 0.95f)
                     )
                 )
             )
@@ -1038,7 +1316,7 @@ fun TvMediaLibraryScreen(
                         scanJob?.cancel()
                     }
                     } else {
-                        TvActionCapsule("刷新扫描") { triggerScan() }
+                        TvActionCapsule("刷新扫描") { triggerScan(fullRefresh = true) }
                     }
                     TvActionCapsule("挂载管理（${mounts.size}）") {
                         showMountManager = true
@@ -1129,12 +1407,8 @@ fun TvMediaLibraryScreen(
                             item = item,
                             config = posterConfigFor(item),
                             modifier = Modifier.focusRequester(
-                                if (item.id == visibleItems.first().id) {
-                                    initialFocus
-                                } else {
-                                    cardFocusRequesters.getOrPut(item.id) {
-                                        FocusRequester()
-                                    }
+                                cardFocusRequesters.getOrPut(item.id) {
+                                    FocusRequester()
                                 }
                             ),
                             isFavorite = filmFavoriteIds.contains(item.id),
@@ -1175,7 +1449,10 @@ fun TvMediaLibraryScreen(
                         // 停用即撤墙（影视库）+ 清缓存条目。
                         items = items.filter { mountIdOf(it) != mount.id }
                         scope.launch {
-                            TvLibraryCache.save(context, next, items)
+                            TvLibraryCache.save(
+                                context, next, items,
+                                complete = cacheComplete
+                            )
                         }
                         statusText = "已停用挂载：${mount.displayName()}，影片已撤下"
                     } else {
@@ -1198,7 +1475,11 @@ fun TvMediaLibraryScreen(
                             }
                         }
                     }
-                    scope.launch { TvLibraryCache.save(context, next, items) }
+                    scope.launch {
+                        TvLibraryCache.save(
+                            context, next, items, complete = cacheComplete
+                        )
+                    }
                     statusText =
                         "已删除挂载：${mount.displayName()}（收藏将标记来源已删除）"
                 },
@@ -1210,11 +1491,13 @@ fun TvMediaLibraryScreen(
                 onRenameLocal = { mount -> localRenameTarget = mount },
                 onRescanMount = { mount ->
                     showMountManager = false
-                    triggerScan(mounts, onlyMountId = mount.id)
+                    triggerScan(
+                        mounts, onlyMountId = mount.id, fullRefresh = true
+                    )
                 },
                 onRescanAll = {
                     showMountManager = false
-                    triggerScan()
+                    triggerScan(fullRefresh = true)
                 }
             )
         }
@@ -1607,7 +1890,8 @@ internal fun TvPosterCard(
             } else {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        item.title.take(2), color = Color(0x66FFFFFF),
+                        tvDisplayTitle(item).take(2),
+                        color = Color(0x66FFFFFF),
                         fontSize = 26.sp, fontWeight = FontWeight.Bold
                     )
                 }
@@ -1640,7 +1924,7 @@ internal fun TvPosterCard(
         }
         Spacer(modifier = Modifier.height(7.dp))
         Text(
-            item.title,
+            tvDisplayTitle(item),
             color = if (isFocused) Color.White else Color(0xE6FFFFFF),
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -1671,28 +1955,25 @@ internal fun TvActionCapsule(
             .then(
                 when {
                     // 全局只有一个焦点高亮：实心只给真焦点，hover 只弱高亮，
-                    // accent 非焦点只浅色强调+描边，不得与焦点同色实心。
+                    // accent 非焦点只浅青强调，不得与焦点同色实心。
                     focused -> Modifier.clip(RoundedCornerShape(18.dp))
                         .background(Color(0xFF38E1FF).copy(alpha = 0.92f))
                     accent -> Modifier.clip(RoundedCornerShape(18.dp))
                         .background(Color(0xFF38E1FF).copy(alpha = 0.14f))
                     hovered -> Modifier.clip(RoundedCornerShape(18.dp))
                         .background(Color.White.copy(alpha = 0.14f))
-                    else -> Modifier.tvGlassSurface(
-                        LocalTvGlassSpec.current, 18,
-                        Color(0xFF232838).copy(alpha = 0.88f)
-                    )
+                    // 未聚焦无底托：只留文字融入整屏背景，聚焦才高亮。
+                    else -> Modifier
                 }
             )
             .border(
                 when {
                     focused -> 2.dp
-                    accent || hovered -> 1.dp
+                    hovered -> 1.dp
                     else -> 0.dp
                 },
                 when {
                     focused -> Color(0xFF38E1FF)
-                    accent -> Color(0xFF38E1FF).copy(alpha = 0.45f)
                     hovered -> Color.White.copy(alpha = 0.30f)
                     else -> Color.Transparent
                 },

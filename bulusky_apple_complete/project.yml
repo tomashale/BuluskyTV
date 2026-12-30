@@ -32,7 +32,8 @@ targets:
         CFBundleDisplayName: Bulusky
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         NSCameraUsageDescription: 扫码同步订阅到另一台设备
         NSLocalNetworkUsageDescription: 通过局域网扫码同步订阅与喜欢列表
         NSAppTransportSecurity:
@@ -63,7 +64,8 @@ targets:
         CFBundleDisplayName: Bulusky
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         NSCameraUsageDescription: 扫码同步订阅到另一台设备
         NSLocalNetworkUsageDescription: 通过局域网扫码同步订阅与喜欢列表
         NSAppTransportSecurity:

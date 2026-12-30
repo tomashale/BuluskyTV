@@ -51,9 +51,17 @@ private struct BuluskyManagedAVSurface: View {
     @Binding var isPlaying: Bool
     var onError: (String) -> Void
     var onBufferingChange: (Bool) -> Void
+    var onEnded: () -> Void = {}
+    // Settings wiring (播放与画质 / 声音与字幕): real player parameters.
+    var maxResolution: CGSize? = nil
+    var forwardBufferSeconds: Double = 8
+    var volume: Double = 1.0
+    var subtitleEnabled: Bool = true
+    var audioLanguage: String = ""
 
     @State private var player: AVPlayer?
     @State private var statusObservation: NSKeyValueObservation?
+    @State private var endObserver: NSObjectProtocol?
 
     var body: some View {
         Group {
@@ -69,6 +77,10 @@ private struct BuluskyManagedAVSurface: View {
         .onDisappear {
             statusObservation?.invalidate()
             statusObservation = nil
+            if let endObserver {
+                NotificationCenter.default.removeObserver(endObserver)
+            }
+            endObserver = nil
             player?.pause()
             player = nil
         }
@@ -77,6 +89,31 @@ private struct BuluskyManagedAVSurface: View {
                 player?.play()
             } else {
                 player?.pause()
+            }
+        }
+    }
+
+    /// Subtitle on/off and audio-language preference against the asset's
+    /// real media selection groups; absent tracks keep the default.
+    private func applyTrackPreferences(item: AVPlayerItem) {
+        let asset = item.asset
+        Task {
+            if let legible = try? await asset.loadMediaSelectionGroup(for: .legible) {
+                if subtitleEnabled {
+                    if item.currentMediaSelection.selectedMediaOption(in: legible) == nil,
+                       let first = legible.options.first {
+                        item.select(first, in: legible)
+                    }
+                } else {
+                    item.select(nil, in: legible)
+                }
+            }
+            if !audioLanguage.isEmpty,
+               let audible = try? await asset.loadMediaSelectionGroup(for: .audible),
+               let match = audible.options.first(where: {
+                   $0.locale?.language.languageCode?.identifier == audioLanguage
+               }) {
+                item.select(match, in: audible)
             }
         }
     }
@@ -95,9 +132,22 @@ private struct BuluskyManagedAVSurface: View {
             )
             item = AVPlayerItem(asset: asset)
         }
-        item.preferredForwardBufferDuration = 8
+        item.preferredForwardBufferDuration = forwardBufferSeconds
+        if let maxResolution {
+            item.preferredMaximumResolution = maxResolution
+        }
+        applyTrackPreferences(item: item)
 
         let newPlayer = AVPlayer(playerItem: item)
+        newPlayer.volume = Float(volume)
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+        ) { _ in
+            onEnded()
+        }
         statusObservation = item.observe(\.status, options: [.new, .initial]) { observed, _ in
             DispatchQueue.main.async {
                 switch observed.status {
@@ -180,7 +230,11 @@ struct BuluskyPlayerSurface: View {
             isBuffering = state.selectedChannel != nil
             softRetried = false
             if let channel = state.selectedChannel {
-                softDecode = state.prefersSoftDecode(channel)
+                switch state.decodeMode {
+                case .software: softDecode = true
+                case .hardware: softDecode = false
+                case .smart: softDecode = state.prefersSoftDecode(channel)
+                }
             }
             revealHUDTemporarily()
         }
@@ -212,6 +266,7 @@ struct BuluskyPlayerSurface: View {
                 url: url,
                 httpHeaders: channel.httpHeaders,
                 softDecode: softDecode,
+                networkCachingMs: state.bufferMode.vlcNetworkCachingMs,
                 isPlaying: $isPlaying,
                 onError: { msg in
                     handlePlaybackError(msg, channel: channel, route: route)
@@ -237,7 +292,13 @@ struct BuluskyPlayerSurface: View {
                     if !buffering && playbackError == nil && isPlaying {
                         state.recordPlaybackSuccess(channel)
                     }
-                }
+                },
+                onEnded: { state.handlePlaybackEnded() },
+                maxResolution: state.qualityPreset.maxResolution,
+                forwardBufferSeconds: state.bufferMode.forwardBufferSeconds,
+                volume: state.defaultVolume,
+                subtitleEnabled: state.subtitleEnabled,
+                audioLanguage: state.audioLanguage
             )
             .id(playerID)
         }
@@ -251,7 +312,13 @@ struct BuluskyPlayerSurface: View {
             },
             onBufferingChange: { buffering in
                 isBuffering = buffering
-            }
+            },
+            onEnded: { state.handlePlaybackEnded() },
+            maxResolution: state.qualityPreset.maxResolution,
+            forwardBufferSeconds: state.bufferMode.forwardBufferSeconds,
+            volume: state.defaultVolume,
+            subtitleEnabled: state.subtitleEnabled,
+            audioLanguage: state.audioLanguage
         )
         .id(playerID)
         #endif

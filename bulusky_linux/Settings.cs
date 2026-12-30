@@ -9,11 +9,19 @@ namespace Bulusky.Linux;
 public sealed class MountConfig
 {
     public string Name { get; set; } = "";
-    /// <summary>WebDAV | Emby | Jellyfin | Local</summary>
+    /// <summary>WebDAV | Emby | Jellyfin | FnOS | UGREEN | ZSpace | Local
+    /// (SMB is listed in the form but not wired up and never saved).</summary>
     public string Kind { get; set; } = "WebDAV";
     public string Url { get; set; } = "";
     public string Username { get; set; } = "";
     public string PasswordEncrypted { get; set; } = "";
+    /// <summary>Disabled mounts are kept but not scanned and their wall
+    /// items are withdrawn. Old configs without the field default to true.</summary>
+    public bool Enabled { get; set; } = true;
+    /// <summary>TLS certificate verification for this mount only. UGREEN
+    /// self-signed setups may turn it off; default stays on and old
+    /// configs without the field are treated as on (never downgraded).</summary>
+    public bool VerifyCert { get; set; } = true;
 }
 
 public sealed class AppSettings
@@ -40,6 +48,12 @@ public sealed class AppSettings
     // Smart decode: hard decode first, soft retry; per-channel memory of the
     // mode that last produced a picture (channel name -> "soft"/"hard").
     public bool HardwareDecodePreferred { get; set; } = true;
+
+    // Playback & quality (settings category 1): quality only ever picks a
+    // real existing route whose name carries that marker, never upscales;
+    // buffer maps to the LibVLC network-caching option.
+    public string PreferredQuality { get; set; } = "Auto"; // Auto|720|1080|2K|4K
+    public string BufferMode { get; set; } = "Balanced"; // LowLatency|Balanced|Smooth
     public Dictionary<string, string> ChannelDecodeMode { get; set; } = new();
 
     public List<MountConfig> Mounts { get; set; } = new();
@@ -77,6 +91,18 @@ public sealed class AppSettings
         foreach (var kv in DefaultShortcuts())
             if (!Shortcuts.ContainsKey(kv.Key)) Shortcuts[kv.Key] = kv.Value;
         if (AppearanceMode is not ("Glass" or "Normal" or "System")) AppearanceMode = "Glass";
+        if (PreferredQuality is not ("Auto" or "720" or "1080" or "2K" or "4K"))
+            PreferredQuality = "Auto";
+        if (BufferMode is not ("LowLatency" or "Balanced" or "Smooth"))
+            BufferMode = "Balanced";
+        foreach (var mount in Mounts)
+        {
+            if (mount.Name is null) mount.Name = "";
+            if (mount.Kind is null) mount.Kind = "WebDAV";
+            if (mount.Url is null) mount.Url = "";
+            if (mount.Username is null) mount.Username = "";
+            if (mount.PasswordEncrypted is null) mount.PasswordEncrypted = "";
+        }
         GlassStrengthPercent = Math.Clamp(GlassStrengthPercent, 0, 100);
         SubscriptionUpdateIntervalHours = Math.Clamp(SubscriptionUpdateIntervalHours, 1, 168);
         Volume = Math.Clamp(Volume, 0, 100);
@@ -132,6 +158,18 @@ public static class CredentialVault
             }
         }
         catch { /* fall through and regenerate */ }
+        if (File.Exists(path))
+        {
+            // Existing key is unreadable/wrong length: keep it aside for
+            // manual recovery instead of silently destroying the only key
+            // that could decrypt stored passwords.
+            try
+            {
+                File.Move(path, path + ".corrupt-" +
+                    DateTime.UtcNow.ToString("yyyyMMddHHmmss"));
+            }
+            catch { /* keep going */ }
+        }
         var key = RandomNumberGenerator.GetBytes(32);
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -171,15 +209,26 @@ public static class SettingsStore
     /// instead of silently overwriting the user's only copy.</summary>
     public static bool LoadFailed { get; private set; }
 
+    /// <summary>True when settings were recovered from settings.json.bak
+    /// because the main file was corrupt. The next Save must not copy the
+    /// corrupt main file over the good backup (audit P0: backup clobber).</summary>
+    public static bool RecoveredFromBackup { get; private set; }
+
     public static AppSettings Load()
     {
         LoadFailed = false;
+        RecoveredFromBackup = false;
         var main = TryLoad(FilePath);
         if (main is not null) { main.Normalize(); return main; }
         if (File.Exists(FilePath))
         {
             var backup = TryLoad(FilePath + ".bak");
-            if (backup is not null) { backup.Normalize(); return backup; }
+            if (backup is not null)
+            {
+                RecoveredFromBackup = true;
+                backup.Normalize();
+                return backup;
+            }
             LoadFailed = true;
         }
         var fresh = new AppSettings();
@@ -209,8 +258,24 @@ public static class SettingsStore
             LoadFailed = false;
         }
         var tmp = FilePath + ".tmp";
-        if (File.Exists(FilePath)) File.Copy(FilePath, FilePath + ".bak", true);
-        File.WriteAllText(tmp, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
+        // Only a parseable main file may become the backup. A corrupt main
+        // (or one we just recovered around) never overwrites a good .bak.
+        if (File.Exists(FilePath) && TryLoad(FilePath) is not null)
+            File.Copy(FilePath, FilePath + ".bak", true);
+        else if (RecoveredFromBackup && File.Exists(FilePath))
+        {
+            var aside = FilePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+            try { File.Move(FilePath, aside); } catch { /* keep going */ }
+        }
+        RecoveredFromBackup = false;
+        var json = JsonSerializer.Serialize(settings,
+            new JsonSerializerOptions { WriteIndented = true });
+        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+        {
+            var bytes = Encoding.UTF8.GetBytes(json);
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
         File.Move(tmp, FilePath, true);
     }
 }

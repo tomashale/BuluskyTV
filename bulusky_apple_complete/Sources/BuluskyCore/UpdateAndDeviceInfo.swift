@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 public struct DeviceVersionInfo: Equatable {
     public let platform: BuluskyPlatform
@@ -72,9 +75,15 @@ public enum UpdateEvaluator {
         guard manifest.versionCode > device.appVersionCode else {
             return UpdateCheckResult(hasUpdate: false, isCompatible: true, message: "当前已是最新版本 \(device.appVersionName)。", manifest: manifest)
         }
-        let hint = (device.platform == .ios || device.platform == .ipados)
-            ? "请前往 App Store 或 TestFlight 更新。"
-            : "请通过签名公证渠道（Sparkle/Developer ID 或 Mac App Store）更新。"
+        let hint: String
+        switch device.platform {
+        case .ios, .ipados, .tvos:
+            hint = "请下载未签名包，自行签名后安装（应用内不能直接安装）。"
+        case .macos:
+            hint = "请下载后手动替换应用（未签名包，首次打开需在系统设置中允许）。"
+        default:
+            hint = "请下载新版本后手动安装。"
+        }
         return UpdateCheckResult(
             hasUpdate: true,
             isCompatible: true,
@@ -93,5 +102,36 @@ public enum UpdateEvaluator {
             if va != vb { return va < vb ? -1 : 1 }
         }
         return 0
+    }
+}
+
+public extension BuluskyPlatform {
+    /// Compile-time platform of the running Apple app (tvOS included).
+    static var currentApple: BuluskyPlatform {
+        #if os(tvOS)
+        return .tvos
+        #elseif os(macOS)
+        return .macos
+        #elseif os(iOS)
+        #if targetEnvironment(macCatalyst)
+        return .macos
+        #else
+        return UIDevice.current.userInterfaceIdiom == .pad ? .ipados : .ios
+        #endif
+        #else
+        return .ios
+        #endif
+    }
+
+    var appleDisplayName: String {
+        switch self {
+        case .ios: return "iPhone"
+        case .ipados: return "iPad"
+        case .macos: return "macOS"
+        case .tvos: return "Apple TV"
+        case .androidMobile: return "Android 手机"
+        case .androidTV: return "Android TV"
+        case .windows: return "Windows"
+        }
     }
 }

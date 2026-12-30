@@ -47,29 +47,36 @@ struct IOSRootView: View {
             if isLandscape && state.selectedChannel != nil && selectedTab == 0 {
                 IOSImmersiveLiveView()
             } else {
+                // Five confirmed tabs: 直播 / 影视库 / 收藏 / 搜索 / 设置.
+                // Search appears exactly once (its own tab, no top search box).
                 TabView(selection: $selectedTab) {
                     IOSLiveTab(isWideFold: isWideFold)
                         .tabItem { Label("直播", systemImage: "play.tv.fill") }
                         .tag(0)
 
                     NavigationStack {
-                        VodHubView(store: vodStore)
+                        BuluskyLibraryView(state: state, formFactor: .phone)
                     }
-                    .tabItem { Label("点播", systemImage: "film.stack.fill") }
+                    .tabItem { Label("影视库", systemImage: "film.stack.fill") }
                     .tag(1)
 
                     NavigationStack {
-                        BuluskyMyView(state: state)
-                            .navigationTitle("我的")
+                        BuluskyFavoritesView(state: state, formFactor: .phone)
                     }
-                    .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
+                    .tabItem { Label("收藏", systemImage: "star.fill") }
                     .tag(2)
 
                     NavigationStack {
-                        BuluskySettingsView(state: state)
+                        BuluskySearchView(state: state, formFactor: .phone)
+                    }
+                    .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+                    .tag(3)
+
+                    NavigationStack {
+                        BuluskySettingsView(state: state, formFactor: .phone)
                     }
                     .tabItem { Label("设置", systemImage: "gearshape.fill") }
-                    .tag(3)
+                    .tag(4)
                 }
                 .tint(BuluskyTheme.accent)
             }
@@ -123,8 +130,8 @@ private struct IOSLiveTab: View {
 
     var body: some View {
         NavigationStack {
+            ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
-                BuluskyFloatingTopBar(title: "直播")
                 if isWideFold {
                     HStack(spacing: 0) {
                         channelList
@@ -137,6 +144,12 @@ private struct IOSLiveTab: View {
                         .frame(height: 220)
                     channelList
                 }
+            }
+            // Phone top bar removed entirely: icon only, floating top-left,
+            // no letters, no tray. Hidden while a channel is playing.
+            if state.selectedChannel == nil {
+                BuluskyFloatingIcon()
+            }
             }
             .background(BuluskyAmbientBackground())
             .navigationBarTitleDisplayMode(.inline)

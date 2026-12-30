@@ -4,7 +4,10 @@ import android.content.Context
 import android.util.Log
 import com.bulusky.tv.core.PlaybackUrlSafety
 import android.util.Base64
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -13,6 +16,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -152,11 +158,161 @@ object TvCrypto {
 }
 
 /**
- * WebDAV 目录缓存共享实例：主屏扫描与影视库扫描共用同一内存缓存，
- * 跨页面复用已扫目录（ETag/修改时间校验），不落盘、不含地址账号明文键。
+ * WebDAV 目录缓存共享实例：主屏扫描与影视库扫描共用同一缓存，
+ * 跨页面/跨重启复用已扫目录（ETag/修改时间校验，命中只发 Depth:0
+ * 校验、跳过 Depth:1 全量拉取与 NFO 拉取）。
+ * v20：目录缓存加密落盘（TvCrypto AES-GCM，与影视库缓存同口径），
+ * 键为不透明哈希，条目含播放地址/headers 只存密文；put 后 5 秒
+ * 窗口节流保存（IO 线程），扫描结束 flush 兜底。落盘失败只丢缓存，
+ * 不影响扫描结果与用户配置。
  */
 object TvWebDavSharedCache {
-    val cache: TvWebDavMemoryCache = TvWebDavMemoryCache()
+    val cache: TvWebDavMemoryCache =
+        TvWebDavMemoryCache(onPut = { markDirty() })
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var loaded = false
+    private val loadMutex = Mutex()
+    private val saveMutex = Mutex()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var saveJob: Job? = null
+    private var dirty = false
+
+    private fun cacheFile(context: Context) =
+        java.io.File(context.filesDir, "bulusky_tv_dav_dir_cache.enc")
+
+    fun bind(context: Context) {
+        if (appContext == null) appContext = context.applicationContext
+        if (!loaded) {
+            scope.launch { ensureLoaded(context) }
+        }
+    }
+
+    /** 扫描前调用：等落盘目录缓存载入内存再扫，增量校验才真正跨重启。 */
+    suspend fun ensureLoaded(context: Context) {
+        if (appContext == null) appContext = context.applicationContext
+        if (loaded) return
+        loadMutex.withLock {
+            if (loaded) return
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = cacheFile(context)
+                    if (file.isFile) {
+                        val json = TvCrypto.decryptOrNull(
+                            file.readText(Charsets.UTF_8)
+                        )
+                        if (json != null) {
+                            val root = JSONObject(json)
+                            val keys = root.keys()
+                            while (keys.hasNext()) {
+                                val key = keys.next()
+                                val o = root.optJSONObject(key) ?: continue
+                                val childArr = o.optJSONArray("child")
+                                val child = if (childArr == null) {
+                                    emptyList()
+                                } else {
+                                    (0 until childArr.length()).map {
+                                        childArr.optString(it)
+                                    }.filter { it.isNotBlank() }
+                                }
+                                val itemsArr = o.optJSONArray("items")
+                                val items = if (itemsArr == null) {
+                                    emptyList()
+                                } else {
+                                    (0 until itemsArr.length()).mapNotNull {
+                                        itemsArr.optJSONObject(it)?.let { obj ->
+                                            tvMediaItemFromJson(obj)
+                                        }
+                                    }
+                                }
+                                // 只补空位：载入期间新扫结果不被旧缓存覆盖。
+                                cache.putIfAbsent(
+                                    key,
+                                    TvWebDavDirCacheEntry(
+                                        etag = o.optString("etag")
+                                            .takeIf { it.isNotBlank() },
+                                        lastModifiedMs = o.optLong("modified"),
+                                        childDirUrls = child,
+                                        items = items,
+                                        foundVideos = o.optInt("found")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            loaded = true
+        }
+    }
+
+    private fun markDirty() {
+        val context = appContext ?: return
+        synchronized(this) {
+            dirty = true
+            if (saveJob?.isActive == true) return
+            saveJob = scope.launch {
+                delay(5_000L)
+                saveNow(context)
+                // 保存期间又有新 put：再排一轮，不丢尾巴。
+                val again = synchronized(this@TvWebDavSharedCache) {
+                    dirty
+                }
+                if (again) markDirty()
+            }
+        }
+    }
+
+    /** 扫描结束兜底落盘（取消/崩溃前已由节流保存覆盖大部分）。 */
+    suspend fun flush(context: Context) {
+        if (appContext == null) appContext = context.applicationContext
+        if (synchronized(this) { dirty }) saveNow(context)
+    }
+
+    private suspend fun saveNow(context: Context) {
+        saveMutex.withLock {
+            synchronized(this) { dirty = false }
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val snapshot = cache.snapshot()
+                    if (snapshot.isEmpty()) return@runCatching
+                    val root = JSONObject()
+                    // 与内存 LRU 上限一致，防文件无限增长。
+                    for ((key, entry) in snapshot.takeLast(20_000)) {
+                        val items = JSONArray()
+                        entry.items.forEach {
+                            items.put(tvMediaItemToJson(it))
+                        }
+                        val child = JSONArray()
+                        entry.childDirUrls.forEach { child.put(it) }
+                        root.put(
+                            key,
+                            JSONObject()
+                                .put("etag", entry.etag ?: "")
+                                .put("modified", entry.lastModifiedMs)
+                                .put("child", child)
+                                .put("items", items)
+                                .put("found", entry.foundVideos)
+                        )
+                    }
+                    val enc = TvCrypto.encrypt(root.toString())
+                    if (enc.isEmpty()) return@runCatching
+                    val target = cacheFile(context)
+                    val tmp = java.io.File(
+                        context.filesDir, target.name + ".tmp"
+                    )
+                    tmp.writeText(enc, Charsets.UTF_8)
+                    if (!tmp.renameTo(target)) {
+                        target.writeText(enc, Charsets.UTF_8)
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -897,14 +1053,82 @@ object TvSmbProbe {
     }
 }
 
+/** 影视库条目 JSON 序列化（影视库缓存与目录缓存共用，含 headers 只存密文）。 */
+internal fun tvMediaItemToJson(item: TvMediaItem): JSONObject {
+    val headers = JSONObject()
+    item.headers.forEach { (k, v) -> headers.put(k, v) }
+    val eps = JSONArray()
+    item.episodes.forEach { (t, u) ->
+        eps.put(JSONObject().put("t", t).put("u", u))
+    }
+    return JSONObject()
+        .put("id", item.id).put("title", item.title)
+        .put("category", item.category).put("genre", item.genre)
+        .put("region", item.region).put("year", item.year)
+        .put("rating", item.rating).put("subText", item.subText)
+        .put("posterUrl", item.posterUrl).put("playUrl", item.playUrl)
+        .put("updatedAt", item.updatedAt).put("headers", headers)
+        .put("episodes", eps).put("overview", item.overview)
+        .put("cast", item.cast).put("durationMs", item.durationMs)
+        .put("premiereDate", item.premiereDate).put("quality", item.quality)
+        .put("fileSizeBytes", item.fileSizeBytes)
+        .put("sourceName", item.sourceName).put("sourceType", item.sourceType)
+        .put("seasonCount", item.seasonCount)
+}
+
+internal fun tvMediaItemFromJson(o: JSONObject): TvMediaItem? {
+    val headersObj = o.optJSONObject("headers")
+    val headers = mutableMapOf<String, String>()
+    headersObj?.keys()?.forEach { k -> headers[k] = headersObj.optString(k) }
+    val epsArr = o.optJSONArray("episodes")
+    val episodes = if (epsArr == null) emptyList() else
+        (0 until epsArr.length()).mapNotNull { j ->
+            val e = epsArr.optJSONObject(j) ?: return@mapNotNull null
+            e.optString("t") to e.optString("u")
+        }
+    val item = TvMediaItem(
+        id = o.optString("id"), title = o.optString("title"),
+        category = o.optString("category"), genre = o.optString("genre"),
+        region = o.optString("region"), year = o.optString("year"),
+        rating = o.optString("rating"), subText = o.optString("subText"),
+        posterUrl = o.optString("posterUrl"), playUrl = o.optString("playUrl"),
+        updatedAt = o.optLong("updatedAt"), headers = headers,
+        episodes = episodes,
+        overview = o.optString("overview"), cast = o.optString("cast"),
+        durationMs = o.optLong("durationMs"),
+        premiereDate = o.optString("premiereDate"),
+        quality = o.optString("quality"),
+        fileSizeBytes = o.optLong("fileSizeBytes"),
+        sourceName = o.optString("sourceName"),
+        sourceType = o.optString("sourceType"),
+        seasonCount = o.optInt("seasonCount")
+    )
+    return item.takeIf { it.id.isNotBlank() && it.title.isNotBlank() }
+}
+
+/** 影视库缓存快照：条目 + 完整性元数据（partial 不冒充完整扫描）。 */
+data class TvLibraryCacheSnapshot(
+    val items: List<TvMediaItem> = emptyList(),
+    /** true=上次全量扫描完整成功后保存；false=扫描未完成/部分失败时保存。 */
+    val complete: Boolean = false,
+    val savedAtMs: Long = 0L,
+    /** 最近一次完整扫描成功时刻（partial 保存不刷新此值）。 */
+    val lastCompleteAtMs: Long = 0L
+)
+
 /**
- * 影视库扫描结果缓存：进页面先显示上次结果再后台刷新，禁止白屏全量重扫。
- * 整份 JSON（含播放 headers）经 TvCrypto 加密落盘；解密失败返回空不覆盖。
+ * 影视库扫描结果缓存：打开先显示上次结果，完整且新鲜时不自动重扫；
+ * 扫描 partial 节流落盘（complete=false），崩溃/退出后下次显示已扫
+ * 部分并后台增量续扫，不从零开始。整份 JSON（含播放 headers）经
+ * TvCrypto 加密落盘；解密失败返回空不覆盖。
  */
 object TvLibraryCache {
     private const val PREF = "bulusky_tv_library_cache"
     private const val KEY = "items_enc"
     private const val KEY_FP = "mount_fingerprint"
+    private const val KEY_COMPLETE = "cache_complete"
+    private const val KEY_SAVED_AT = "cache_saved_at"
+    private const val KEY_LAST_COMPLETE = "cache_last_complete_at"
 
     fun fingerprint(mounts: List<TvMount>): String =
         mounts.filter { it.enabled }.joinToString(",") { mount ->
@@ -920,84 +1144,84 @@ object TvLibraryCache {
     private fun cacheFile(context: Context) =
         java.io.File(context.filesDir, "bulusky_tv_library_cache.enc")
 
-    suspend fun load(
-        context: Context, mounts: List<TvMount>
-    ): List<TvMediaItem> = withContext(Dispatchers.IO) {
+    /** 轻量元数据（不解密条目）：(complete, lastCompleteAtMs)，指纹不符返回 (false, 0)。 */
+    fun meta(context: Context, mounts: List<TvMount>): Pair<Boolean, Long> {
         val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
         if (sp.getString(KEY_FP, "") != fingerprint(mounts)) {
-            return@withContext emptyList()
+            return false to 0L
+        }
+        return sp.getBoolean(KEY_COMPLETE, false) to
+            sp.getLong(KEY_LAST_COMPLETE, 0L)
+    }
+
+    suspend fun loadSnapshot(
+        context: Context, mounts: List<TvMount>
+    ): TvLibraryCacheSnapshot = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        if (sp.getString(KEY_FP, "") != fingerprint(mounts)) {
+            return@withContext TvLibraryCacheSnapshot()
         }
         // 几万部缓存走文件（SharedPreferences 大字符串会卡主线程/超限）；
         // 旧版 prefs 缓存作回退读取，保存时迁移到文件。
         val enc = runCatching {
             cacheFile(context).takeIf { it.isFile }?.readText(Charsets.UTF_8)
         }.getOrNull() ?: sp.getString(KEY, null)
-            ?: return@withContext emptyList()
-        val json = TvCrypto.decryptOrNull(enc) ?: return@withContext emptyList()
-        runCatching {
+            ?: return@withContext TvLibraryCacheSnapshot()
+        val json = TvCrypto.decryptOrNull(enc)
+            ?: return@withContext TvLibraryCacheSnapshot()
+        val items = runCatching {
             val arr = JSONArray(json)
             (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val headersObj = o.optJSONObject("headers")
-                val headers = mutableMapOf<String, String>()
-                headersObj?.keys()?.forEach { k -> headers[k] = headersObj.optString(k) }
-                val epsArr = o.optJSONArray("episodes")
-                val episodes = if (epsArr == null) emptyList() else
-                    (0 until epsArr.length()).mapNotNull { j ->
-                        val e = epsArr.optJSONObject(j) ?: return@mapNotNull null
-                        e.optString("t") to e.optString("u")
-                    }
-                TvMediaItem(
-                    id = o.optString("id"), title = o.optString("title"),
-                    category = o.optString("category"), genre = o.optString("genre"),
-                    region = o.optString("region"), year = o.optString("year"),
-                    rating = o.optString("rating"), subText = o.optString("subText"),
-                    posterUrl = o.optString("posterUrl"), playUrl = o.optString("playUrl"),
-                    updatedAt = o.optLong("updatedAt"), headers = headers,
-                    episodes = episodes,
-                    overview = o.optString("overview"), cast = o.optString("cast"),
-                    durationMs = o.optLong("durationMs"),
-                    premiereDate = o.optString("premiereDate"),
-                    quality = o.optString("quality"),
-                    fileSizeBytes = o.optLong("fileSizeBytes"),
-                    sourceName = o.optString("sourceName"),
-                    sourceType = o.optString("sourceType"),
-                    seasonCount = o.optInt("seasonCount")
-                )
-            }.filter { it.id.isNotBlank() && it.title.isNotBlank() }
+                arr.optJSONObject(i)?.let { tvMediaItemFromJson(it) }
+            }
         }.getOrDefault(emptyList())
+        val savedAt = sp.getLong(KEY_SAVED_AT, 0L)
+        TvLibraryCacheSnapshot(
+            items = items,
+            // 旧版缓存无元数据（savedAt=0）：当年只在全 SUCCESS 时保存，
+            // 视为完整但时刻未知，触发一次增量检查后即有元数据。
+            complete = if (savedAt == 0L) items.isNotEmpty()
+                else sp.getBoolean(KEY_COMPLETE, false),
+            savedAtMs = savedAt,
+            lastCompleteAtMs = sp.getLong(KEY_LAST_COMPLETE, 0L)
+        )
     }
 
+    suspend fun load(
+        context: Context, mounts: List<TvMount>
+    ): List<TvMediaItem> = loadSnapshot(context, mounts).items
+
+    /**
+     * 保存缓存。[complete]=true 仅当全量扫描完整成功（或单挂载成功且
+     * 此前已完整）；partial 保存不刷新 lastCompleteAt。完整扫描真空库
+     * 清缓存；partial 空结果不覆盖旧缓存。
+     */
     suspend fun save(
-        context: Context, mounts: List<TvMount>, items: List<TvMediaItem>
+        context: Context,
+        mounts: List<TvMount>,
+        items: List<TvMediaItem>,
+        complete: Boolean = true
     ): Unit = withContext(Dispatchers.IO) {
-        if (items.isEmpty()) return@withContext
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        if (items.isEmpty()) {
+            if (complete) {
+                runCatching { cacheFile(context).delete() }
+                val now = System.currentTimeMillis()
+                sp.edit().remove(KEY)
+                    .putString(KEY_FP, fingerprint(mounts))
+                    .putBoolean(KEY_COMPLETE, true)
+                    .putLong(KEY_SAVED_AT, now)
+                    .putLong(KEY_LAST_COMPLETE, now)
+                    .apply()
+            }
+            return@withContext
+        }
         val arr = JSONArray()
         // 几万部全量缓存，不截断（旧 take(3000) 重启只剩 3000 部）。
-        items.forEach { item ->
-            val headers = JSONObject()
-            item.headers.forEach { (k, v) -> headers.put(k, v) }
-            val eps = JSONArray()
-            item.episodes.forEach { (t, u) -> eps.put(JSONObject().put("t", t).put("u", u)) }
-            arr.put(
-                JSONObject()
-                    .put("id", item.id).put("title", item.title)
-                    .put("category", item.category).put("genre", item.genre)
-                    .put("region", item.region).put("year", item.year)
-                    .put("rating", item.rating).put("subText", item.subText)
-                    .put("posterUrl", item.posterUrl).put("playUrl", item.playUrl)
-                    .put("updatedAt", item.updatedAt).put("headers", headers)
-                    .put("episodes", eps).put("overview", item.overview)
-                    .put("cast", item.cast).put("durationMs", item.durationMs)
-                    .put("premiereDate", item.premiereDate).put("quality", item.quality)
-                    .put("fileSizeBytes", item.fileSizeBytes)
-                    .put("sourceName", item.sourceName).put("sourceType", item.sourceType)
-                    .put("seasonCount", item.seasonCount)
-            )
-        }
+        items.forEach { arr.put(tvMediaItemToJson(it)) }
         val enc = TvCrypto.encrypt(arr.toString())
         if (enc.isEmpty()) return@withContext // 加密失败不写明文、不覆盖旧缓存
-        // 临时文件+重命名原子落盘；指纹仍存 prefs。
+        // 临时文件+重命名原子落盘；指纹与元数据存 prefs。
         runCatching {
             val target = cacheFile(context)
             val tmp = java.io.File(context.filesDir, target.name + ".tmp")
@@ -1005,8 +1229,13 @@ object TvLibraryCache {
             if (!tmp.renameTo(target)) {
                 target.writeText(enc, Charsets.UTF_8); tmp.delete()
             }
-            context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
-                .remove(KEY).putString(KEY_FP, fingerprint(mounts)).apply()
+            val now = System.currentTimeMillis()
+            val edit = sp.edit().remove(KEY)
+                .putString(KEY_FP, fingerprint(mounts))
+                .putBoolean(KEY_COMPLETE, complete)
+                .putLong(KEY_SAVED_AT, now)
+            if (complete) edit.putLong(KEY_LAST_COMPLETE, now)
+            edit.apply()
         }
     }
 }

@@ -24,11 +24,13 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Row
@@ -149,6 +151,11 @@ internal object MobilePipState {
     val pipMode = mutableStateOf(false)
 }
 
+/** 系统 Splash 保持到应用内动画就绪，防首帧重活把动画挤成一闪而过。 */
+private object MobileSplashGate {
+    @Volatile var overlayReady: Boolean = false
+}
+
 class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
@@ -178,7 +185,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupOptimizer.markAppStart()
-        installSplashScreen()
+        MobileSplashGate.overlayReady = false
+        installSplashScreen().setKeepOnScreenCondition {
+            !MobileSplashGate.overlayReady
+        }
+        // 兜底：3 秒后无论如何放行系统 Splash，绝不卡死在开机画面。
+        Handler(Looper.getMainLooper()).postDelayed({
+            MobileSplashGate.overlayReady = true
+        }, 3000L)
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -1082,30 +1096,26 @@ private fun MobileAppShell() {
                     }
                 } else {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        // ---- 悬浮顶栏：只留 3D Logo（搜索/设置入口只在底栏出现一次）----
-                        // 直播播放中隐藏 Logo 顶栏，画面区上移贴顶（v16 组D）。
-                        if (!(tab == MobileTab.LIVE && nowPlaying != null)) Row(
-                            modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter)
+                        // ---- 左上角悬浮图标（v20 用户拍板）：无整条顶栏、无字母字标，
+                        // 只留透明底矢量图标与内容同层，不占独立高度。
+                        // 直播播放中隐藏，画面区上移贴顶。
+                        if (!(tab == MobileTab.LIVE && nowPlaying != null)) Image(
+                            painter = painterResource(id = R.drawable.ic_cinema_fg),
+                            contentDescription = "Bulusky",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.align(Alignment.TopStart)
                                 .statusBarsPadding()
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                                .buluskyGlassSurface(glass, 20.dp)
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.bulusky_logo_3d),
-                                contentDescription = "Bulusky",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.height(30.dp).width(112.dp)
-                            )
-                        }
+                                .padding(start = 14.dp, top = 6.dp)
+                                .size(34.dp)
+                                .zIndex(2f)
+                        )
 
                         Box(
                             modifier = Modifier.fillMaxSize()
                                 // 内容层是玻璃采样源：顶栏/底栏/胶囊采样列表与海报真实画面
                                 .buluskyHazeSource(glass)
                                 .padding(
-                                    top = if (tab == MobileTab.LIVE && nowPlaying != null) 8.dp else 104.dp,
+                                    top = if (tab == MobileTab.LIVE && nowPlaying != null) 8.dp else 76.dp,
                                     bottom = 86.dp
                                 )
                         ) {
@@ -1773,8 +1783,13 @@ private fun SplashOverlay(onFinished: () -> Unit) {
         }
     }
     LaunchedEffect(Unit) {
+        // 先让系统 Splash 稳定显示图标，再放行并开始整字动画，
+        // 避免首帧组合/扫描重活占用主线程时动画按时间跳完看不见。
+        delay(420L)
+        MobileSplashGate.overlayReady = true
+        delay(80L)
         val easeOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-        progress.animateTo(1f, tween(1500, easing = easeOut))
+        progress.animateTo(1f, tween(1600, easing = easeOut))
         delay(350L)
         overlayAlpha.animateTo(0f, tween(450, easing = CubicBezierEasing(0.55f, 0f, 0.55f, 0.2f)))
         finishOnce()
@@ -2848,27 +2863,53 @@ private fun SettingsTab(
             }
         }
     }
-    // 表单随 store 变化刷新：扫码导入改了挂载后显示导入值，保存不覆盖导入挂载
-    var davName by remember(store.webDav.name) { mutableStateOf(store.webDav.name) }
-    var davUrl by remember(store.webDav.serverUrl) { mutableStateOf(store.webDav.serverUrl) }
-    var davPath by remember(store.webDav.path) { mutableStateOf(store.webDav.path) }
-    var davUser by remember(store.webDav.username) { mutableStateOf(store.webDav.username) }
-    var davPass by remember(store.webDav.password) { mutableStateOf(store.webDav.password) }
-    var serverName by remember(store.mediaServer.name) { mutableStateOf(store.mediaServer.name) }
-    var serverType by remember(store.mediaServer.type) { mutableStateOf(store.mediaServer.type) }
-    var serverUrl by remember(store.mediaServer.serverUrl) { mutableStateOf(store.mediaServer.serverUrl) }
-    var serverUser by remember(store.mediaServer.username) { mutableStateOf(store.mediaServer.username) }
-    var serverPass by remember(store.mediaServer.password) { mutableStateOf(store.mediaServer.password) }
-    var epgUrlInput by remember(store.epgUrl) { mutableStateOf(store.epgUrl) }
-    // 编辑额外挂载对话框状态（index, 是否 WebDAV）
-    var editingExtra by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
-    // 添加挂载表单（手动新增任意挂载，不再只能扫码导入额外挂载，v16 E4）
+    // 挂载表单（图标切换单表单，v20）：8 类型点图标切换同一位置表单，
+    // 不再堆叠 WebDAV/媒体服务器/添加三份表单。editingMountKey=null 为新增，
+    // mainDav/mainServer/extraDav:<i>/extraServer:<i>/local:<i> 为编辑已挂载，
+    // 编辑时自动切到对应类型图标并回填，保存写回原挂载不新增重复。
     var addMountType by remember { mutableStateOf("WebDAV") }
     var addMountName by remember { mutableStateOf("") }
     var addMountUrl by remember { mutableStateOf("") }
     var addMountPath by remember { mutableStateOf("/dav") }
     var addMountUser by remember { mutableStateOf("") }
     var addMountPass by remember { mutableStateOf("") }
+    var formVerifyCert by remember { mutableStateOf(true) }
+    var editingMountKey by remember { mutableStateOf<String?>(null) }
+    var epgUrlInput by remember(store.epgUrl) { mutableStateOf(store.epgUrl) }
+    fun clearMountForm(type: String) {
+        addMountType = type
+        addMountName = ""; addMountUrl = ""; addMountPath = "/dav"
+        addMountUser = ""; addMountPass = ""; formVerifyCert = true
+    }
+    fun selectMountType(type: String) {
+        // 点图标切换表单；编辑中点其他类型即退出编辑、按新增填该类型。
+        if (type != addMountType || editingMountKey != null) {
+            editingMountKey = null
+            clearMountForm(type)
+        }
+    }
+    fun editWebDavForm(key: String, mount: WebDavMount) {
+        editingMountKey = key
+        addMountType = "WebDAV"
+        addMountName = mount.name; addMountUrl = mount.serverUrl
+        addMountPath = mount.path; addMountUser = mount.username
+        addMountPass = mount.password; formVerifyCert = true
+    }
+    fun editMediaForm(key: String, mount: MediaServerMount) {
+        editingMountKey = key
+        addMountType = if (mobileMountTypeSpecs.any { it.type == mount.type }) {
+            mount.type
+        } else "Emby"
+        addMountName = mount.name; addMountUrl = mount.serverUrl
+        addMountPath = "/dav"; addMountUser = mount.username
+        addMountPass = mount.password; formVerifyCert = mount.verifyCert
+    }
+    fun editLocalForm(index: Int, mount: LocalMount) {
+        editingMountKey = "local:$index"
+        addMountType = "本地影片"
+        addMountName = mount.name; addMountUrl = ""; addMountPath = "/dav"
+        addMountUser = ""; addMountPass = ""; formVerifyCert = true
+    }
     // 本地 SAF：选文件夹后取持久授权，重启/升级后仍可读
     val localTreeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -2893,6 +2934,134 @@ private fun SettingsTab(
                     )
                 )
                 addMountName = ""
+            }
+        }
+    }
+
+    // 挂载表单保存分发：新增走 saveImported（主槽空进主槽、否则额外列表、
+    // 同地址去重），编辑写回原挂载；媒体服务器先真登录拿到令牌才落盘，
+    // 登录失败不保存不假成功。SMB 未接通不可保存。
+    fun saveMountForm() {
+        val key = editingMountKey
+        when (addMountType) {
+            "本地影片" -> {
+                val localIndex = key?.removePrefix("local:")?.toIntOrNull()
+                if (key != null && localIndex != null) {
+                    val mount = store.localMounts.getOrNull(localIndex)
+                    if (mount == null) {
+                        onNotice("该本地挂载已不存在")
+                    } else {
+                        onUpdateLocalMount(
+                            localIndex,
+                            mount.copy(name = addMountName.trim())
+                        )
+                        onNotice("本地挂载名称已保存")
+                    }
+                    editingMountKey = null
+                    clearMountForm("本地影片")
+                } else {
+                    // 打开系统选文件夹期间抑制 PiP，避免播放中误进画中画
+                    MobilePipState.suppress = true
+                    runCatching { localTreeLauncher.launch(null) }
+                        .onFailure {
+                            MobilePipState.suppress = false
+                            onNotice("无法打开文件夹选择器")
+                        }
+                }
+            }
+            "SMB" -> onNotice("SMB 尚未接通，不能保存；请改用 WebDAV 挂载")
+            "WebDAV" -> {
+                if (addMountUrl.isBlank()) {
+                    onNotice("请输入服务器地址")
+                    return
+                }
+                val mount = WebDavMount(
+                    mobileMountUrlWithDefaults("WebDAV", addMountUrl),
+                    addMountPath.trim().ifBlank { "/dav" },
+                    addMountUser.trim(), addMountPass, addMountName.trim(),
+                    enabled = when {
+                        key == "mainDav" -> store.webDav.enabled
+                        key?.startsWith("extraDav:") == true ->
+                            store.extraWebDavMounts
+                                .getOrNull(key.removePrefix("extraDav:").toIntOrNull() ?: -1)
+                                ?.enabled ?: true
+                        else -> true
+                    }
+                )
+                when {
+                    key == "mainDav" -> {
+                        store.webDav = mount
+                        onPersist(); onSettingsChanged()
+                        onNotice("挂载已保存，正在重新扫描…")
+                    }
+                    key?.startsWith("extraDav:") == true -> {
+                        val idx = key.removePrefix("extraDav:").toIntOrNull()
+                        if (idx == null || store.extraWebDavMounts.getOrNull(idx) == null) {
+                            onNotice("该挂载已不存在")
+                            return
+                        }
+                        onUpdateExtraWebDav(idx, mount)
+                        onNotice("挂载已保存，正在重新扫描…")
+                    }
+                    else -> {
+                        store.saveImportedWebDav(mount)
+                        onPersist(); onSettingsChanged()
+                        onNotice("挂载已添加，正在扫描影视库…")
+                    }
+                }
+                editingMountKey = null
+                clearMountForm("WebDAV")
+                onScanLibrary()
+            }
+            else -> {
+                if (addMountUrl.isBlank()) {
+                    onNotice("请输入服务器地址")
+                    return
+                }
+                val mount = MediaServerMount(
+                    addMountType,
+                    mobileMountUrlWithDefaults(addMountType, addMountUrl),
+                    addMountUser.trim(), addMountPass,
+                    name = addMountName.trim(),
+                    enabled = when {
+                        key == "mainServer" -> store.mediaServer.enabled
+                        key?.startsWith("extraServer:") == true ->
+                            store.extraMediaServers
+                                .getOrNull(key.removePrefix("extraServer:").toIntOrNull() ?: -1)
+                                ?.enabled ?: true
+                        else -> true
+                    },
+                    verifyCert = formVerifyCert
+                )
+                scope.launch {
+                    val (loggedIn, message) = MobileMediaServerClient.login(mount)
+                    onNotice(message)
+                    if (loggedIn != null) {
+                        when {
+                            key == "mainServer" -> {
+                                store.mediaServer = loggedIn
+                                onPersist(); onSettingsChanged()
+                            }
+                            key?.startsWith("extraServer:") == true -> {
+                                val idx = key.removePrefix("extraServer:").toIntOrNull()
+                                if (idx != null &&
+                                    store.extraMediaServers.getOrNull(idx) != null
+                                ) {
+                                    onUpdateExtraMediaServer(idx, loggedIn)
+                                } else {
+                                    onNotice("该挂载已不存在")
+                                }
+                            }
+                            else -> {
+                                store.saveImportedMediaServer(loggedIn)
+                                onPersist(); onSettingsChanged()
+                            }
+                        }
+                        editingMountKey = null
+                        clearMountForm(addMountType)
+                        onScanLibrary()
+                    }
+                }
             }
         }
     }
@@ -2934,7 +3103,9 @@ private fun SettingsTab(
         item {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
+                // contentPadding 让首尾胶囊完整显示，横滑到尾不切半字
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
             ) {
                 items(
                     listOf(
@@ -3072,124 +3243,13 @@ item {
 
         if (settingsCategory == "影视库与网盘") {
 item {
-            SettingsSection(glass, "影视库与网盘 · WebDAV") {
-                Text("扫描挂载目录生成海报墙，优先读取 NFO 刮削信息，海报与目录离线缓存。账号密码只加密存本机。",
+            SettingsSection(glass, "影视库与网盘") {
+                Text("点图标切换挂载类型，下面只填对应表单；扫描生成海报墙，优先读取 NFO，海报与目录离线缓存。账号密码只加密存本机。",
                     color = glass.textSecondary, fontSize = 13.sp)
-                OutlinedTextField(davName, { davName = it }, label = { Text("挂载名称（可不填）") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(davUrl, { davUrl = it }, label = { Text("服务器地址") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(davPath, { davPath = it }, label = { Text("挂载路径") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(davUser, { davUser = it }, label = { Text("账号") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(davPass, { davPass = it }, label = { Text("密码") },
-                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = {
-                        store.webDav = WebDavMount(davUrl.trim(), davPath.trim().ifBlank { "/dav" }, davUser.trim(), davPass, davName.trim(), store.webDav.enabled)
-                        onPersist()
-                        onScanLibrary()
-                    }) { Text(if (scanning) "扫描中…" else "保存并扫描") }
-                    TextButton(onClick = {
-                        val mount = WebDavMount(davUrl.trim(), davPath.trim().ifBlank { "/dav" }, davUser.trim(), davPass, davName.trim(), store.webDav.enabled)
-                        scope.launch {
-                            val (ok, message) = MobileWebDavScanner.testConnection(mount)
-                            onNotice(message)
-                            if (ok) {
-                                store.webDav = mount
-                                onPersist()
-                            }
-                        }
-                    }) { Text("测试连接", color = glass.accent) }
+                // 扫码入口醒目置顶：手机是扫码主控端，扫挂载码导入/扫其他设备同步
+                Button(onClick = onOpenScan, modifier = Modifier.fillMaxWidth()) {
+                    Text("扫码添加 / 同步到其他设备")
                 }
-                if (store.webDav.serverUrl.isNotBlank()) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("启用此挂载", color = glass.textPrimary, fontSize = 14.sp,
-                            modifier = Modifier.weight(1f))
-                        Switch(checked = store.webDav.enabled, onCheckedChange = { enabled ->
-                            store.webDav = store.webDav.copy(enabled = enabled)
-                            onPersist(); onSettingsChanged()
-                            if (enabled) onScanLibrary()
-                        })
-                        TextButton(onClick = {
-                            store.webDav = WebDavMount()
-                            davName = ""; davUrl = ""; davUser = ""; davPass = ""
-                            onPersist(); onSettingsChanged()
-                            onNotice("主 WebDAV 挂载已删除，重新扫描后条目将移除")
-                        }) { Text("删除", color = Color(0xFFF28B82)) }
-                    }
-                }
-            }
-        }
-        }
-
-        if (settingsCategory == "影视库与网盘") {
-item {
-            SettingsSection(glass, "影视挂载 · Emby / Jellyfin / NAS 影视") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("Emby", "Jellyfin", "飞牛影视", "极空间影视", "绿联云").forEach { type ->
-                        BuluskyGlassCapsule(glass = glass, selected = serverType == type, onClick = { serverType = type },
-                            label = type)
-                    }
-                }
-                Text("飞牛默认 HTTP 8005、极空间 HTTP 8021、绿联云 HTTPS 9443；地址只填主机时请带端口。NAS 影视走媒体服务登录，未经真机验证的机型可能不兼容。",
-                    color = glass.textSecondary, fontSize = 12.sp)
-                OutlinedTextField(serverName, { serverName = it }, label = { Text("挂载名称（可不填）") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(serverUrl, { serverUrl = it }, label = { Text("服务器地址") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(serverUser, { serverUser = it }, label = { Text("账号") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(serverPass, { serverPass = it }, label = { Text("密码") },
-                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth())
-                Button(onClick = {
-                    val mount = MediaServerMount(
-                        serverType, serverUrl.trim(), serverUser.trim(), serverPass,
-                        name = serverName.trim(), enabled = store.mediaServer.enabled
-                    )
-                    scope.launch {
-                        val (loggedIn, message) = MobileMediaServerClient.login(mount)
-                        onNotice(message)
-                        if (loggedIn != null) {
-                            store.mediaServer = loggedIn
-                            onPersist()
-                            onScanLibrary()
-                        }
-                    }
-                }) { Text("登录并同步影视库") }
-                if (store.mediaServer.token.isNotBlank()) {
-                    Text("已登录 ${store.mediaServer.type}，可直接刷新扫描影视库。",
-                        color = glass.textSecondary, fontSize = 13.sp)
-                }
-                if (store.mediaServer.serverUrl.isNotBlank()) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("启用此挂载", color = glass.textPrimary, fontSize = 14.sp,
-                            modifier = Modifier.weight(1f))
-                        Switch(checked = store.mediaServer.enabled, onCheckedChange = { enabled ->
-                            store.mediaServer = store.mediaServer.copy(enabled = enabled)
-                            onPersist(); onSettingsChanged()
-                            if (enabled) onScanLibrary()
-                        })
-                        TextButton(onClick = {
-                            store.mediaServer = MediaServerMount()
-                            serverName = ""; serverUrl = ""; serverUser = ""; serverPass = ""
-                            onPersist(); onSettingsChanged()
-                            onNotice("主媒体服务器挂载已删除，重新扫描后条目将移除")
-                        }) { Text("删除", color = Color(0xFFF28B82)) }
-                    }
-                }
-            }
-        }
-        }
-
-        if (settingsCategory == "影视库与网盘") {
-item {
-            SettingsSection(glass, "添加挂载") {
-                Text("手动新增任意挂载（可加多个）；本地影片走系统授权。SMB 尚未接通，不提供假入口，可在设备上开启 WebDAV 替代。",
-                    color = glass.textSecondary, fontSize = 13.sp)
                 if (scanning && scanProgressText != null) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(scanProgressText, color = glass.accent, fontSize = 13.sp,
@@ -3201,126 +3261,227 @@ item {
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    listOf(
-                        "WebDAV", "Emby", "飞牛影视", "本地影片",
-                        "Jellyfin", "绿联云", "极空间影视", "SMB"
-                    ).forEach { type ->
-                        BuluskyGlassCapsule(glass = glass, selected = addMountType == type,
-                            onClick = { addMountType = type }, label = type)
-                    }
+                MobileMountTypeGrid(glass, addMountType) { selectMountType(it) }
+                val mountSpec = mobileMountSpec(addMountType)
+                Text(mountSpec.hint,
+                    color = if (addMountType == "SMB") Color(0xFFF28B82) else glass.textSecondary,
+                    fontSize = 12.sp)
+                if (editingMountKey != null) {
+                    Text("正在编辑已挂载，保存后写回原挂载；点其他图标退出编辑。",
+                        color = glass.accent, fontSize = 12.sp)
                 }
                 OutlinedTextField(addMountName, { addMountName = it },
                     label = { Text("挂载名称（可不填）") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
-                if (addMountType == "SMB") {
-                    Text("SMB 尚未接通（待引入 SMB 客户端依赖后实现），当前不能保存。请在 NAS/电脑上开启 WebDAV 后用 WebDAV 挂载。",
-                        color = Color(0xFFF28B82), fontSize = 13.sp)
-                }
                 if (addMountType != "本地影片" && addMountType != "SMB") {
-                    OutlinedTextField(addMountUrl, { addMountUrl = it }, label = { Text("服务器地址") },
+                    OutlinedTextField(addMountUrl, { addMountUrl = it },
+                        label = { Text("服务器地址") },
+                        placeholder = { Text(mobileMountUrlPlaceholder(addMountType)) },
                         singleLine = true, modifier = Modifier.fillMaxWidth())
                     if (addMountType == "WebDAV") {
-                        OutlinedTextField(addMountPath, { addMountPath = it }, label = { Text("挂载路径") },
+                        OutlinedTextField(addMountPath, { addMountPath = it },
+                            label = { Text("挂载路径") },
+                            placeholder = { Text("/dav（填其他路径自动识别）") },
                             singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     OutlinedTextField(addMountUser, { addMountUser = it }, label = { Text("账号") },
                         singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(addMountPass, { addMountPass = it }, label = { Text("密码") },
+                    OutlinedTextField(addMountPass, { addMountPass = it },
+                        label = {
+                            Text(if (mountSpec.passwordOptional) "密码（可不填）" else "密码")
+                        },
                         singleLine = true, visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth())
-                }
-                Button(onClick = {
-                    when (addMountType) {
-                        "本地影片" -> {
-                            // 打开系统选文件夹期间抑制 PiP，避免播放中误进画中画
-                            MobilePipState.suppress = true
-                            runCatching { localTreeLauncher.launch(null) }
-                                .onFailure {
-                                    MobilePipState.suppress = false
-                                    onNotice("无法打开文件夹选择器")
-                                }
-                        }
-                        "SMB" -> onNotice("SMB 尚未接通，不能保存；请改用 WebDAV 挂载")
-                        "WebDAV" -> {
-                            if (addMountUrl.isBlank()) {
-                                onNotice("请输入服务器地址")
-                            } else {
-                                store.saveImportedWebDav(
-                                    WebDavMount(
-                                        addMountUrl.trim(),
-                                        addMountPath.trim().ifBlank { "/dav" },
-                                        addMountUser.trim(), addMountPass,
-                                        addMountName.trim()
-                                    )
-                                )
-                                onPersist()
-                                onSettingsChanged()
-                                addMountName = ""; addMountUrl = ""
-                                addMountUser = ""; addMountPass = ""
-                                onNotice("挂载已添加，正在扫描影视库…")
-                                onScanLibrary()
+                    if (addMountType == "绿联云") {
+                        Row(modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("证书校验", color = glass.textPrimary, fontSize = 14.sp)
+                                Text("自签证书登录失败时关闭，只对这一挂载生效",
+                                    color = glass.textSecondary, fontSize = 12.sp)
                             }
+                            Switch(checked = formVerifyCert,
+                                onCheckedChange = { formVerifyCert = it })
                         }
-                        else -> {
+                    }
+                }
+                if (addMountType == "本地影片" && editingMountKey != null) {
+                    Text("编辑本地挂载只改名称；换文件夹请删除后重新添加。",
+                        color = glass.textSecondary, fontSize = 12.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = { saveMountForm() },
+                        enabled = addMountType != "SMB"
+                    ) {
+                        Text(when {
+                            addMountType == "SMB" -> "SMB 未接通"
+                            addMountType == "本地影片" && editingMountKey == null ->
+                                "选择本地文件夹"
+                            editingMountKey != null -> "保存并重新扫描"
+                            addMountType == "WebDAV" -> if (scanning) "扫描中…" else "添加并扫描"
+                            else -> "登录并添加"
+                        })
+                    }
+                    if (addMountType == "WebDAV") {
+                        TextButton(onClick = {
                             if (addMountUrl.isBlank()) {
                                 onNotice("请输入服务器地址")
                             } else {
-                                val mount = MediaServerMount(
-                                    addMountType, addMountUrl.trim(),
-                                    addMountUser.trim(), addMountPass,
-                                    name = addMountName.trim()
+                                val mount = WebDavMount(
+                                    mobileMountUrlWithDefaults("WebDAV", addMountUrl),
+                                    addMountPath.trim().ifBlank { "/dav" },
+                                    addMountUser.trim(), addMountPass, addMountName.trim()
                                 )
                                 scope.launch {
-                                    val (loggedIn, message) = MobileMediaServerClient.login(mount)
+                                    val (ok, message) =
+                                        MobileWebDavScanner.testConnection(mount)
                                     onNotice(message)
-                                    if (loggedIn != null) {
-                                        store.saveImportedMediaServer(loggedIn)
-                                        onPersist()
-                                        onSettingsChanged()
-                                        addMountName = ""; addMountUrl = ""
-                                        addMountUser = ""; addMountPass = ""
-                                        onScanLibrary()
+                                    if (ok && editingMountKey == null) {
+                                        store.saveImportedWebDav(mount)
+                                        onPersist(); onSettingsChanged()
                                     }
                                 }
                             }
-                        }
+                        }) { Text("测试连接", color = glass.accent) }
                     }
-                }) {
-                    Text(when (addMountType) {
-                        "本地影片" -> "选择本地文件夹"
-                        "SMB" -> "SMB 未接通"
-                        else -> "添加挂载"
-                    })
+                    if (editingMountKey != null) {
+                        TextButton(onClick = {
+                            val type = addMountType
+                            editingMountKey = null
+                            clearMountForm(type)
+                        }) { Text("取消编辑", color = glass.textSecondary) }
+                    }
                 }
-                if (store.localMounts.isNotEmpty()) {
-                    Text("本地挂载", color = glass.textPrimary, fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold)
-                    store.localMounts.forEachIndexed { index, mount ->
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("本地 · ${mount.name.ifBlank { "文件夹" }}",
-                                    color = glass.textPrimary, fontSize = 14.sp)
-                                Text("系统授权文件夹", color = glass.textSecondary, fontSize = 11.sp)
+            }
+        }
+item {
+            SettingsSection(glass, "已挂载") {
+                val hasAnyMount = store.webDav.serverUrl.isNotBlank() ||
+                    store.mediaServer.serverUrl.isNotBlank() ||
+                    store.extraWebDavMounts.isNotEmpty() ||
+                    store.extraMediaServers.isNotEmpty() ||
+                    store.localMounts.isNotEmpty()
+                if (!hasAnyMount) {
+                    Text("还没有挂载：扫码添加，或点上方图标手动填写。",
+                        color = glass.textSecondary, fontSize = 13.sp)
+                }
+                if (store.webDav.serverUrl.isNotBlank()) {
+                    MobileMountListRow(
+                        glass = glass,
+                        title = "WebDAV · " + store.webDav.name
+                            .ifBlank { hostLabel(store.webDav.serverUrl) },
+                        subtitle = SecurityUtils.redactUrl(
+                            store.webDav.serverUrl + store.webDav.path
+                        ),
+                        enabled = store.webDav.enabled,
+                        onToggle = { enabled ->
+                            store.webDav = store.webDav.copy(enabled = enabled)
+                            onPersist(); onSettingsChanged()
+                            if (enabled) onScanLibrary()
+                        },
+                        onEdit = { editWebDavForm("mainDav", store.webDav) },
+                        onDelete = {
+                            store.webDav = WebDavMount()
+                            if (editingMountKey == "mainDav") {
+                                editingMountKey = null
+                                clearMountForm("WebDAV")
                             }
-                            Switch(checked = mount.enabled, onCheckedChange = { enabled ->
-                                onUpdateLocalMount(index, mount.copy(enabled = enabled))
-                            })
-                            TextButton(onClick = {
-                                // 删除时释放持久授权，不留无主授权
-                                runCatching {
-                                    context.contentResolver.releasePersistableUriPermission(
-                                        Uri.parse(mount.treeUri),
-                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                    )
-                                }
-                                onDeleteLocalMount(index)
-                            }) {
-                                Text("删除", color = Color(0xFFF28B82))
-                            }
+                            onPersist(); onSettingsChanged()
+                            onNotice("WebDAV 挂载已删除，重新扫描后条目将移除")
                         }
-                    }
+                    )
+                }
+                if (store.mediaServer.serverUrl.isNotBlank()) {
+                    MobileMountListRow(
+                        glass = glass,
+                        title = store.mediaServer.type + " · " + store.mediaServer.name
+                            .ifBlank { hostLabel(store.mediaServer.serverUrl) },
+                        subtitle = SecurityUtils.redactUrl(store.mediaServer.serverUrl) +
+                            if (store.mediaServer.token.isNotBlank()) " · 已登录" else " · 未登录",
+                        enabled = store.mediaServer.enabled,
+                        onToggle = { enabled ->
+                            store.mediaServer = store.mediaServer.copy(enabled = enabled)
+                            onPersist(); onSettingsChanged()
+                            if (enabled) onScanLibrary()
+                        },
+                        onEdit = { editMediaForm("mainServer", store.mediaServer) },
+                        onDelete = {
+                            store.mediaServer = MediaServerMount()
+                            if (editingMountKey == "mainServer") {
+                                editingMountKey = null
+                                clearMountForm(addMountType)
+                            }
+                            onPersist(); onSettingsChanged()
+                            onNotice("媒体服务器挂载已删除，重新扫描后条目将移除")
+                        }
+                    )
+                }
+                store.extraWebDavMounts.forEachIndexed { index, mount ->
+                    MobileMountListRow(
+                        glass = glass,
+                        title = "WebDAV · " + mount.name.ifBlank { hostLabel(mount.serverUrl) },
+                        subtitle = SecurityUtils.redactUrl(mount.serverUrl + mount.path),
+                        enabled = mount.enabled,
+                        onToggle = { enabled ->
+                            onUpdateExtraWebDav(index, mount.copy(enabled = enabled))
+                        },
+                        onEdit = { editWebDavForm("extraDav:$index", mount) },
+                        onDelete = {
+                            if (editingMountKey == "extraDav:$index") {
+                                editingMountKey = null
+                                clearMountForm("WebDAV")
+                            }
+                            onDeleteExtraWebDav(index)
+                        }
+                    )
+                }
+                store.extraMediaServers.forEachIndexed { index, mount ->
+                    MobileMountListRow(
+                        glass = glass,
+                        title = mount.type + " · " + mount.name
+                            .ifBlank { hostLabel(mount.serverUrl) },
+                        subtitle = SecurityUtils.redactUrl(mount.serverUrl),
+                        enabled = mount.enabled,
+                        onToggle = { enabled ->
+                            onUpdateExtraMediaServer(index, mount.copy(enabled = enabled))
+                        },
+                        onEdit = { editMediaForm("extraServer:$index", mount) },
+                        onDelete = {
+                            if (editingMountKey == "extraServer:$index") {
+                                editingMountKey = null
+                                clearMountForm(addMountType)
+                            }
+                            onDeleteExtraMediaServer(index)
+                        }
+                    )
+                }
+                store.localMounts.forEachIndexed { index, mount ->
+                    MobileMountListRow(
+                        glass = glass,
+                        title = "本地 · " + mount.name.ifBlank { "文件夹" },
+                        subtitle = "系统授权文件夹",
+                        enabled = mount.enabled,
+                        onToggle = { enabled ->
+                            onUpdateLocalMount(index, mount.copy(enabled = enabled))
+                        },
+                        onEdit = { editLocalForm(index, mount) },
+                        onDelete = {
+                            // 删除时释放持久授权，不留无主授权
+                            runCatching {
+                                context.contentResolver.releasePersistableUriPermission(
+                                    Uri.parse(mount.treeUri),
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                )
+                            }
+                            if (editingMountKey == "local:$index") {
+                                editingMountKey = null
+                                clearMountForm("本地影片")
+                            }
+                            onDeleteLocalMount(index)
+                        }
+                    )
                 }
             }
         }
@@ -3367,13 +3528,12 @@ item {
 
         if (settingsCategory == "影视库与网盘") {
 item {
-            SettingsSection(glass, "扫码导入 / 同步到其他设备") {
+            SettingsSection(glass, "同步到其他设备") {
                 Text(
-                    "手机已配好后，扫其他 Bulusky 设备主页二维码，即可同步直播源、影视挂载、观看记录、收藏与设置（首次需在手机确认，加密传输）；" +
+                    "手机已配好后，点上方「扫码添加」扫其他 Bulusky 设备主页二维码，即可同步直播源、影视挂载、观看记录、收藏与设置（首次需在手机确认，加密传输）；" +
                         "也可扫其他软件的挂载码（WebDAV / Emby / Jellyfin）直接导入。",
                     color = glass.textSecondary, fontSize = 13.sp
                 )
-                Button(onClick = onOpenScan) { Text("打开扫码") }
                 if (store.trustedDevices.isNotEmpty()) {
                     Text("可信设备（已确认同步过）", color = glass.textPrimary, fontSize = 14.sp,
                         fontWeight = FontWeight.Bold)
@@ -3389,48 +3549,6 @@ item {
                             }
                             TextButton(onClick = { onRevokeTrusted(device) }) {
                                 Text("撤销", color = Color(0xFFF28B82))
-                            }
-                        }
-                    }
-                }
-                if (store.extraWebDavMounts.isNotEmpty() || store.extraMediaServers.isNotEmpty()) {
-                    Text("额外挂载（扫码导入 / 手动添加）", color = glass.textPrimary, fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold)
-                    store.extraWebDavMounts.forEachIndexed { index, mount ->
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("WebDAV · ${mount.name.ifBlank { hostLabel(mount.serverUrl) }}",
-                                    color = glass.textPrimary, fontSize = 14.sp)
-                                Text(mount.serverUrl + mount.path, color = glass.textSecondary, fontSize = 11.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            Switch(checked = mount.enabled, onCheckedChange = { enabled ->
-                                onUpdateExtraWebDav(index, mount.copy(enabled = enabled))
-                            })
-                            TextButton(onClick = { editingExtra = index to true }) {
-                                Text("编辑", color = glass.accent)
-                            }
-                            TextButton(onClick = { onDeleteExtraWebDav(index) }) {
-                                Text("删除", color = Color(0xFFF28B82))
-                            }
-                        }
-                    }
-                    store.extraMediaServers.forEachIndexed { index, mount ->
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("${mount.type} · ${mount.name.ifBlank { hostLabel(mount.serverUrl) }}",
-                                    color = glass.textPrimary, fontSize = 14.sp)
-                                Text(mount.serverUrl, color = glass.textSecondary, fontSize = 11.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            Switch(checked = mount.enabled, onCheckedChange = { enabled ->
-                                onUpdateExtraMediaServer(index, mount.copy(enabled = enabled))
-                            })
-                            TextButton(onClick = { editingExtra = index to false }) {
-                                Text("编辑", color = glass.accent)
-                            }
-                            TextButton(onClick = { onDeleteExtraMediaServer(index) }) {
-                                Text("删除", color = Color(0xFFF28B82))
                             }
                         }
                     }
@@ -3794,107 +3912,6 @@ item {
 item { Spacer(Modifier.height(18.dp)) }
 }
 
-    // 编辑额外挂载（地址/账号/密码可改，保存后重新扫描）
-    editingExtra?.let { (index, isWebDav) ->
-        if (isWebDav) {
-            val mount = store.extraWebDavMounts.getOrNull(index)
-            if (mount != null) {
-                var url by remember(index, mount.serverUrl) { mutableStateOf(mount.serverUrl) }
-                var path by remember(index, mount.path) { mutableStateOf(mount.path) }
-                var user by remember(index, mount.username) { mutableStateOf(mount.username) }
-                var pass by remember(index, mount.password) { mutableStateOf(mount.password) }
-                var name by remember(index, mount.name) { mutableStateOf(mount.name) }
-                AlertDialog(
-                    onDismissRequest = { editingExtra = null },
-                    title = { Text("编辑 WebDAV 挂载") },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(name, { name = it }, label = { Text("名称") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(url, { url = it }, label = { Text("服务器地址") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(path, { path = it }, label = { Text("挂载路径") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(user, { user = it }, label = { Text("账号") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(pass, { pass = it }, label = { Text("密码") },
-                                singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth())
-                        }
-                    },
-                    confirmButton = {
-                        Button(onClick = {
-                            editingExtra = null
-                            onUpdateExtraWebDav(
-                                index,
-                                mount.copy(
-                                    serverUrl = url.trim(), path = path.trim().ifBlank { "/dav" },
-                                    username = user.trim(), password = pass, name = name.trim()
-                                )
-                            )
-                        }) { Text("保存并重新扫描") }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { editingExtra = null }) { Text("取消") }
-                    }
-                )
-            } else {
-                editingExtra = null
-            }
-        } else {
-            val mount = store.extraMediaServers.getOrNull(index)
-            if (mount != null) {
-                var type by remember(index, mount.type) { mutableStateOf(mount.type) }
-                var url by remember(index, mount.serverUrl) { mutableStateOf(mount.serverUrl) }
-                var user by remember(index, mount.username) { mutableStateOf(mount.username) }
-                var pass by remember(index, mount.password) { mutableStateOf(mount.password) }
-                var name by remember(index, mount.name) { mutableStateOf(mount.name) }
-                AlertDialog(
-                    onDismissRequest = { editingExtra = null },
-                    title = { Text("编辑媒体服务器挂载") },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf("Emby", "Jellyfin").forEach { option ->
-                                    BuluskyGlassCapsule(glass = glass, selected = type == option, onClick = { type = option },
-                                        label = option)
-                                }
-                            }
-                            OutlinedTextField(name, { name = it }, label = { Text("名称") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(url, { url = it }, label = { Text("服务器地址") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(user, { user = it }, label = { Text("账号") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(pass, { pass = it }, label = { Text("密码") },
-                                singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth())
-                            Text("保存后需重新登录获取令牌。", color = glass.textSecondary, fontSize = 12.sp)
-                        }
-                    },
-                    confirmButton = {
-                        Button(onClick = {
-                            val edited = mount.copy(
-                                type = type, serverUrl = url.trim(), username = user.trim(),
-                                password = pass, name = name.trim(), token = "", userId = ""
-                            )
-                            editingExtra = null
-                            scope.launch {
-                                val (loggedIn, message) = MobileMediaServerClient.login(edited)
-                                onNotice(message)
-                                if (loggedIn != null) onUpdateExtraMediaServer(index, loggedIn)
-                            }
-                        }) { Text("登录并保存") }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { editingExtra = null }) { Text("取消") }
-                    }
-                )
-            } else {
-                editingExtra = null
-            }
-        }
-    }
 }
 
 /** 版本比较含 -fixNN：core normalize 会丢弃 fix 后缀，这里补齐（不改 core）。 */

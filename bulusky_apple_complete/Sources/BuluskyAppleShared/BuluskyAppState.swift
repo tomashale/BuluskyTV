@@ -2,15 +2,68 @@ import Foundation
 import BuluskyCore
 import SwiftUI
 
+/// Confirmed quality steps. These cap the rendition the player may pick;
+/// they never upscale a lower-quality line.
 public enum QualityPreset: String, CaseIterable, Identifiable {
     case auto = "自动"
-    case uhd4k = "4K UHD"
-    case p1080 = "1080P"
     case p720 = "720P"
-    case p480 = "480P"
-    case original = "原始画质"
+    case p1080 = "1080P"
+    case p2k = "2K"
+    case uhd4kHdr = "4K HDR"
 
     public var id: String { rawValue }
+
+    public var maxResolution: CGSize? {
+        switch self {
+        case .auto: return nil
+        case .p720: return CGSize(width: 1280, height: 720)
+        case .p1080: return CGSize(width: 1920, height: 1080)
+        case .p2k: return CGSize(width: 2560, height: 1440)
+        case .uhd4kHdr: return CGSize(width: 3840, height: 2160)
+        }
+    }
+}
+
+public enum BuluskyDecodeMode: String, CaseIterable, Identifiable {
+    case smart = "smart"
+    case hardware = "hardware"
+    case software = "software"
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .smart: return "智能"
+        case .hardware: return "硬解"
+        case .software: return "软解"
+        }
+    }
+}
+
+public enum BuluskyBufferMode: String, CaseIterable, Identifiable {
+    case lowLatency = "low"
+    case balanced = "balanced"
+    case smooth = "smooth"
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .lowLatency: return "低延迟"
+        case .balanced: return "均衡"
+        case .smooth: return "流畅"
+        }
+    }
+    public var forwardBufferSeconds: Double {
+        switch self {
+        case .lowLatency: return 2
+        case .balanced: return 8
+        case .smooth: return 20
+        }
+    }
+    public var vlcNetworkCachingMs: Int {
+        switch self {
+        case .lowLatency: return 1000
+        case .balanced: return 3000
+        case .smooth: return 8000
+        }
+    }
 }
 
 /// Shared state for all four Apple platforms.
@@ -26,7 +79,9 @@ public final class BuluskyAppState: ObservableObject {
     @Published public var selectedFixedCategory: FixedLiveCategory = .all
     @Published public var selectedChannel: Channel?
     @Published public var searchText: String = ""
-    @Published public var qualityPreset: QualityPreset = .auto
+    @Published public var qualityPreset: QualityPreset = .auto {
+        didSet { if !isLoading { persist() } }
+    }
     @Published public var dolbyVisionMode: DolbyVisionMode = .auto
     @Published public var subscriptions: [SubscriptionRefreshState] = []
     @Published public var protectedChannelKeys: Set<String> = []
@@ -40,6 +95,39 @@ public final class BuluskyAppState: ObservableObject {
         didSet { if !isLoading { persist() } }
     }
     @Published public var webDavConfigs: [WebDavConfig] = []
+    /// Unified 8-kind mounts (v20). Passwords/tokens live in the Keychain.
+    @Published public var mounts: [BuluskyMountConfig] = []
+    @Published public var favoriteLibraryIds: Set<String> = []
+    @Published public var decodeMode: BuluskyDecodeMode = .smart {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var bufferMode: BuluskyBufferMode = .balanced {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var autoPlayNext: Bool = true {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var defaultVolume: Double = 1.0 {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var subtitleEnabled: Bool = true {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var audioLanguage: String = "" {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var glassIntensity: Double = 0.5 {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var subscriptionRefreshHours: Int = 6 {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var posterCacheLimitMB: Int = 512 {
+        didSet { if !isLoading { persist() } }
+    }
+    @Published public var autoCheckUpdate: Bool = true {
+        didSet { if !isLoading { persist() } }
+    }
     @Published public var lastImportReport: ImportReport?
     @Published public var diagnosticLogs: [String] = []
     @Published public var statusMessage: String = ""
@@ -53,6 +141,12 @@ public final class BuluskyAppState: ObservableObject {
     @Published public var overseasUnlocked: Bool = false
     @Published public var adultUnlocked: Bool = false
 
+    public let libraryStore = BuluskyLibraryStore()
+    /// Episode queue for auto-play-next (library detail playback).
+    public var libraryQueue: [AppleLibraryEpisode] = []
+    public var libraryQueueItem: AppleLibraryItem?
+    public var libraryQueueIndex: Int = 0
+
     public let playerAdapter = AVPlayerAdapter()
     public let failover = AutoFailoverCoordinator()
     public let aiSubtitles = AiSubtitleController()
@@ -61,6 +155,7 @@ public final class BuluskyAppState: ObservableObject {
     private var refreshTask: Task<Void, Never>?
 
     public init() {
+        BuluskyCrashLog.install()
         isLoading = true
         if let saved = BuluskyConfigStore.load(BuluskyPersistedState.self) {
             channels = saved.channels
@@ -73,8 +168,48 @@ public final class BuluskyAppState: ObservableObject {
             glassMode = saved.glassMode
             themeMode = saved.themeMode
             webDavConfigs = saved.webDavConfigs
+            mounts = saved.mounts
+            favoriteLibraryIds = Set(saved.favoriteLibraryIds)
+            qualityPreset = QualityPreset(rawValue: saved.qualityPresetRaw) ?? .auto
+            decodeMode = BuluskyDecodeMode(rawValue: saved.decodeModeRaw) ?? .smart
+            bufferMode = BuluskyBufferMode(rawValue: saved.bufferModeRaw) ?? .balanced
+            autoPlayNext = saved.autoPlayNext
+            defaultVolume = saved.defaultVolume
+            subtitleEnabled = saved.subtitleEnabled
+            audioLanguage = saved.audioLanguage
+            glassIntensity = saved.glassIntensity
+            subscriptionRefreshHours = max(1, saved.subscriptionRefreshHours)
+            posterCacheLimitMB = max(16, saved.posterCacheLimitMB)
+            autoCheckUpdate = saved.autoCheckUpdate
+        }
+        // Migrate pre-v20 WebDAV configs into unified mounts without losing
+        // anything: the old records stay in place, passwords move to the
+        // mount Keychain slots, and already-migrated mounts are not duplicated.
+        var migratedMounts = false
+        if mounts.isEmpty, !webDavConfigs.isEmpty {
+            migratedMounts = true
+            for config in webDavConfigs {
+                var mount = BuluskyMountConfig(
+                    id: config.id,
+                    name: config.name,
+                    kind: .webdav,
+                    address: config.buildUrl()?.absoluteString ?? "",
+                    username: config.username
+                )
+                mount.address = BuluskyMountKind.webdav.normalizedAddress(mount.address)
+                mounts.append(mount)
+                let password = webDavPassword(for: config)
+                if !password.isEmpty {
+                    _ = SecurityStore.saveSecret(
+                        account: "mount_\(mount.id.uuidString)_password", secret: password
+                    )
+                }
+            }
         }
         isLoading = false
+        // Only write back when a migration actually changed something; a
+        // failed load must never overwrite the existing config file.
+        if migratedMounts { persist() }
         playerAdapter.onSanitizedError = { [weak self] safeMessage in
             Task { @MainActor in
                 self?.log(BuluskyChineseError.message(forRaw: safeMessage))
@@ -107,6 +242,20 @@ public final class BuluskyAppState: ObservableObject {
             copy.password = ""
             return copy
         }
+        // Mounts carry no password/token fields at all (Keychain only).
+        saved.mounts = mounts
+        saved.favoriteLibraryIds = Array(favoriteLibraryIds)
+        saved.qualityPresetRaw = qualityPreset.rawValue
+        saved.decodeModeRaw = decodeMode.rawValue
+        saved.bufferModeRaw = bufferMode.rawValue
+        saved.autoPlayNext = autoPlayNext
+        saved.defaultVolume = defaultVolume
+        saved.subtitleEnabled = subtitleEnabled
+        saved.audioLanguage = audioLanguage
+        saved.glassIntensity = glassIntensity
+        saved.subscriptionRefreshHours = subscriptionRefreshHours
+        saved.posterCacheLimitMB = posterCacheLimitMB
+        saved.autoCheckUpdate = autoCheckUpdate
         BuluskyConfigStore.save(saved)
     }
 
@@ -398,7 +547,7 @@ public final class BuluskyAppState: ObservableObject {
             channels.removeAll { $0.subscriptionId == sub.id }
             channels.append(contentsOf: parsed)
             next.url = sub.url
-            next.refreshIntervalHours = 6
+            next.refreshIntervalHours = subscriptionRefreshHours
             replaceSubscription(next)
             log("订阅已自动更新：\(sub.name)，共 \(parsed.count) 个频道。")
             persist()
@@ -433,7 +582,7 @@ public final class BuluskyAppState: ObservableObject {
         let sub = SubscriptionRefreshState(
             name: name.isEmpty ? "订阅 \(subscriptions.count + 1)" : name,
             url: trimmed,
-            refreshIntervalHours: 6,
+            refreshIntervalHours: subscriptionRefreshHours,
             lastUpdatedTs: 0
         )
         subscriptions.append(sub)
@@ -508,6 +657,110 @@ public final class BuluskyAppState: ObservableObject {
         persist()
     }
 
+    // MARK: Unified mounts (passwords/tokens in Keychain only)
+
+    public func mountPassword(for mount: BuluskyMountConfig) -> String {
+        SecurityStore.readSecret(account: "mount_\(mount.id.uuidString)_password") ?? ""
+    }
+
+    public func mountToken(for mount: BuluskyMountConfig) -> String {
+        SecurityStore.readSecret(account: "mount_\(mount.id.uuidString)_token") ?? ""
+    }
+
+    public func saveMountToken(id: UUID, token: String) {
+        if token.isEmpty {
+            SecurityStore.deleteSecret(account: "mount_\(id.uuidString)_token")
+        } else {
+            _ = SecurityStore.saveSecret(account: "mount_\(id.uuidString)_token", secret: token)
+        }
+    }
+
+    public func updateMountUserId(id: UUID, userId: String) {
+        guard let idx = mounts.firstIndex(where: { $0.id == id }) else { return }
+        mounts[idx].userId = userId
+        persist()
+    }
+
+    /// Save (add or edit) a mount. The password goes to the Keychain; an
+    /// empty password on edit keeps the stored one. Returns false when the
+    /// Keychain write fails so the form can say so instead of faking success.
+    @discardableResult
+    public func saveMount(_ mount: BuluskyMountConfig, password: String) -> Bool {
+        var mount = mount
+        mount.address = mount.kind.normalizedAddress(mount.address)
+        if !password.isEmpty {
+            guard SecurityStore.saveSecret(
+                account: "mount_\(mount.id.uuidString)_password", secret: password
+            ) else { return false }
+            // A changed password invalidates any stored media-server token.
+            saveMountToken(id: mount.id, token: "")
+            mount.userId = ""
+        }
+        if let idx = mounts.firstIndex(where: { $0.id == mount.id }) {
+            mounts[idx] = mount
+        } else if let idx = mounts.firstIndex(where: { $0.isSameMount(as: mount) }) {
+            mount.id = mounts[idx].id
+            mounts[idx] = mount
+        } else {
+            mounts.append(mount)
+        }
+        // Keep the legacy WebDAV list in sync for older views.
+        if mount.kind == .webdav {
+            var legacy = WebDavConfig()
+            legacy.id = mount.id
+            legacy.name = mount.displayName
+            legacy.username = mount.username
+            legacy.applySmartPaste(mount.address)
+            legacy.password = ""
+            if let idx = webDavConfigs.firstIndex(where: { $0.id == mount.id }) {
+                webDavConfigs[idx] = legacy
+            } else {
+                webDavConfigs.append(legacy)
+            }
+        }
+        persist()
+        return true
+    }
+
+    public func setMountEnabled(id: UUID, enabled: Bool) {
+        guard let idx = mounts.firstIndex(where: { $0.id == id }) else { return }
+        mounts[idx].enabled = enabled
+        persist()
+    }
+
+    public func removeMount(id: UUID) {
+        mounts.removeAll { $0.id == id }
+        webDavConfigs.removeAll { $0.id == id }
+        SecurityStore.deleteSecret(account: "mount_\(id.uuidString)_password")
+        SecurityStore.deleteSecret(account: "mount_\(id.uuidString)_token")
+        SecurityStore.deleteSecret(account: "webdav_\(id.uuidString)")
+        libraryStore.removeMountItems(mountId: id)
+        persist()
+    }
+
+    public func toggleFavoriteLibrary(_ item: AppleLibraryItem) {
+        if favoriteLibraryIds.contains(item.id) {
+            favoriteLibraryIds.remove(item.id)
+        } else {
+            favoriteLibraryIds.insert(item.id)
+        }
+        persist()
+    }
+
+    /// Called by the player surface when an episode finishes.
+    public func handlePlaybackEnded() {
+        guard autoPlayNext, let item = libraryQueueItem,
+              libraryQueueIndex + 1 < libraryQueue.count else { return }
+        let nextIndex = libraryQueueIndex + 1
+        libraryStore.play(
+            item: item,
+            episode: libraryQueue[nextIndex],
+            queue: libraryQueue,
+            queueIndex: nextIndex,
+            state: self
+        )
+    }
+
     // MARK: LAN sync apply (no cloud)
 
     public func applyLanSync(subscriptions incoming: [SubscriptionRefreshState],
@@ -515,7 +768,7 @@ public final class BuluskyAppState: ObservableObject {
         for sub in incoming where !subscriptions.contains(where: { $0.url == sub.url }) {
             var copy = sub
             copy.id = UUID().uuidString
-            copy.refreshIntervalHours = 6
+            copy.refreshIntervalHours = subscriptionRefreshHours
             copy.lastUpdatedTs = 0
             subscriptions.append(copy)
         }

@@ -242,13 +242,57 @@ public static class PlaybackLogic
 {
     /// <summary>LibVLC media options: UA/Referer pass-through and decode mode.
     /// Hard decode first by default; soft when remembered or requested.</summary>
-    public static List<string> MediaOptions(Channel channel, bool softDecode)
+    public static List<string> MediaOptions(Channel channel, bool softDecode) =>
+        MediaOptions(channel, softDecode, bufferMs: 3000, httpUser: "", httpPassword: "");
+
+    /// <summary>Full form: buffer preference and WebDAV credentials.
+    /// Credentials go through LibVLC http-user/http-pwd options so an
+    /// authenticated WebDAV mount can actually play (audit P0: scan worked,
+    /// playback 401) without embedding the password in any stored URL.</summary>
+    public static List<string> MediaOptions(
+        Channel channel, bool softDecode, int bufferMs,
+        string httpUser, string httpPassword)
     {
-        var options = new List<string> { ":network-caching=3000" };
+        var options = new List<string> { ":network-caching=" + Math.Clamp(bufferMs, 300, 15000) };
         if (channel.UserAgent.Length > 0) options.Add(":http-user-agent=" + channel.UserAgent);
         if (channel.Referer.Length > 0) options.Add(":http-referrer=" + channel.Referer);
+        if (httpUser.Length > 0)
+        {
+            options.Add(":http-user=" + httpUser);
+            options.Add(":http-pwd=" + httpPassword);
+        }
         options.Add(softDecode ? ":avcodec-hw=none" : ":avcodec-hw=any");
         return options;
+    }
+
+    public static int BufferMs(AppSettings settings) => settings.BufferMode switch
+    {
+        "LowLatency" => 800,
+        "Smooth" => 8000,
+        _ => 3000,
+    };
+
+    /// <summary>Preferred-quality route pick: only a real existing route
+    /// whose name/URL carries the quality marker is chosen; otherwise the
+    /// first route. Never fake-upscales (Android v20).</summary>
+    public static int PreferredRouteIndex(AppSettings settings, MergedChannel channel)
+    {
+        var markers = settings.PreferredQuality switch
+        {
+            "720" => new[] { "720" },
+            "1080" => new[] { "1080", "fhd" },
+            "2K" => new[] { "2k", "1440", "qhd" },
+            "4K" => new[] { "4k", "2160", "uhd", "hdr" },
+            _ => Array.Empty<string>(),
+        };
+        if (markers.Length == 0) return 0;
+        for (var i = 0; i < channel.Routes.Count; i++)
+        {
+            var text = (channel.Routes[i].Name + " " + channel.Routes[i].Url)
+                .ToLowerInvariant();
+            if (markers.Any(m => text.Contains(m))) return i;
+        }
+        return 0;
     }
 
     /// <summary>Decide initial decode mode for a channel from settings memory.</summary>

@@ -105,6 +105,7 @@ public sealed partial class MainWindow
         {
             _hoverStopTimer?.Stop();
             if (_previewActive) return;
+            if (_libraryScanning) return; // v20: no preview streaming while scanning
             if (!HoverPreviewAllowed()) return;
             var item = (element as ContentControl)?.Content as BuluskyTV.Windows.Services.MediaCatalogItem
                        ?? element.DataContext as BuluskyTV.Windows.Services.MediaCatalogItem;
@@ -160,6 +161,7 @@ public sealed partial class MainWindow
         _hoverArmTimer?.Stop();
         try
         {
+            if (_libraryScanning && !_previewIsChannel) return; // v20 scan pause
             if (!HoverPreviewAllowed()) return;
             var element = _hoverPendingElement;
             if (element == null || element.ActualWidth <= 0 || element.XamlRoot == null) return;

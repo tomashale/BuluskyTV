@@ -360,8 +360,11 @@ interface TvWebDavScanCache {
     fun put(key: String, entry: TvWebDavDirCacheEntry)
 }
 
-/** 内存版目录缓存（进程内复用，LRU 上限）。 */
-class TvWebDavMemoryCache(private val maxEntries: Int = 20_000) : TvWebDavScanCache {
+/** 内存版目录缓存（LRU 上限）；[onPut] 供上层节流落盘持久化。 */
+class TvWebDavMemoryCache(
+    private val maxEntries: Int = 20_000,
+    private val onPut: (() -> Unit)? = null
+) : TvWebDavScanCache {
     private val map = object : LinkedHashMap<String, TvWebDavDirCacheEntry>(64, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<String, TvWebDavDirCacheEntry>?
@@ -371,10 +374,20 @@ class TvWebDavMemoryCache(private val maxEntries: Int = 20_000) : TvWebDavScanCa
     @Synchronized
     override fun get(key: String): TvWebDavDirCacheEntry? = map[key]
 
-    @Synchronized
     override fun put(key: String, entry: TvWebDavDirCacheEntry) {
-        map[key] = entry
+        synchronized(this) { map[key] = entry }
+        onPut?.invoke()
     }
+
+    /** 落盘缓存载入时只补空位，不覆盖本进程已扫的新结果。 */
+    @Synchronized
+    fun putIfAbsent(key: String, entry: TvWebDavDirCacheEntry) {
+        if (!map.containsKey(key)) map[key] = entry
+    }
+
+    @Synchronized
+    fun snapshot(): List<Pair<String, TvWebDavDirCacheEntry>> =
+        map.entries.map { it.key to it.value }
 }
 
 object TvWebDavScanner {
@@ -792,6 +805,8 @@ object TvWebDavScanner {
         maxDirs: Int = 100_000,
         cache: TvWebDavScanCache? = null,
         context: Context? = null,
+        // 手动全量刷新：不读目录缓存（仍写回更新），真重扫每个目录。
+        forceRefresh: Boolean = false,
         onBatch: ((List<TvMediaItem>, TvWebDavProgress) -> Unit)? = null
     ): TvWebDavScanResult {
         val target = cfg.normalizedTarget()
@@ -809,7 +824,8 @@ object TvWebDavScanner {
             val result = withContext(Dispatchers.IO) {
                 scanIncrementalBlocking(
                     cfg, target, session, maxDepth, maxVideos,
-                    concurrency.coerceIn(1, 8), maxDirs, cache, onBatch
+                    concurrency.coerceIn(1, 8), maxDirs, cache,
+                    forceRefresh, onBatch
                 )
             }
             // 整体失败或部分目录失败都留最近失败分类（诊断页/挂载状态可查）。
@@ -832,6 +848,7 @@ object TvWebDavScanner {
         concurrency: Int,
         maxDirs: Int,
         cache: TvWebDavScanCache?,
+        forceRefresh: Boolean,
         onBatch: ((List<TvMediaItem>, TvWebDavProgress) -> Unit)?
     ): TvWebDavScanResult = coroutineScope {
         val probe = probeRoot(session, target, fetchListing = true)
@@ -888,7 +905,8 @@ object TvWebDavScanner {
                     val cacheKey = cache?.let {
                         cacheKeyFor(rootUrl, dirUrl, target.username, target.password)
                     }
-                    val cached = cacheKey?.let { cache.get(it) }
+                    val cached = if (forceRefresh) null
+                        else cacheKey?.let { cache.get(it) }
                     var listingResponse: DavResponse? = null
                     var selfEtag: String? = null
                     var selfModified = 0L

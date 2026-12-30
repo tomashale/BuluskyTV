@@ -34,9 +34,12 @@ public partial class MainWindow : Window
     private MediaPlayer? _player;
     private MediaPlayer? _previewPlayer;
 
-    private string _page = "Live"; // Live | Library | Mine | Settings
+    private string _page = "Live"; // Live | Library | Favorites | Search | Settings
     private string _category = "全部";
     private string _mountFilter = "";
+    private string _searchQuery = "";
+    private string _searchKind = "全部"; // 全部 | 直播 | 影视
+    private string _searchYear = "";
     private List<MergedChannel> _channels = new();
     private List<MergedChannel> _visibleChannels = new();
     private List<MediaItem> _media = new();
@@ -54,6 +57,18 @@ public partial class MainWindow : Window
     private SyncReceiver? _syncReceiver;
     private int _splashTicks;
     private bool _isLight;
+    private bool _initialLoadsStarted;
+
+    // Library scan state (Android v20): cached wall first, background
+    // incremental only when empty/incomplete/stale (>12h), manual = full.
+    internal bool _isScanning;
+    internal bool _libraryComplete;
+    internal DateTime _libraryLastCompleteUtc = DateTime.MinValue;
+    internal CancellationTokenSource? _scanCts;
+    internal UniformGrid? _libraryGrid;
+    internal readonly HashSet<string> _wallKeys = new();
+    // Media-server session tokens: memory only, never persisted.
+    private readonly Dictionary<string, string> _embyTokens = new();
 
     private readonly List<(UniformGrid Grid, double MinCardWidth)> _grids = new();
     private readonly Dictionary<string, Bitmap?> _imageCache = new();
@@ -64,13 +79,18 @@ public partial class MainWindow : Window
         InitPlayer();
         WireChrome();
         ApplyAppearance();
+        // Cached library wall first (complete or partial, marked as such);
+        // heavy network work starts only after the splash animation has
+        // had its first frames, so the animation is never skipped by a
+        // busy first frame (Android v20 splash fix, desktop form).
+        var snapshot = LibraryCache.LoadSnapshot();
+        _media = snapshot.Items;
+        _libraryComplete = snapshot.Complete;
+        _libraryLastCompleteUtc = snapshot.LastCompleteUtc;
         ShowPage("Live");
-        _media = LibraryCache.LoadIndex();
         StartSplash();
         _refreshTimer.Tick += async (_, _) => await MaybeAutoRefreshAsync();
         _refreshTimer.Start();
-        if (_settings.Subscriptions.Count > 0) _ = LoadSubscriptionsAsync();
-        if (_settings.Mounts.Count > 0) _ = RefreshLibraryAsync();
         if (SettingsStore.LoadFailed)
             StatusText.Text = "原配置文件无法读取，已保留原文件，请检查配置目录";
         Closed += OnClosed;
@@ -100,9 +120,9 @@ public partial class MainWindow : Window
     {
         NavLiveButton.Click += (_, _) => ShowPage("Live");
         NavLibraryButton.Click += (_, _) => ShowPage("Library");
-        NavMineButton.Click += (_, _) => ShowPage("Mine");
+        NavFavoritesButton.Click += (_, _) => ShowPage("Favorites");
+        NavSearchButton.Click += (_, _) => ShowPage("Search");
         NavSettingsButton.Click += (_, _) => ShowPage("Settings");
-        SearchBox.TextChanged += (_, _) => { if (_page is "Live" or "Library") BuildPage(); };
         BackButton.Click += (_, _) => StopPlayback(returnToBrowse: true);
         StopButton.Click += (_, _) => StopPlayback(returnToBrowse: true);
         PlayPauseButton.Click += (_, _) => TogglePlayPause();
@@ -149,29 +169,83 @@ public partial class MainWindow : Window
 
     private void StartSplash()
     {
+        var letters = new[]
+        {
+            SplashLetter0, SplashLetter1, SplashLetter2, SplashLetter3,
+            SplashLetter4, SplashLetter5, SplashLetter6,
+        };
+        SplashIcon.RenderTransformOrigin = new RelativePoint(0.5, 0.5, RelativeUnit.Relative);
         _splashTimer.Tick += (_, _) =>
         {
             _splashTicks++;
-            if (_splashTicks > 32) // ~1.6s hold, then fade to ~2s total
-                SplashOverlay.Opacity = Math.Max(0, 1 - (_splashTicks - 32) / 8.0);
-            if (_splashTicks >= 40)
-            {
-                _splashTimer.Stop();
-                SplashOverlay.IsVisible = false;
-            }
+            var t = _splashTicks;
+            // Icon first (ticks 1-7), then whole letters B-u-l-u-s-k-y
+            // one by one (each starts 2 ticks after the previous).
+            SplashIcon.Opacity = Math.Clamp(t / 7.0, 0, 1);
+            var scale = 0.82 + 0.18 * Math.Clamp(t / 7.0, 0, 1);
+            SplashIcon.RenderTransform = new ScaleTransform(scale, scale);
+            for (var i = 0; i < letters.Length; i++)
+                letters[i].Opacity = Math.Clamp((t - (6 + i * 2)) / 3.0, 0, 1);
+            SplashHint.Opacity = Math.Clamp((t - 22) / 4.0, 0, 1);
+            if (t > 30) // hold, then fade out; ~1.8s total
+                SplashOverlay.Opacity = Math.Max(0, 1 - (t - 30) / 6.0);
+            if (t >= 36) EndSplash();
         };
         _splashTimer.Start();
-        SplashOverlay.PointerPressed += (_, _) =>
+        SplashOverlay.PointerPressed += (_, _) => EndSplash();
+    }
+
+    private void EndSplash()
+    {
+        if (!SplashOverlay.IsVisible) { StartInitialLoads(); return; }
+        _splashTimer.Stop();
+        SplashOverlay.IsVisible = false;
+        StartInitialLoads();
+    }
+
+    /// <summary>First network work, deferred until the splash has played
+    /// (or been skipped). Library: show cache, auto-scan only when the
+    /// cache is empty / incomplete / older than 12h.</summary>
+    private void StartInitialLoads()
+    {
+        if (_initialLoadsStarted) return;
+        _initialLoadsStarted = true;
+        if (_settings.Subscriptions.Count > 0) _ = LoadSubscriptionsAsync();
+        var enabledMounts = _settings.Mounts.Count(m => m.Enabled);
+        if (enabledMounts == 0) return;
+        var stale = _libraryLastCompleteUtc == DateTime.MinValue ||
+                    DateTime.UtcNow - _libraryLastCompleteUtc > TimeSpan.FromHours(12);
+        if (_media.Count == 0 || !_libraryComplete || stale)
         {
-            _splashTimer.Stop();
-            SplashOverlay.IsVisible = false;
-        };
+            StatusText.Text = _media.Count > 0 && !_libraryComplete
+                ? $"上次扫描未完成，已显示 {_media.Count} 部，正在后台增量续扫…"
+                : _media.Count > 0
+                    ? $"已显示上次扫描的 {_media.Count} 部，正在后台增量检查…"
+                    : "正在扫描影视库…";
+            _ = RefreshLibraryAsync(fullRefresh: false);
+        }
+        else
+        {
+            StatusText.Text = $"已显示上次扫描的 {_media.Count} 部";
+        }
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
-        _settings.Volume = _player?.Volume ?? _settings.Volume;
-        SettingsStore.Save(_settings);
+        try
+        {
+            if (_isScanning)
+            {
+                // Exit mid-scan: persist what is already on the wall as
+                // incomplete so next launch shows it marked unfinished
+                // instead of starting from zero.
+                _scanCts?.Cancel();
+                LibraryCache.SaveSnapshot(_media, complete: false, _libraryLastCompleteUtc);
+            }
+            _settings.Volume = _player?.Volume ?? _settings.Volume;
+            SettingsStore.Save(_settings);
+        }
+        catch (Exception ex) { CrashLog.Append("close-save", ex); }
         _syncReceiver?.Dispose();
         _previewPlayer?.Stop(); _previewPlayer?.Dispose();
         _player?.Stop(); _player?.Dispose(); _libVlc?.Dispose(); _http.Dispose();
@@ -189,20 +263,15 @@ public partial class MainWindow : Window
         RootGrid.Background = _isLight
             ? Gradient("#EAF4FA", "#D8EDF7", "#EAF4FA")
             : Gradient("#07111F", "#0A2A44", "#07111F");
-        try
-        {
-            var asset = _isLight ? "logo-3d-light.png" : "logo-3d-dark.png";
-            using var stream = AssetLoader.Open(new Uri($"avares://Bulusky/Assets/{asset}"));
-            LogoImage.Source = new Bitmap(stream);
-        }
-        catch { /* keep XAML default logo */ }
-        // Glass strength drives translucency. Normal mode is fully solid.
-        // Honest downgrade: Avalonia acrylic blur is real for the top bar and
-        // detail overlay (ExperimentalAcrylicBorder); cards are translucent
+        // Top bar: icon only, no letters, no whole-bar tray (v20). The
+        // icon asset is transparent, so it sits on the continuous
+        // background in both themes without a white square.
+        BackdropShade.Background = new SolidColorBrush(
+            Color.Parse(_isLight ? "#B3EAF4FA" : "#B307111F"));
+        // Honest downgrade: Avalonia acrylic blur is real for the detail
+        // overlay (ExperimentalAcrylicBorder); cards are translucent
         // surfaces over the continuous background, not per-card blur.
-        TopBarGlass.Opacity = _settings.AppearanceMode == "Normal"
-            ? 1.0
-            : 0.75 + 0.25 * _settings.GlassStrengthPercent / 100.0;
+        // Glass strength drives card translucency (see CardBrush).
     }
 
     private static LinearGradientBrush Gradient(string a, string b, string c) => new()
@@ -242,7 +311,10 @@ public partial class MainWindow : Window
 
     internal Button Btn(string text, Action onClick)
     {
-        var button = new Button { Content = text };
+        // Bare text button: no dark tray unfocused, hover/focus highlight
+        // comes from the Window styles (Android v20).
+        var button = new Button { Content = text, Foreground = Fg() };
+        button.Classes.Add("bare");
         button.Click += (_, _) => onClick();
         return button;
     }
@@ -262,10 +334,42 @@ public partial class MainWindow : Window
         return grid;
     }
 
+    /// <summary>Media-server session token for a mount, cached in memory
+    /// only. Re-authenticates with the vault-decrypted password; the token
+    /// itself is never written to disk.</summary>
+    internal async Task<string> EnsureEmbyTokenAsync(MountConfig mount)
+    {
+        if (_embyTokens.TryGetValue(mount.Name, out var cached) && cached.Length > 0)
+            return cached;
+        var password = CredentialVault.Decrypt(
+            mount.PasswordEncrypted, SettingsStore.KeyFilePath);
+        using var http = MountHttp.Create(mount);
+        var session = await EmbyClient.AuthenticateAsync(http, mount, password);
+        _embyTokens[mount.Name] = session.AccessToken;
+        return session.AccessToken;
+    }
+
+    internal void InvalidateEmbyToken(string mountName) =>
+        _embyTokens.Remove(mountName);
+
+    /// <summary>Append the in-memory token to a stored (token-free) media
+    /// server URL at use time only.</summary>
+    internal async Task<string> WithTokenAsync(MediaItem item, string url)
+    {
+        if (!MountKinds.IsMediaServer(item.Kind) || url.Length == 0) return url;
+        if (url.Contains("api_key=", StringComparison.OrdinalIgnoreCase)) return url;
+        var mount = _settings.Mounts.FirstOrDefault(m => m.Name == item.SourceName);
+        if (mount is null) return url;
+        var token = await EnsureEmbyTokenAsync(mount);
+        return url + (url.Contains('?') ? "&" : "?") + "api_key=" + token;
+    }
+
     internal async Task LoadImageAsync(Image image, string urlOrPath, string sourceName = "")
     {
         if (string.IsNullOrWhiteSpace(urlOrPath)) return;
-        if (_imageCache.TryGetValue(urlOrPath, out var cached))
+        // Cache key is token-free so a token can never leak via the key.
+        var cacheKey = LibraryLogic.StripTokenParams(urlOrPath);
+        if (_imageCache.TryGetValue(cacheKey, out var cached))
         {
             if (cached is not null) image.Source = cached;
             return;
@@ -286,19 +390,37 @@ public partial class MainWindow : Window
                 }
                 else
                 {
-                    using var req = new HttpRequestMessage(HttpMethod.Get, urlOrPath);
                     var mount = _settings.Mounts.FirstOrDefault(m => m.Name == sourceName);
+                    byte[] bytes;
                     if (mount is not null && mount.Kind == "WebDAV" && mount.Username.Length > 0)
                     {
+                        // Basic + Digest, same as scanning (401 fix).
                         var password = CredentialVault.Decrypt(
                             mount.PasswordEncrypted, SettingsStore.KeyFilePath);
-                        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
-                            "Basic", Convert.ToBase64String(
-                                System.Text.Encoding.UTF8.GetBytes($"{mount.Username}:{password}")));
+                        using var http = MountHttp.Create(mount);
+                        bytes = await WebDavClient.GetBytesAsync(
+                            http, urlOrPath, mount.Username, password);
                     }
-                    using var resp = await _http.SendAsync(req);
-                    resp.EnsureSuccessStatusCode();
-                    var bytes = await resp.Content.ReadAsByteArrayAsync();
+                    else
+                    {
+                        var fetchUrl = urlOrPath;
+                        if (mount is not null && MountKinds.IsMediaServer(mount.Kind))
+                        {
+                            var token = await EnsureEmbyTokenAsync(mount);
+                            fetchUrl = LibraryLogic.StripTokenParams(urlOrPath) +
+                                (urlOrPath.Contains('?') ? "&" : "?") + "api_key=" + token;
+                        }
+                        // Never dispose the shared _http client.
+                        var ownedHttp = mount is not null ? MountHttp.Create(mount) : null;
+                        try
+                        {
+                            using var req = new HttpRequestMessage(HttpMethod.Get, fetchUrl);
+                            using var resp = await (ownedHttp ?? _http).SendAsync(req);
+                            resp.EnsureSuccessStatusCode();
+                            bytes = await resp.Content.ReadAsByteArrayAsync();
+                        }
+                        finally { ownedHttp?.Dispose(); }
+                    }
                     try
                     {
                         Directory.CreateDirectory(LibraryCache.PosterDir);
@@ -308,10 +430,29 @@ public partial class MainWindow : Window
                     bitmap = new Bitmap(new MemoryStream(bytes));
                 }
             }
-            _imageCache[urlOrPath] = bitmap;
+            _imageCache[cacheKey] = bitmap;
             if (bitmap is not null) image.Source = bitmap;
         }
-        catch { _imageCache[urlOrPath] = null; }
+        catch (Exception ex)
+        {
+            _imageCache[cacheKey] = null;
+            CrashLog.Append("poster-load", ex);
+        }
+    }
+
+    /// <summary>Darkened real-poster backdrop behind the wall (v20: alpha
+    /// low + heavy shade so it never presses over the posters).</summary>
+    internal void SetBackdrop(MediaItem? item)
+    {
+        if (item is null || item.PosterUrl.Length == 0 || _isPlayingUi)
+        {
+            BackdropImage.IsVisible = false;
+            BackdropShade.IsVisible = false;
+            return;
+        }
+        BackdropImage.IsVisible = true;
+        BackdropShade.IsVisible = true;
+        _ = LoadImageAsync(BackdropImage, item.PosterUrl, item.SourceName);
     }
 
     // ---------- subscriptions ----------
@@ -387,26 +528,47 @@ public partial class MainWindow : Window
     }
 
     // ---------- playback ----------
-    internal void PlayChannel(MergedChannel channel, int routeIndex = 0)
+    internal void PlayChannel(MergedChannel channel, int routeIndex = -1)
     {
         if (_privacy.OnChannelSwitch(_settings, _currentChannel, channel))
             StatusText.Text = "已自动上锁";
         _currentChannel = channel;
         _currentMedia = null;
+        // Preferred quality picks a real marked route only (never upscale).
+        if (routeIndex < 0)
+            routeIndex = PlaybackLogic.PreferredRouteIndex(_settings, channel);
         _routeIndex = Math.Clamp(routeIndex, 0, channel.Routes.Count - 1);
         _softDecodeAttempt = PlaybackLogic.StartSoft(_settings, channel.Name);
         _triedSoft = _softDecodeAttempt;
         PlayCurrentRoute();
     }
 
-    internal void PlayMedia(MediaItem item)
+    internal void PlayMedia(MediaItem item) => _ = PlayMediaAsync(item);
+
+    private async Task PlayMediaAsync(MediaItem item)
     {
         _currentMedia = item;
         _currentChannel = null;
-        _softDecodeAttempt = PlaybackLogic.StartSoft(_settings, item.Title);
+        _softDecodeAttempt = PlaybackLogic.StartSoft(
+            _settings, LibraryLogic.DisplayTitle(item));
         _triedSoft = _softDecodeAttempt;
+        try
+        {
+            // Resolve the in-memory token before handing the URL to LibVLC;
+            // the stored item URL stays token-free.
+            _currentMediaPlayUrl = await WithTokenAsync(item, item.Url);
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Append("media-auth", ex);
+            InvalidateEmbyToken(item.SourceName);
+            StatusText.Text = "媒体服务器登录失败：" + PlaybackLogic.FriendlyError(ex);
+            return;
+        }
         PlayCurrentMedia();
     }
+
+    private string _currentMediaPlayUrl = "";
 
     private void PlayCurrentRoute()
     {
@@ -414,7 +576,8 @@ public partial class MainWindow : Window
         StopPreview();
         var route = _currentChannel.Routes[_routeIndex];
         using var media = new Media(_libVlc, new Uri(route.Url));
-        foreach (var option in PlaybackLogic.MediaOptions(route, _softDecodeAttempt))
+        foreach (var option in PlaybackLogic.MediaOptions(
+                     route, _softDecodeAttempt, PlaybackLogic.BufferMs(_settings), "", ""))
             media.AddOption(option);
         _player.Play(media);
         EnterPlaybackUi();
@@ -428,17 +591,38 @@ public partial class MainWindow : Window
     {
         if (_currentMedia is null || _libVlc is null || _player is null) return;
         StopPreview();
-        var isLocal = !_currentMedia.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase);
+        SetBackdrop(null);
+        var playUrl = _currentMediaPlayUrl.Length > 0
+            ? _currentMediaPlayUrl : _currentMedia.Url;
+        var isLocal = !playUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase);
         using var media = isLocal
-            ? new Media(_libVlc, _currentMedia.Url, FromType.FromPath)
-            : new Media(_libVlc, new Uri(_currentMedia.Url));
-        var pseudo = new Channel(_currentMedia.Title, "", "", _currentMedia.Url);
-        foreach (var option in PlaybackLogic.MediaOptions(pseudo, _softDecodeAttempt))
+            ? new Media(_libVlc, playUrl, FromType.FromPath)
+            : new Media(_libVlc, new Uri(playUrl));
+        var pseudo = new Channel(
+            LibraryLogic.DisplayTitle(_currentMedia), "", "", _currentMedia.Url);
+        // WebDAV playback credentials via LibVLC options (401 fix); the
+        // password never enters a stored URL or the crash log.
+        var httpUser = "";
+        var httpPassword = "";
+        if (_currentMedia.Kind == "WebDAV")
+        {
+            var mount = _settings.Mounts.FirstOrDefault(
+                m => m.Name == _currentMedia.SourceName);
+            if (mount is not null && mount.Username.Length > 0)
+            {
+                httpUser = mount.Username;
+                httpPassword = CredentialVault.Decrypt(
+                    mount.PasswordEncrypted, SettingsStore.KeyFilePath);
+            }
+        }
+        foreach (var option in PlaybackLogic.MediaOptions(
+                     pseudo, _softDecodeAttempt, PlaybackLogic.BufferMs(_settings),
+                     httpUser, httpPassword))
             media.AddOption(option);
         _player.Play(media);
         EnterPlaybackUi();
         RouteButton.Content = "线路";
-        NowPlayingText.Text = "正在连接：" + _currentMedia.Title;
+        NowPlayingText.Text = "正在连接：" + LibraryLogic.DisplayTitle(_currentMedia);
         UpdateFavButton();
     }
 
@@ -499,7 +683,7 @@ public partial class MainWindow : Window
 
     private void OnPlaybackStarted()
     {
-        var name = _currentChannel?.Name ?? _currentMedia?.Title;
+        var name = _currentChannel?.Name ?? (_currentMedia is null ? null : LibraryLogic.DisplayTitle(_currentMedia));
         if (name is null) return;
         // Remember the decode mode that produced a picture for this channel.
         _settings.ChannelDecodeMode[name] = _softDecodeAttempt ? "soft" : "hard";
@@ -559,7 +743,7 @@ public partial class MainWindow : Window
         }
         else if (_currentMedia is not null)
         {
-            NowPlayingText.Text = $"播放失败：{_currentMedia.Title}，请检查来源是否在线";
+            NowPlayingText.Text = $"播放失败：{LibraryLogic.DisplayTitle(_currentMedia)}，请检查来源是否在线";
         }
         ShowControls();
     }
@@ -568,7 +752,7 @@ public partial class MainWindow : Window
     {
         var liked = _currentChannel is not null
             ? _settings.FavoriteChannels.Contains(_currentChannel.Name)
-            : _currentMedia is not null && _settings.LikedMedia.Contains(_currentMedia.Title);
+            : _currentMedia is not null && _settings.LikedMedia.Contains(LibraryLogic.DisplayTitle(_currentMedia));
         FavButton.Content = liked ? "已喜欢" : "喜欢";
     }
 
@@ -590,9 +774,10 @@ public partial class MainWindow : Window
 
     internal void ToggleLikedMedia(MediaItem item)
     {
-        if (!_settings.LikedMedia.Remove(item.Title)) _settings.LikedMedia.Add(item.Title);
+        var title = LibraryLogic.DisplayTitle(item);
+        if (!_settings.LikedMedia.Remove(title)) _settings.LikedMedia.Add(title);
         SettingsStore.Save(_settings);
-        DetailLikeButton.Content = _settings.LikedMedia.Contains(item.Title) ? "已喜欢" : "喜欢";
+        DetailLikeButton.Content = _settings.LikedMedia.Contains(title) ? "已喜欢" : "喜欢";
     }
 
     private void ToggleFullscreen() =>
@@ -624,12 +809,15 @@ public partial class MainWindow : Window
 
     private void StartPreview(MergedChannel channel)
     {
+        // Scanning pauses preview streaming (bandwidth/decoder contention).
+        if (_isScanning) return;
         if (_libVlc is null || _previewPlayer is null) return;
         try
         {
             var route = channel.Routes[0];
             using var media = new Media(_libVlc, new Uri(route.Url));
-            foreach (var option in PlaybackLogic.MediaOptions(route, softDecode: true))
+            foreach (var option in PlaybackLogic.MediaOptions(
+                         route, softDecode: true, bufferMs: 800, "", ""))
                 media.AddOption(option);
             _previewPlayer.Play(media);
             PreviewBorder.IsVisible = true;
@@ -646,6 +834,12 @@ public partial class MainWindow : Window
     // ---------- keyboard / customizable shortcuts ----------
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
+        if (SplashOverlay.IsVisible)
+        {
+            EndSplash();
+            e.Handled = true;
+            return;
+        }
         if (_capturingShortcut is not null)
         {
             CaptureShortcut(e.Key);
@@ -730,7 +924,18 @@ public partial class MainWindow : Window
     {
         _page = page;
         StopPreview();
+        SetBackdrop(null);
         if (page != "Settings") _privacy.HideSection();
+        foreach (var (button, key) in new[]
+                 {
+                     (NavLiveButton, "Live"), (NavLibraryButton, "Library"),
+                     (NavFavoritesButton, "Favorites"), (NavSearchButton, "Search"),
+                     (NavSettingsButton, "Settings"),
+                 })
+        {
+            button.Classes.Remove("selected");
+            if (key == page) button.Classes.Add("selected");
+        }
         BuildRail();
         BuildPage();
     }

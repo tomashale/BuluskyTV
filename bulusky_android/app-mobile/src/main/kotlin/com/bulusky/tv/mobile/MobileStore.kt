@@ -103,7 +103,9 @@ data class MediaServerMount(
     val token: String = "",
     val userId: String = "",
     val name: String = "",
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    // 证书校验（绿联云自签证书可关；只对这一挂载的登录/拉取生效，默认开）。
+    val verifyCert: Boolean = true
 ) {
     fun mountKey(): String = "ms" + MobileCrypto.sha256Hex(
         type.lowercase() + "|" + serverUrl.trim().lowercase() + "|" + username
@@ -427,7 +429,7 @@ class MobileStore(context: Context) {
         o.optString("type", "Emby"), o.optString("serverUrl"), o.optString("username"),
         MobileCrypto.decrypt(o.optString("passwordEnc")),
         MobileCrypto.decrypt(o.optString("tokenEnc")), o.optString("userId"), o.optString("name"),
-        o.optBoolean("enabled", true)
+        o.optBoolean("enabled", true), o.optBoolean("verifyCert", true)
     )
 
     private fun webDavJson(m: WebDavMount): JSONObject = JSONObject()
@@ -441,6 +443,7 @@ class MobileStore(context: Context) {
         .put("passwordEnc", MobileCrypto.encrypt(m.password))
         .put("tokenEnc", MobileCrypto.encrypt(m.token))
         .put("userId", m.userId).put("name", m.name).put("enabled", m.enabled)
+        .put("verifyCert", m.verifyCert)
 
     /** 死线路键：URL 的 SHA-256；已是 64 位十六进制哈希则原样保留（防二次哈希）。 */
     private fun deadRouteKey(urlOrHash: String): String =

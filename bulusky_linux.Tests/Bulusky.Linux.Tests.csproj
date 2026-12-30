@@ -13,5 +13,10 @@
     <Compile Include="..\bulusky_linux\Epg.cs" Link="Epg.cs" />
     <Compile Include="..\bulusky_linux\Settings.cs" Link="Settings.cs" />
     <Compile Include="..\bulusky_linux\ChannelLogic.cs" Link="ChannelLogic.cs" />
+    <Compile Include="..\bulusky_linux\Subscription.cs" Link="Subscription.cs" />
+    <Compile Include="..\bulusky_linux\Privacy.cs" Link="Privacy.cs" />
+    <Compile Include="..\bulusky_linux\Library.cs" Link="Library.cs" />
+    <Compile Include="..\bulusky_linux\Sync.cs" Link="Sync.cs" />
+    <Compile Include="..\bulusky_linux\Update.cs" Link="Update.cs" />
   </ItemGroup>
 </Project>

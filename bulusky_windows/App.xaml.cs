@@ -8,6 +8,8 @@ public partial class App : Application
 
     public App()
     {
+        // v20: crash log on disk (type + frames only, no messages/addresses)
+        BuluskyTV.Windows.Services.CrashLog.Install();
         InitializeComponent();
     }
 

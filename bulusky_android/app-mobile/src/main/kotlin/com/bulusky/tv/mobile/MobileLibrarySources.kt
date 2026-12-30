@@ -26,7 +26,10 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.X509TrustManager
 import javax.xml.parsers.DocumentBuilderFactory
 
 /** 海报加载：内存 + 磁盘缓存，离线可看已缓存海报；只加载真实海报地址，不造假图。 */
@@ -682,13 +685,35 @@ object MobileMediaServerClient {
         return mapOf("Authorization" to value, "X-Emby-Authorization" to value)
     }
 
+    // 绿联云等自签证书：verifyCert=false 时只对这一连接放宽校验，不改全局默认。
+    private val trustAllSocketFactory: SSLSocketFactory by lazy {
+        val trustAll = object : X509TrustManager {
+            override fun checkClientTrusted(
+                chain: Array<java.security.cert.X509Certificate>?, authType: String?
+            ) = Unit
+            override fun checkServerTrusted(
+                chain: Array<java.security.cert.X509Certificate>?, authType: String?
+            ) = Unit
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> =
+                emptyArray()
+        }
+        SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(trustAll), java.security.SecureRandom())
+        }.socketFactory
+    }
+
     private fun request(
         url: String,
         method: String = "GET",
         headers: Map<String, String> = emptyMap(),
-        jsonBody: JSONObject? = null
+        jsonBody: JSONObject? = null,
+        verifyCert: Boolean = true
     ): Pair<Int, String> {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            if (!verifyCert && this is HttpsURLConnection) {
+                sslSocketFactory = trustAllSocketFactory
+                hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+            }
             connectTimeout = 8000
             readTimeout = 15000
             requestMethod = method
@@ -719,7 +744,8 @@ object MobileMediaServerClient {
         try {
             val (code, body) = request(
                 "$root/Users/AuthenticateByName", "POST", authHeader(),
-                JSONObject().put("Username", mount.username).put("Pw", mount.password)
+                JSONObject().put("Username", mount.username).put("Pw", mount.password),
+                verifyCert = mount.verifyCert
             )
             when {
                 code in 200..299 -> {
@@ -756,7 +782,7 @@ object MobileMediaServerClient {
                 val query = "Recursive=true&IncludeItemTypes=Movie,Series" +
                     "&Fields=Overview,ProductionYear,CommunityRating,Genres,ProductionLocations,ChildCount,PremiereDate,DateCreated" +
                     "&StartIndex=$fetched&Limit=$pageSize"
-                val (code, body) = request("$root/Users/${mount.userId}/Items?$query", headers = headers)
+                val (code, body) = request("$root/Users/${mount.userId}/Items?$query", headers = headers, verifyCert = mount.verifyCert)
                 if (code !in 200..299) {
                     if (rawItems.isEmpty()) {
                         return@withContext emptyList<LibraryEntry>() to
@@ -896,7 +922,7 @@ object MobileMediaServerClient {
                 val (code, body) = request(
                     "$root/Shows/$seriesId/Episodes?UserId=$user&Fields=Overview" +
                         "&StartIndex=$fetched&Limit=$pageSize",
-                    headers = authHeader(mount.token)
+                    headers = authHeader(mount.token), verifyCert = mount.verifyCert
                 )
                 if (code !in 200..299) break
                 val pageObj = JSONObject(body)

@@ -69,6 +69,7 @@ public sealed partial class MainWindow : Window
 		public string Extra { get; set; } = string.Empty;
 
 		// v16 本地档案绑定：挂载成功自动绑定到本地 Bulusky 档案
+		public bool VerifyCert { get; set; } = true; // v20 绿联自签证书开关，默认校验
 		public string ProfileId { get; set; } = string.Empty;
 		public string AccountName { get; set; } = string.Empty; // 网盘账号名（显示时脱敏）
 		public string AvatarUrl { get; set; } = string.Empty;   // 网盘头像（无则首字母）
@@ -531,7 +532,7 @@ public sealed partial class MainWindow : Window
 			if (File.Exists(iconPath)) AppWindow.SetIcon(iconPath);
 		}
 		catch { }
-		PlaySplashAnimationAsync();
+		PlaySplashAnimationDeferred(); // v20 icon + whole letters, after first frame
 		((Window)this).ExtendsContentIntoTitleBar = true;
 		((ItemsControl)ChannelListView).ItemsSource = _visibleChannels;
 		((ItemsControl)SubscriptionsListView).ItemsSource = _subscriptionSources;
@@ -541,6 +542,8 @@ public sealed partial class MainWindow : Window
 		LoadSettingsFromDisk();
 		WireAutoSaveSettings(); // v43: after load, so load-time assignments never auto-save
 		LoadCatalogCacheFromDisk(); // v35: cached catalog on wall immediately, background check later
+		RefreshMountedListHeader(); // v20 已挂载分区计数
+		RefreshMountTypeIconSelection("WebDAV"); // v20 默认选中图标
 		KickPosterDownloadsForCachedCatalog(); // v58: fill missing posters with mount credentials
             _p01PrivacyPinHash = _settings.PrivacyPinHash;
 		_glassOpacityPercent = Math.Clamp(_settings.GlassStrengthPercent, 25, 100);
@@ -824,6 +827,7 @@ public sealed partial class MainWindow : Window
 					Password = BuluskyTV.Windows.Services.SecretProtector.Protect(kv.Value.Password),
 					Token = BuluskyTV.Windows.Services.SecretProtector.Protect(kv.Value.Token),
 					RootPath = kv.Value.RootPath,
+					VerifyCert = kv.Value.VerifyCert,
 					Extra = kv.Value.Extra,
 					ProfileId = kv.Value.ProfileId,
 					AccountName = kv.Value.AccountName,
@@ -2563,6 +2567,7 @@ public sealed partial class MainWindow : Window
 		string pass = MountPasswordBox.Password ?? "";
 		string mountToken = (MountTokenBox?.Password ?? "").Trim();
 		string rootPath = NormalizeInputText(MountPathBox?.Text);
+		addr = MountUrlWithDefaults(type, addr); // v20 飞牛8005/极空间8021/绿联9443/Emby8096，只填主机时补
 		if (BuluskyTV.Windows.Services.CloudDriveService.IsCloudType(type))
 		{
 			await AddCloudMountAsync(type, addr, user, pass, mountToken, rootPath);
@@ -2726,6 +2731,7 @@ public sealed partial class MainWindow : Window
 		Password = cred.Password,
 		Token = cred.Token,
 		RootPath = cred.RootPath,
+		VerifyCert = cred.VerifyCert,
 		Extra = cred.Extra
 	};
 
@@ -2743,6 +2749,7 @@ public sealed partial class MainWindow : Window
 		var cred = new MountCredential
 		{
 			Type = type,
+			VerifyCert = type != "绿联云" || MountVerifyCertSwitch == null || MountVerifyCertSwitch.IsOn,
 			Url = addr,
 			Username = user,
 			Password = pass,
@@ -3902,21 +3909,43 @@ public sealed partial class MainWindow : Window
 			using var doc = JsonDocument.Parse(json);
 			var root = doc.RootElement;
 			string version = "", url = "", sha = "", notes = "";
+			long assetSize = 0;
 			if (root.TryGetProperty("tag_name", out var tagEl))
 			{
+				// v20: only a formal release counts; drafts/prereleases are
+				// reported as "no formal version", never offered as updates.
+				bool isDraft = root.TryGetProperty("draft", out var draftEl) && draftEl.ValueKind == JsonValueKind.True;
+				bool isPrerelease = root.TryGetProperty("prerelease", out var preEl) && preEl.ValueKind == JsonValueKind.True;
+				if (isDraft || isPrerelease) { Status("暂无正式版（最新发布为草稿/预发布，不作为在线更新）。"); return; }
 				version = (tagEl.GetString() ?? "").Trim().TrimStart('v', 'V');
 				notes = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() ?? "" : "";
 				if (root.TryGetProperty("assets", out var assetsEl))
+				{
+					// Match this machine's architecture; exclude other OSes.
+					string arch = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture
+						== System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64";
+					int bestScore = -1;
 					foreach (var a in assetsEl.EnumerateArray())
 					{
 						string name = a.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
-						if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) continue;
-						if (!(name.Contains("windows", StringComparison.OrdinalIgnoreCase) || name.Contains("win", StringComparison.OrdinalIgnoreCase))) continue;
+						string lower = name.ToLowerInvariant();
+						if (!lower.EndsWith(".zip")) continue;
+						if (lower.Contains("darwin") || lower.Contains("macos") || lower.Contains("linux")
+						    || lower.Contains("android") || lower.Contains("tvos") || lower.Contains("ios")) continue;
+						bool isWindows = lower.Contains("windows") || lower.Contains("win-x64")
+						    || lower.Contains("win-arm64") || lower.Contains("win64");
+						if (!isWindows) continue;
+						int score = lower.Contains(arch) ? 2
+						    : (lower.Contains("x64") || lower.Contains("arm64") || lower.Contains("x86")) ? 0 : 1;
+						if (score <= bestScore) continue;
+						bestScore = score;
 						url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() ?? "" : "";
 						string digest = a.TryGetProperty("digest", out var dEl) ? dEl.GetString() ?? "" : "";
 						sha = digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ? digest.Substring(7) : digest;
-						break;
+						assetSize = a.TryGetProperty("size", out var sizeEl) && sizeEl.TryGetInt64(out long sz) ? sz : 0;
 					}
+					if (bestScore == 0) { url = ""; sha = ""; assetSize = 0; } // only wrong-arch packages
+				}
 			}
 			else
 			{
@@ -3944,6 +3973,7 @@ public sealed partial class MainWindow : Window
 			var infoVer = System.Reflection.Assembly.GetExecutingAssembly()
 				.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
 				.OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "0.0.0";
+			if (string.IsNullOrWhiteSpace(version)) { Status("未获取到正式版信息（更新源没有返回版本号）。"); return; }
 			var currentVer = ParseVer(infoVer.Split('+')[0]);
 			var latestVer = ParseVer(version);
 			if (latestVer.CompareTo(currentVer) <= 0) { Status($"已是最新版本（当前 {infoVer.Split('+')[0]}）。"); return; }
@@ -3951,7 +3981,9 @@ public sealed partial class MainWindow : Window
 			var dialog = new ContentDialog
 			{
 				Title = $"发现新版 {version}",
-				Content = string.IsNullOrWhiteSpace(notes) ? "下载并安装？配置、订阅和挂载记录会保留。" : notes.Substring(0, Math.Min(600, notes.Length)),
+				Content = (string.IsNullOrWhiteSpace(notes) ? "下载并安装？配置、订阅和挂载记录会保留（存于本机应用数据目录，不随程序覆盖）。"
+					: notes.Substring(0, Math.Min(600, notes.Length)))
+					+ (string.IsNullOrWhiteSpace(sha) ? "\n注意：该更新源未提供 SHA-256，下载后只能核对文件大小，无法做完整性校验。" : ""),
 				PrimaryButtonText = "下载并安装",
 				CloseButtonText = "稍后",
 				XamlRoot = ((FrameworkElement)this.Content).XamlRoot,
@@ -3961,19 +3993,44 @@ public sealed partial class MainWindow : Window
 			Directory.CreateDirectory(updateDir);
 			string zipPath = Path.Combine(updateDir, $"BuluskyTV-{version}.zip");
 			Status($"正在下载 {version}...");
+			// Dedicated client: the shared 15s timeout would kill any real
+			// package download. Progress is reported from bytes received.
+			using var dlHttp = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
 			using (var dlReq = new HttpRequestMessage(HttpMethod.Get, url))
 			{
 				dlReq.Headers.UserAgent.ParseAdd("BuluskyTV-Updater");
-				using var dlResp = await _http.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead);
+				using var dlResp = await dlHttp.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead);
 				dlResp.EnsureSuccessStatusCode();
+				long total = dlResp.Content.Headers.ContentLength ?? assetSize;
+				await using var input = await dlResp.Content.ReadAsStreamAsync();
 				await using var fs = File.Create(zipPath);
-				await dlResp.Content.CopyToAsync(fs);
+				var buffer = new byte[81920];
+				long received = 0; int read; var lastReport = DateTime.UtcNow;
+				while ((read = await input.ReadAsync(buffer)) > 0)
+				{
+					await fs.WriteAsync(buffer.AsMemory(0, read));
+					received += read;
+					if ((DateTime.UtcNow - lastReport).TotalMilliseconds >= 500)
+					{
+						lastReport = DateTime.UtcNow;
+						Status(total > 0
+							? $"正在下载 {version}… {received * 100 / total}%（{received / 1048576.0:0.0} / {total / 1048576.0:0.0} MB）"
+							: $"正在下载 {version}… {received / 1048576.0:0.0} MB");
+					}
+				}
 			}
+			if (assetSize > 0 && new FileInfo(zipPath).Length != assetSize)
+			{ Status("下载文件大小与发布记录不一致，已取消安装。"); return; }
 			if (!string.IsNullOrWhiteSpace(sha))
 			{
-				string actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(zipPath)));
-				if (!string.Equals(actual, sha.Trim(), StringComparison.OrdinalIgnoreCase)) { Status("下载文件校验失败，已取消安装。"); return; }
+				Status("正在校验 SHA-256…");
+				string actual;
+				using (var hashStream = File.OpenRead(zipPath))
+					actual = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(hashStream));
+				if (!string.Equals(actual, sha.Trim(), StringComparison.OrdinalIgnoreCase)) { Status("下载文件 SHA-256 校验失败，已取消安装。"); return; }
+				Status("SHA-256 校验通过，正在准备安装…");
 			}
+			else Status("该更新源未提供 SHA-256，已核对文件大小，正在准备安装…");
 			string staging = Path.Combine(updateDir, "staging");
 			if (Directory.Exists(staging)) Directory.Delete(staging, true);
 			ZipFile.ExtractToDirectory(zipPath, staging);
@@ -3983,18 +4040,25 @@ public sealed partial class MainWindow : Window
 			string appDir = AppContext.BaseDirectory.TrimEnd('\\');
 			string backup = Path.Combine(updateDir, "backup-" + DateTime.Now.ToString("yyyyMMddHHmmss"));
 			string script = Path.Combine(updateDir, "apply-update.ps1");
+			static string PsQuote(string path) => "'" + path.Replace("'", "''") + "'";
 			await File.WriteAllTextAsync(script,
 				"Start-Sleep -Seconds 2\r\n" +
-				$"Copy-Item -Path '{appDir}' -Destination '{backup}' -Recurse -Force -ErrorAction SilentlyContinue\r\n" +
-				$"Copy-Item -Path '{exeDir}\\*' -Destination '{appDir}' -Recurse -Force\r\n" +
-				$"Start-Process '{Path.Combine(appDir, "BuluskyTV.Windows.exe")}'\r\n");
+				$"Copy-Item -Path {PsQuote(appDir)} -Destination {PsQuote(backup)} -Recurse -Force -ErrorAction SilentlyContinue\r\n" +
+				"try {\r\n" +
+				// Never overwrite user data that might sit beside the exe.
+				$"  Copy-Item -Path {PsQuote(exeDir + "\\*")} -Destination {PsQuote(appDir)} -Recurse -Force -Exclude 'settings.json','catalog-cache.json' -ErrorAction Stop\r\n" +
+				"} catch {\r\n" +
+				$"  Copy-Item -Path {PsQuote(backup + "\\*")} -Destination {PsQuote(appDir)} -Recurse -Force -ErrorAction SilentlyContinue\r\n" +
+				"}\r\n" +
+				$"Start-Process {PsQuote(Path.Combine(appDir, "BuluskyTV.Windows.exe"))}\r\n");
 			Status("下载完成，正在安装并重启...");
 			Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{script}\"") { UseShellExecute = true });
 			Application.Current.Exit();
 		}
 		catch (Exception ex)
 		{
-			Status("检查更新失败，请稍后重试。");
+			BuluskyTV.Windows.Services.CrashLog.Append("check-update", ex);
+			Status("检查更新失败，请稍后重试（日志已落盘）。");
 			LastPlayerErrorText.Text = "更新检查失败：" + SanitizeUiText(ex.Message);
 		}
 	}
@@ -4018,6 +4082,10 @@ public sealed partial class MainWindow : Window
 	{
 		try
 		{
+			// v20: exiting mid-scan keeps the scanned part (marked incomplete)
+			if (_libraryScanning && _mountCreds.Count > 0)
+				SaveCatalogCacheToDiskCore(CurrentMountLabels(), _allCatalogItems.ToList(),
+					null, null, _mountCreds.Keys.ToList(), null, false);
 			_failoverCancelled = true;
 			CloseLiveFocusOverlay(); // v56
 			try { _syncCts?.Cancel(); _syncListener?.Stop(); } catch { }
@@ -4044,86 +4112,6 @@ public sealed partial class MainWindow : Window
 		catch
 		{
 		}
-	}
-
-	private async void PlaySplashAnimationAsync()
-	{
-		if (SplashOverlay == (Grid)null)
-		{
-			return;
-		}
-		UISettings uiSettings = new UISettings();
-		if (!uiSettings.AnimationsEnabled)
-		{
-			((UIElement)SplashOverlay).Visibility = (Visibility)1;
-			UpdateVideoVisibility();
-			return;
-		}
-		Storyboard sbIn = new Storyboard();
-		DoubleAnimation fadeIn = new DoubleAnimation
-		{
-			From = 0.0,
-			To = 1.0,
-			Duration = new Duration(TimeSpan.FromMilliseconds(600.0)),
-			EasingFunction = (EasingFunctionBase)new CubicEase
-			{
-				EasingMode = (EasingMode)0
-			}
-		};
-		Storyboard.SetTarget((Timeline)(object)fadeIn, (DependencyObject)(object)SplashLogoImage);
-		Storyboard.SetTargetProperty((Timeline)(object)fadeIn, "Opacity");
-		DoubleAnimation scaleX = new DoubleAnimation
-		{
-			From = 0.96,
-			To = 1.0,
-			Duration = new Duration(TimeSpan.FromMilliseconds(600.0)),
-			EasingFunction = (EasingFunctionBase)new CubicEase
-			{
-				EasingMode = (EasingMode)0
-			}
-		};
-		Storyboard.SetTarget((Timeline)(object)scaleX, (DependencyObject)(object)SplashLogoScale);
-		Storyboard.SetTargetProperty((Timeline)(object)scaleX, "ScaleX");
-		DoubleAnimation scaleY = new DoubleAnimation
-		{
-			From = 0.96,
-			To = 1.0,
-			Duration = new Duration(TimeSpan.FromMilliseconds(600.0)),
-			EasingFunction = (EasingFunctionBase)new CubicEase
-			{
-				EasingMode = (EasingMode)0
-			}
-		};
-		Storyboard.SetTarget((Timeline)(object)scaleY, (DependencyObject)(object)SplashLogoScale);
-		Storyboard.SetTargetProperty((Timeline)(object)scaleY, "ScaleY");
-		sbIn.Children.Add((Timeline)(object)fadeIn);
-		sbIn.Children.Add((Timeline)(object)scaleX);
-		sbIn.Children.Add((Timeline)(object)scaleY);
-		sbIn.Begin();
-		await Task.Delay(1500);
-		Storyboard sbOut = new Storyboard();
-		DoubleAnimation fadeOut = new DoubleAnimation
-		{
-			From = 1.0,
-			To = 0.0,
-			Duration = new Duration(TimeSpan.FromMilliseconds(500.0)),
-			EasingFunction = (EasingFunctionBase)new CubicEase
-			{
-				EasingMode = (EasingMode)1
-			}
-		};
-		Storyboard.SetTarget((Timeline)(object)fadeOut, (DependencyObject)(object)SplashOverlay);
-		Storyboard.SetTargetProperty((Timeline)(object)fadeOut, "Opacity");
-		sbOut.Children.Add((Timeline)(object)fadeOut);
-		TaskCompletionSource<bool> tcs = new TaskCompletionSource<bool>();
-		((Timeline)sbOut).Completed += (object? _, object _) =>
-		{
-			tcs.TrySetResult(result: true);
-		};
-		sbOut.Begin();
-		await tcs.Task;
-		((UIElement)SplashOverlay).Visibility = (Visibility)1;
-		UpdateVideoVisibility();
 	}
 
 	private static string InferGroupFromName(string name)
@@ -4502,6 +4490,7 @@ public sealed partial class MainWindow : Window
 		public string Password { get; set; } = string.Empty;
 		public string Token { get; set; } = string.Empty;
 		public string RootPath { get; set; } = string.Empty;
+		public bool VerifyCert { get; set; } = true; // v20, old payloads default true
 		public string Extra { get; set; } = string.Empty;
 		public string Label { get; set; } = string.Empty;
 		public string ProfileId { get; set; } = string.Empty;
@@ -4572,17 +4561,15 @@ public sealed partial class MainWindow : Window
 		public string ActiveProfileId { get; set; } = string.Empty;
 	}
 
-	private void OnFileSourceTypeClicked(object sender, RoutedEventArgs e)
-	{
-		if (sender is not Button btn || btn.Tag is not string type) return;
-		SelectMountTypeByName(type);
-		UpdateMountFormForType(type);
-		MountAddressBox?.Focus(FocusState.Programmatic);
-	}
 
 	// 按文件源类型切换表单提示：每家填什么、Token 怎么来，明说不假装扫码登录
 	private void UpdateMountFormForType(string type)
 	{
+		RefreshMountTypeIconSelection(type); // v20 8 图标切换单表单
+		if (PickLocalFolderButton != null)
+			PickLocalFolderButton.Visibility = type == "本地目录" ? Visibility.Visible : Visibility.Collapsed;
+		if (MountVerifyCertSwitch != null)
+			MountVerifyCertSwitch.Visibility = type == "绿联云" ? Visibility.Visible : Visibility.Collapsed;
 		bool isLocal = type == "本地目录";
 		bool isCloud = BuluskyTV.Windows.Services.CloudDriveService.IsCloudType(type);
 		if (MountPathBox != null)
@@ -4601,8 +4588,11 @@ public sealed partial class MainWindow : Window
 			{
 				"本地目录" => "本地目录路径，如 D:\\Movies",
 				"SMB" => "UNC 路径，如 \\\\server\\share\\Movies（账号密码可选）",
-				"Emby" => "Emby 服务器地址，如 http://192.168.1.10:8096",
-				"Jellyfin" => "Jellyfin 服务器地址，如 http://192.168.1.10:8096",
+				"Emby" => "Emby 服务器地址，如 192.168.1.10（自动补 :8096）",
+				"Jellyfin" => "Jellyfin 服务器地址，如 192.168.1.10（自动补 :8096）",
+				"飞牛影视" => "飞牛地址，如 192.168.1.10（自动补 http://…:8005）",
+				"极空间影视" => "极空间地址，如 192.168.1.10（自动补 http://…:8021）",
+				"绿联云" => "绿联地址，如 192.168.1.10（自动补 https://…:9443）",
 				"阿里云盘" or "123云盘" or "百度网盘" => "官方 API 地址可留空",
 				"115网盘" => "自定义 API 地址可留空（留空则用 Cookie 直连）",
 				_ when isCloud => "自定义 API 地址，如 http://192.168.1.10:5244（AList/OpenList）或 NAS WebDAV 地址",
@@ -4624,6 +4614,7 @@ public sealed partial class MainWindow : Window
 			{
 				"123云盘" => "开放平台 ClientSecret（用 AccessToken 时可空）",
 				"百度网盘" => "SecretKey（用 AccessToken 时可空）",
+				"飞牛影视" or "绿联云" => "密码（可不填）",
 				_ => "密码"
 			};
 		}
@@ -4642,11 +4633,14 @@ public sealed partial class MainWindow : Window
 		}
 		string help = type switch
 		{
-			"本地目录" => "已选择本地目录：填路径后点「测试并挂载」，递归扫描视频进海报墙。",
 			"WebDAV" => "已选择 WebDAV：填服务器地址、子路径与账号密码后点「测试并挂载」。",
 			"SMB" => "已选择 SMB：填 UNC 路径（\\\\server\\share\\path）与可选账号密码后点「测试并挂载」。",
-			"Emby" => "Emby 真登录：填服务器地址与账号密码，拉媒体库条目与海报，播放走服务器直链。令牌加密存本机。",
-			"Jellyfin" => "Jellyfin 真登录：填服务器地址与账号密码，拉媒体库条目与海报，播放走服务器直链。令牌加密存本机。",
+			"Emby" => "Emby 真登录：填服务器地址（只填主机自动补 :8096）与账号密码，拉媒体库条目与海报，播放走服务器直链。令牌加密存本机。",
+			"Jellyfin" => "Jellyfin 真登录：填服务器地址（只填主机自动补 :8096）与账号密码，拉媒体库条目与海报，播放走服务器直链。令牌加密存本机。",
+			"飞牛影视" => "飞牛影视：只填主机自动补 http://…:8005，密码可不填；经通用连接器（AList/JSON/WebDAV）真请求列目录，无公开 API 不假装原生登录。",
+			"极空间影视" => "极空间影视：只填主机自动补 http://…:8021；经通用连接器（AList/JSON/WebDAV）真请求列目录，无公开 API 不假装原生登录。",
+			"绿联云" => "绿联云：只填主机自动补 https://…:9443，密码可不填；自签证书可在下方关闭证书校验（只对该挂载生效）。经通用连接器真请求列目录。",
+			"本地目录" => "本地目录：点「选择文件夹」或填路径后点「测试并挂载」，递归扫描视频进海报墙。",
 			"阿里云盘" => "阿里云盘：粘贴 RefreshToken（网页版登录后按 CLOUD-DRIVES.txt 获取），真调官方 API 列目录，播放前取直链。地址可留空。",
 			"123云盘" => "123云盘：粘贴开放平台 AccessToken，或填 ClientID/ClientSecret 自动换取，真调官方 API。地址可留空。",
 			"百度网盘" => "百度网盘：粘贴 AccessToken，或 RefreshToken 并填 AppKey/SecretKey 自动刷新，真调官方 API。根目录路径可填 /电影 等。",
@@ -5031,6 +5025,7 @@ public sealed partial class MainWindow : Window
 				Password = kv.Value.Password,
 				Token = kv.Value.Token,
 				RootPath = kv.Value.RootPath,
+				VerifyCert = kv.Value.VerifyCert,
 				Extra = kv.Value.Extra,
 				Label = kv.Key,
 				ProfileId = kv.Value.ProfileId,
@@ -5129,6 +5124,7 @@ public sealed partial class MainWindow : Window
 				existing.Value.Password = m.Password ?? string.Empty;
 				existing.Value.Token = m.Token ?? string.Empty;
 				existing.Value.RootPath = m.RootPath ?? string.Empty;
+				existing.Value.VerifyCert = m.VerifyCert;
 				existing.Value.Extra = m.Extra ?? string.Empty;
 				existing.Value.AccountName = m.AccountName ?? existing.Value.AccountName;
 				existing.Value.AvatarUrl = m.AvatarUrl ?? existing.Value.AvatarUrl;
@@ -5152,6 +5148,7 @@ public sealed partial class MainWindow : Window
 				Password = m.Password ?? string.Empty,
 				Token = m.Token ?? string.Empty,
 				RootPath = m.RootPath ?? string.Empty,
+				VerifyCert = m.VerifyCert,
 				Extra = m.Extra ?? string.Empty,
 				AccountName = m.AccountName ?? string.Empty,
 				AvatarUrl = m.AvatarUrl ?? string.Empty,
@@ -5670,6 +5667,7 @@ public sealed partial class MainWindow : Window
 			_mountedSources.Add(newLabel);
 		}
 		_userDeletedLastMount = false; // v30 已有挂载，恢复保存保护
+		RefreshMountedListHeader();
 		BindMountToProfile(cred, activate: true); // v16 挂载成功自动登录本地档案
 		_mountCreds[newLabel] = cred;
 		RefreshProfileUi();
@@ -5698,6 +5696,7 @@ public sealed partial class MainWindow : Window
 			MountAddressBox.Text = value.Url;
 			MountUsernameBox.Text = value.Username;
 			MountPasswordBox.Password = value.Password;
+			if (MountVerifyCertSwitch != null) MountVerifyCertSwitch.IsOn = value.VerifyCert;
 			if (MountTokenBox != null) MountTokenBox.Password = value.Token;
 			if (MountPathBox != null && !string.IsNullOrEmpty(value.RootPath)) MountPathBox.Text = value.RootPath;
 		}
@@ -5749,6 +5748,7 @@ public sealed partial class MainWindow : Window
 			RefreshMediaSourceCombo();
 			RefreshProfileUi(); // 档案保留，只更新已挂载计数
 			ApplyCatalogFilters();
+			RefreshMountedListHeader();
 			MountStatusText.Text = "已删除该挂载源，海报墙已移除其条目（本地档案保留）";
 		}
 	}
@@ -5813,12 +5813,13 @@ public sealed partial class MainWindow : Window
 		SolidColorBrush aurora = new SolidColorBrush(Color.FromArgb((byte)255, (byte)43, (byte)217, (byte)167));
 		if (NavSettingsBtn != (Button)null)
 		{
+			// v20: unfocused = text only, no dark tray; selected page keeps a light accent tint
 			((Control)NavSettingsBtn).Background = (Brush)(object)(tab == "settings"
 				? new SolidColorBrush(Color.FromArgb((byte)51, (byte)43, (byte)217, (byte)167))
-				: new SolidColorBrush(Color.FromArgb((byte)38, (byte)255, (byte)255, (byte)255)));
+				: new SolidColorBrush(Color.FromArgb((byte)0, (byte)255, (byte)255, (byte)255)));
 			((Control)NavSettingsBtn).BorderBrush = (Brush)(object)(tab == "settings"
 				? aurora
-				: new SolidColorBrush(Color.FromArgb((byte)51, (byte)255, (byte)255, (byte)255)));
+				: new SolidColorBrush(Color.FromArgb((byte)0, (byte)255, (byte)255, (byte)255)));
 		}
 		if (NavSettingsIcon != null)
 			NavSettingsIcon.Foreground = (Brush)(object)((tab == "settings") ? aurora : white);
@@ -5883,6 +5884,11 @@ public sealed partial class MainWindow : Window
         private sealed class CatalogCacheMount
         {
                 public DateTimeOffset SavedAtUtc { get; set; }
+                // v20 completeness: null = legacy cache without metadata.
+                // Partial saves set false and never refresh LastCompleteAtUtc,
+                // so an interrupted scan cannot masquerade as complete.
+                public bool? Complete { get; set; }
+                public DateTimeOffset? LastCompleteAtUtc { get; set; }
                 public List<CatalogCacheItem> Items { get; set; } = new();
         }
         private sealed class CatalogCacheItem
@@ -6048,6 +6054,11 @@ public sealed partial class MainWindow : Window
                                         continue;
                                 }
                                 _catalogCacheSavedAtByMount[kv.Key] = kv.Value.SavedAtUtc;
+                                _catalogCompletenessByMount[kv.Key] = new CatalogCompleteness
+                                {
+                                        Complete = kv.Value.Complete,
+                                        LastCompleteAtUtc = kv.Value.LastCompleteAtUtc
+                                };
                                 foreach (var dto in kv.Value.Items ?? new List<CatalogCacheItem>())
                                 {
                                         if (dto == null) continue;
@@ -6093,12 +6104,23 @@ public sealed partial class MainWindow : Window
                         }
                         if (items.Count > 0)
                         {
-                                // Even a >7-day cache goes on the wall first; the
-                                // background check refreshes it. Never blank.
+                                // v20: cached wall first, always. Whether an
+                                // incremental check runs is decided by the
+                                // 12h / incomplete policy at scan entry.
                                 AttachLocalPosterCache(items); // v74: offline posters from disk
-                                _allCatalogItems = items.OrderByDescending(i => i.LastModified).ToList();
+                                _allCatalogItems = DedupeCatalogItems(
+                                        items.OrderByDescending(i => i.LastModified).ToList());
                                 _catalogCacheLoaded = true;
-                                _libraryScanSummary = $"已从本地缓存载入 {items.Count} 部，后台检查更新中…";
+                                _libraryScanSummary = CatalogHasIncompleteCache
+                                        ? $"上次扫描未完成，已显示 {_allCatalogItems.Count} 部，打开影视库后后台增量续扫"
+                                        : $"已显示上次扫描的 {_allCatalogItems.Count} 部";
+                        }
+                        else if (cache.Mounts.Count > 0)
+                        {
+                                // Complete-but-empty segments still count as a
+                                // loaded cache so the 12h policy can skip a
+                                // pointless rescan of a truly empty library.
+                                _catalogCacheLoaded = true;
                         }
                         if (cleaned) SaveCatalogCacheToDisk(new List<string>());
                 }
@@ -6109,9 +6131,18 @@ public sealed partial class MainWindow : Window
         // segment. Failed/cancelled mounts keep their old segment untouched.
         // forceRemoveLabels: segments to drop even if the label still exists
         // (mount edited). Atomic tmp+replace; failure never crashes.
+        // v20 save modes per mount segment:
+        //  successfulLabels = complete scan finished (deletions may apply)
+        //  partialLabels    = interrupted/in-progress (Complete=false,
+        //                     LastCompleteAtUtc preserved, empty partial
+        //                     never overwrites a non-empty old segment)
+        //  preserveLabels   = metadata/poster refresh only (completeness kept)
+        //  all three null   = preserve every current mount (enrichment save)
         private void SaveCatalogCacheToDisk(
                 IReadOnlyCollection<string>? successfulLabels = null,
-                IReadOnlyCollection<string>? forceRemoveLabels = null)
+                IReadOnlyCollection<string>? forceRemoveLabels = null,
+                IReadOnlyCollection<string>? partialLabels = null,
+                IReadOnlyCollection<string>? preserveLabels = null)
         {
                 // v37: snapshot cheap references on the caller thread, then
                 // queue the heavy work (read+deserialize old cache, DTO
@@ -6122,13 +6153,16 @@ public sealed partial class MainWindow : Window
                 var itemsSnapshot = _allCatalogItems.ToList();
                 var successfulSnapshot = successfulLabels?.ToList();
                 var forceRemoveSnapshot = forceRemoveLabels?.ToList();
+                var partialSnapshot = partialLabels?.ToList();
+                var preserveSnapshot = preserveLabels?.ToList();
+                bool preserveAll = successfulLabels == null && partialLabels == null && preserveLabels == null;
                 lock (_catalogCacheLock)
                 {
                         var previous = _catalogCacheSaveChain;
                         _catalogCacheSaveChain = Task.Run(async () =>
                         {
                                 try { await previous.ConfigureAwait(false); } catch { }
-                                SaveCatalogCacheToDiskCore(labelsSnapshot, itemsSnapshot, successfulSnapshot, forceRemoveSnapshot);
+                                SaveCatalogCacheToDiskCore(labelsSnapshot, itemsSnapshot, successfulSnapshot, forceRemoveSnapshot, partialSnapshot, preserveSnapshot, preserveAll);
                         });
                 }
         }
@@ -6137,7 +6171,10 @@ public sealed partial class MainWindow : Window
                 HashSet<string> labels,
                 List<BuluskyTV.Windows.Services.MediaCatalogItem> allItems,
                 IReadOnlyCollection<string>? successfulLabels,
-                IReadOnlyCollection<string>? forceRemoveLabels)
+                IReadOnlyCollection<string>? forceRemoveLabels,
+                IReadOnlyCollection<string>? partialLabels,
+                IReadOnlyCollection<string>? preserveLabels,
+                bool preserveAll)
         {
                 try
                 {
@@ -6155,10 +6192,19 @@ public sealed partial class MainWindow : Window
                                 {
                                         cache.Mounts.Remove(key);
                                         _catalogCacheSavedAtByMount.Remove(key);
+                                        _catalogCompletenessByMount.Remove(key);
                                 }
-                                var toUpdate = successfulLabels == null
-                                        ? labels
-                                        : new HashSet<string>(successfulLabels, StringComparer.OrdinalIgnoreCase);
+                                var completeSet = new HashSet<string>(
+                                        successfulLabels ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+                                var partialSet = new HashSet<string>(
+                                        partialLabels ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+                                var preserveSet = preserveAll
+                                        ? new HashSet<string>(labels, StringComparer.OrdinalIgnoreCase)
+                                        : new HashSet<string>(preserveLabels ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+                                var toUpdate = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                toUpdate.UnionWith(completeSet);
+                                toUpdate.UnionWith(partialSet);
+                                toUpdate.UnionWith(preserveSet);
                                 foreach (string label in toUpdate)
                                 {
                                         if (!labels.Contains(label)) continue;
@@ -6166,10 +6212,25 @@ public sealed partial class MainWindow : Window
                                         var mountItems = allItems
                                                 .Where(i => string.Equals(i.SourceMountKey, label, StringComparison.OrdinalIgnoreCase))
                                                 .ToList();
+                                        cache.Mounts.TryGetValue(label, out var oldSegment);
+                                        bool isComplete = completeSet.Contains(label);
+                                        bool isPartial = !isComplete && partialSet.Contains(label);
+                                        // Empty partial/preserve must not wipe a
+                                        // non-empty saved segment.
+                                        if (!isComplete && mountItems.Count == 0
+                                                && oldSegment?.Items != null && oldSegment.Items.Count > 0)
+                                                continue;
                                         var now = DateTimeOffset.UtcNow;
+                                        bool? completeValue = isComplete ? true
+                                                : isPartial ? false
+                                                : oldSegment?.Complete;
+                                        DateTimeOffset? lastComplete = isComplete ? now
+                                                : oldSegment?.LastCompleteAtUtc;
                                         cache.Mounts[label] = new CatalogCacheMount
                                         {
                                                 SavedAtUtc = now,
+                                                Complete = completeValue,
+                                                LastCompleteAtUtc = lastComplete,
                                                 Items = mountItems.Select(i => new CatalogCacheItem
                                                 {
                                                         Id = i.Id,
@@ -6209,11 +6270,16 @@ public sealed partial class MainWindow : Window
                                                 }).ToList()
                                         };
                                         _catalogCacheSavedAtByMount[label] = now;
+                                        _catalogCompletenessByMount[label] = new CatalogCompleteness
+                                        {
+                                                Complete = completeValue,
+                                                LastCompleteAtUtc = lastComplete
+                                        };
                                 }
                                 string tmp = CatalogCachePath + ".tmp";
                                 File.WriteAllText(tmp, JsonSerializer.Serialize(cache));
                                 File.Move(tmp, CatalogCachePath, true);
-                                _catalogCacheLoaded = cache.Mounts.Values.Any(m => m.Items != null && m.Items.Count > 0);
+                                _catalogCacheLoaded = cache.Mounts.Count > 0;
                         }
                 }
                 catch { /* write failure: keep running on in-memory catalog */ }
@@ -6223,6 +6289,7 @@ public sealed partial class MainWindow : Window
         {
                 if (string.IsNullOrWhiteSpace(label)) return;
                 _catalogCacheSavedAtByMount.Remove(label);
+                _catalogCompletenessByMount.Remove(label);
                 SaveCatalogCacheToDisk(new List<string>(), new[] { label });
                 if (_allCatalogItems.Count == 0) _catalogCacheLoaded = false;
         }
@@ -6298,7 +6365,7 @@ public sealed partial class MainWindow : Window
                                 BorderThickness = new Thickness(0),
                                 Background = isSel
                                         ? (Brush)new Microsoft.UI.Xaml.Media.SolidColorBrush(global::Windows.UI.Color.FromArgb(255, 43, 217, 167))
-                                        : RefractionGlassBrushResource(),
+                                        : (Brush)new Microsoft.UI.Xaml.Media.SolidColorBrush(global::Windows.UI.Color.FromArgb(0, 0, 0, 0)), // v20 unfocused: text only
                                 Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                                         isSel ? global::Windows.UI.Color.FromArgb(255, 4, 16, 29)
                                               : global::Windows.UI.Color.FromArgb(225, 255, 255, 255)),
@@ -6336,6 +6403,22 @@ public sealed partial class MainWindow : Window
         private async Task ScanCatalogForActiveMountAsync(MountCredential cred, bool forceFullScan = false)
         {
                 EnsureFilterPillsInitialized();
+                // v20 auto policy: cached wall first; only scan when the cache
+                // is empty / last scan incomplete / last complete scan is
+                // older than 12h. Manual refresh (forceFullScan) always scans.
+                if (!forceFullScan && _mountCreds.Count > 0 && !ShouldAutoScanCatalog(out _))
+                {
+                        _catalogBackgroundRefreshDone = true;
+                        _libraryScanSummary = _allCatalogItems.Count > 0
+                                ? $"已显示上次完整扫描的 {_allCatalogItems.Count} 部（12 小时内不重扫，点「刷新扫描」可全量）"
+                                : "上次完整扫描未发现视频（12 小时内不重扫，点「刷新扫描」可全量）";
+                        UpdateLibraryStatusText();
+                        RefreshLibraryHome();
+                        return;
+                }
+                string autoReason = "";
+                if (!forceFullScan) ShouldAutoScanCatalog(out autoReason);
+                StopHoverPreview(); // v20: no preview streaming while scanning
                 int generation = Interlocked.Increment(ref _libraryScanGeneration);
                 try { _libraryScanCts?.Cancel(); } catch { }
                 var cts = new CancellationTokenSource();
@@ -6346,7 +6429,9 @@ public sealed partial class MainWindow : Window
                 _scanDirsDone = 0;
                 _scanVideosFound = 0;
                 _libraryScanSummary = background
-                        ? $"已从本地缓存载入 {_allCatalogItems.Count} 部，后台检查更新中…"
+                        ? (CatalogHasIncompleteCache
+                                ? $"上次扫描未完成，已显示 {_allCatalogItems.Count} 部，正在后台增量续扫…"
+                                : $"已显示上次扫描的 {_allCatalogItems.Count} 部，正在后台增量检查（{autoReason}）…")
                         : "";
                 if (LibraryScanProgress != null)
                         LibraryScanProgress.Visibility = background ? Visibility.Collapsed : Visibility.Visible;
@@ -6363,6 +6448,8 @@ public sealed partial class MainWindow : Window
                 bool credsChanged = false;
                 var perSourceDirs = new Dictionary<string, int>();
                 var perSourceVideos = new Dictionary<string, int>();
+                var progressedLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                DateTime lastPartialSaveUtc = DateTime.MinValue;
 
                 void OnSourceProgress(string label, MountCredential mount, int dirs, int videos, List<BuluskyTV.Windows.Services.MediaCatalogItem> snapshot)
                 {
@@ -6380,37 +6467,42 @@ public sealed partial class MainWindow : Window
                                 perSourceVideos[label] = videos;
                                 _scanDirsDone = perSourceDirs.Values.Sum();
                                 _scanVideosFound = perSourceVideos.Values.Sum();
-                                if (background)
-                                {
-                                        // 后台检查期间墙面保持缓存原样，只记快照待比对
-                                        backgroundScanned[label] = snapshot;
-                                }
-                                else
-                                {
-                                        // v74: keep downloaded/scraped posters+metadata
-                                        MergePreservedCatalogMetadata(
-                                                _allCatalogItems.Where(i => i.SourceMountKey == label).ToList(), snapshot);
-                                        AttachLocalPosterCache(snapshot);
-                                        // 该源旧条目整体替换为最新快照，扫到一批显示一批
-                                        _allCatalogItems = _allCatalogItems
-                                                .Where(i => i.SourceMountKey != label)
-                                                .Concat(snapshot)
-                                                .OrderByDescending(i => i.LastModified).ToList();
-                                }
+                                progressedLabels.Add(label);
+                                backgroundScanned[label] = snapshot; // latest complete-result candidate
+                                // v20 union merge in both modes: wall positions
+                                // stay put, count never rolls back, deletions
+                                // wait for the mount's complete result.
+                                var oldMountItems = _allCatalogItems
+                                        .Where(i => string.Equals(i.SourceMountKey, label, StringComparison.OrdinalIgnoreCase))
+                                        .ToList();
+                                MergePreservedCatalogMetadata(oldMountItems, snapshot);
+                                AttachLocalPosterCache(snapshot);
+                                var mergedMount = MergeCatalogBatch(oldMountItems, snapshot);
+                                _allCatalogItems = _allCatalogItems
+                                        .Where(i => !string.Equals(i.SourceMountKey, label, StringComparison.OrdinalIgnoreCase))
+                                        .Concat(mergedMount)
+                                        .ToList();
+                        }
+                        // v20 partial persistence, throttled: a crash/exit
+                        // mid-scan restarts from what was already scanned.
+                        var nowUtc = DateTime.UtcNow;
+                        if ((nowUtc - lastPartialSaveUtc).TotalSeconds >= 8)
+                        {
+                                lastPartialSaveUtc = nowUtc;
+                                List<string> partialNow;
+                                lock (_catalogMergeLock) partialNow = progressedLabels.ToList();
+                                SaveCatalogCacheToDisk(partialLabels: partialNow);
                         }
                         var now = DateTime.UtcNow;
-                        if ((now - _lastScanUiRefresh).TotalMilliseconds < 1000) return; // v37: status text at most 1/s
+                        if ((now - _lastScanUiRefresh).TotalMilliseconds < 1500) return; // v20: calmer wall during scan
                         _lastScanUiRefresh = now;
                         DispatcherQueue.TryEnqueue(() =>
                         {
                                 if (generation != _libraryScanGeneration) return;
                                 UpdateLibraryStatusText();
-                                if (!background)
-                                {
-                                        RefreshLibraryHome();
-                                        if (LibraryFilterPanel != null && LibraryFilterPanel.Visibility == Visibility.Visible)
-                                                ApplyCatalogFilters();
-                                }
+                                RefreshLibraryHome();
+                                if (LibraryFilterPanel != null && LibraryFilterPanel.Visibility == Visibility.Visible)
+                                        ApplyCatalogFilters();
                         });
                 }
 
@@ -6451,16 +6543,16 @@ public sealed partial class MainWindow : Window
                                         perSource.Add($"{mount.Type} {scanned.Count} 部");
                                         successfulLabels.Add(label);
                                 }
-                                if (!background)
-                                {
-                                        // 海报后台下载，不再挡住上墙；下完刷新一次
-                                        _ = DownloadPostersInBackgroundAsync(mount, scanned, generation);
-                                }
+                                // v20: poster downloads wait until the whole
+                                // scan ends (bandwidth for the scan itself).
                         }
                         catch (OperationCanceledException) { }
                         catch (Exception ex)
                         {
-                                lock (_catalogMergeLock) failures.Add($"{label}：{SanitizeUiText(ex.Message)}");
+                                // v20 single-mount isolation: keep its merged
+                                // wall, log frames only, keep scanning others.
+                                BuluskyTV.Windows.Services.CrashLog.Append("library-scan-mount", ex);
+                                lock (_catalogMergeLock) failures.Add($"{label}：扫描异常，已保留上次结果（日志已落盘）");
                         }
                 }
 
@@ -6468,7 +6560,12 @@ public sealed partial class MainWindow : Window
                 {
                         await Task.WhenAll(mounts.Select(m => ScanOneSourceAsync(m.Label, m.Cred)));
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                        // Outer guard: per-mount failures are already isolated;
+                        // anything escaping here keeps the wall and is logged.
+                        BuluskyTV.Windows.Services.CrashLog.Append("library-scan", ex);
+                }
                 if (generation != _libraryScanGeneration) return;
                 _libraryScanning = false;
                 if (credsChanged) SaveSettingsToDisk();
@@ -6476,8 +6573,12 @@ public sealed partial class MainWindow : Window
                 bool cancelled = ct.IsCancellationRequested;
                 if (!cancelled) _catalogBackgroundRefreshDone = true;
                 bool catalogChanged = false;
-                if (background && !cancelled)
+                var partialLabels = progressedLabels
+                        .Where(l => !successfulLabels.Contains(l)).ToList();
+                if (!cancelled && successfulLabels.Count > 0)
                 {
+                        // Only a mount that completed may replace its segment:
+                        // this is the single point where deleted titles leave.
                         lock (_catalogMergeLock)
                         {
                                 foreach (string label in successfulLabels)
@@ -6486,61 +6587,53 @@ public sealed partial class MainWindow : Window
                                         var oldItems = _allCatalogItems
                                                 .Where(i => string.Equals(i.SourceMountKey, label, StringComparison.OrdinalIgnoreCase))
                                                 .ToList();
-                                        if (CatalogItemsEquivalent(oldItems, fresh)) continue;
-                                        MergePreservedCatalogMetadata(oldItems, fresh); // v74
+                                        MergePreservedCatalogMetadata(oldItems, fresh);
                                         AttachLocalPosterCache(fresh);
-                                        // 有变化才替换该源上墙；无变化保留缓存对象（海报路径不丢）
                                         _allCatalogItems = _allCatalogItems
                                                 .Where(i => !string.Equals(i.SourceMountKey, label, StringComparison.OrdinalIgnoreCase))
-                                                .Concat(fresh)
-                                                .OrderByDescending(i => i.LastModified).ToList();
-                                        catalogChanged = true;
+                                                .Concat(DedupeCatalogItems(fresh))
+                                                .ToList();
                                 }
+                                // One stable re-sort at the very end, never per batch.
+                                _allCatalogItems = _allCatalogItems
+                                        .OrderByDescending(i => i.LastModified).ToList();
                         }
-                        if (catalogChanged)
-                        {
-                                _libraryScanSummary = $"共 {_allCatalogItems.Count} 部影片（后台检查发现更新，已刷新）" +
-                                        (failures.Count > 0 ? $"；{failures.Count} 个源检查未成功，继续显示其本地缓存" : "");
-                                SaveCatalogCacheToDisk(successfulLabels);
-                        }
-                        else if (failures.Count > 0)
-                        {
-                                _libraryScanSummary = $"部分源检查未成功，继续显示本地缓存 {_allCatalogItems.Count} 部（可点「刷新扫描」重试）";
-                        }
-                        else
-                        {
-                                _libraryScanSummary = $"影视库已是最新（缓存 {_allCatalogItems.Count} 部）";
-                        }
-                        // 缺海报的条目后台补下（下完会把海报路径写回缓存）
+                        SaveCatalogCacheToDisk(successfulLabels,
+                                partialLabels: partialLabels.Count > 0 ? partialLabels : null);
+                        catalogChanged = true;
+                }
+                else if (partialLabels.Count > 0)
+                {
+                        // Cancelled / all failed: persist what was scanned as
+                        // explicitly incomplete; next open shows it and resumes.
+                        SaveCatalogCacheToDisk(partialLabels: partialLabels);
+                        catalogChanged = _allCatalogItems.Count > 0;
+                }
+                if (cancelled)
+                {
+                        _libraryScanSummary = $"扫描已取消（未完成），已显示 {_allCatalogItems.Count} 部，下次打开后台增量续扫";
+                }
+                else if (_allCatalogItems.Count == 0 && failures.Count > 0)
+                        _libraryScanSummary = "扫描失败：" + string.Join("；", failures) + "。可点「刷新扫描」重试，或点「目录模式」检查挂载目录";
+                else if (_allCatalogItems.Count == 0)
+                        _libraryScanSummary = "扫描完成，未发现视频：请确认挂载目录里有视频文件（mp4/mkv 等），或点「目录模式」查看目录结构";
+                else if (background && failures.Count == 0)
+                        _libraryScanSummary = $"影视库已是最新（共 {_allCatalogItems.Count} 部）";
+                else
+                        _libraryScanSummary = $"共 {_allCatalogItems.Count} 部影片（{string.Join(" · ", perSource)}）" +
+                                (failures.Count > 0 ? $"；{failures.Count} 个源未完成，已保留其上次结果：{string.Join("；", failures)}" : "");
+                // Poster downloads only after scanning ends (v20).
+                if (!cancelled)
+                {
                         foreach (var m in mounts)
                         {
                                 if (!successfulLabels.Contains(m.Label) || m.Cred == null) continue;
                                 var wallItems = _allCatalogItems
                                         .Where(i => string.Equals(i.SourceMountKey, m.Label, StringComparison.OrdinalIgnoreCase))
                                         .ToList();
-                                if (wallItems.Any(i => !string.IsNullOrEmpty(i.PosterUrl) && (string.IsNullOrEmpty(i.PosterLocalPath) || !File.Exists(i.PosterLocalPath)))) // v58
+                                if (wallItems.Any(i => !string.IsNullOrEmpty(i.PosterUrl) && (string.IsNullOrEmpty(i.PosterLocalPath) || !File.Exists(i.PosterLocalPath))))
                                         _ = DownloadPostersInBackgroundAsync(m.Cred, wallItems, generation);
                         }
-                }
-                else if (cancelled)
-                {
-                        // 取消不覆盖旧缓存
-                        _libraryScanSummary = background
-                                ? $"已取消后台检查，继续显示本地缓存 {_allCatalogItems.Count} 部"
-                                : $"扫描已取消，已上墙 {_allCatalogItems.Count} 部（已扫 {_scanDirsDone} 个目录）";
-                }
-                else if (_allCatalogItems.Count == 0 && failures.Count > 0)
-                        _libraryScanSummary = "扫描失败：" + string.Join("；", failures) + "。可点「刷新扫描」重试，或点「目录模式」检查挂载目录";
-                else if (_allCatalogItems.Count == 0)
-                        _libraryScanSummary = "扫描完成，未发现视频：请确认挂载目录里有视频文件（mp4/mkv 等），或点「目录模式」查看目录结构";
-                else
-                        _libraryScanSummary = $"共 {_allCatalogItems.Count} 部影片（{string.Join(" · ", perSource)}）" +
-                                (failures.Count > 0 ? $"；失败 {failures.Count} 个源：{string.Join("；", failures)}" : "");
-                if (!background && !cancelled && successfulLabels.Count > 0)
-                {
-                        // 只更新成功源的缓存段；失败源保留旧段不被覆盖
-                        SaveCatalogCacheToDisk(successfulLabels);
-                        catalogChanged = true;
                 }
                 UpdateLibraryStatusText();
                 RefreshLibraryHome();
@@ -6556,7 +6649,9 @@ public sealed partial class MainWindow : Window
                 if (MediaBrowserStatusText == null) return;
                 string main;
                 if (_libraryScanning && _catalogCacheLoaded && _allCatalogItems.Count > 0)
-                        main = $"已从本地缓存载入 {_allCatalogItems.Count} 部，后台检查更新中…（已扫 {_scanDirsDone} 个目录）";
+                        main = CatalogHasIncompleteCache
+                                ? $"上次扫描未完成，已显示 {_allCatalogItems.Count} 部，正在后台增量续扫…（已扫 {_scanDirsDone} 个目录）"
+                                : $"已显示上次扫描的 {_allCatalogItems.Count} 部，正在后台增量检查…（已扫 {_scanDirsDone} 个目录）";
                 else if (_libraryScanning)
                         main = $"正在扫描影视库：已扫 {_scanDirsDone} 个目录，找到 {_scanVideosFound} 个视频，已上墙 {_allCatalogItems.Count} 部（可点 Hero「取消扫描」停止）";
                 else if (!string.IsNullOrEmpty(_libraryScanSummary))
@@ -6667,7 +6762,7 @@ public sealed partial class MainWindow : Window
                         // for this label is safe and stops poster paths being lost.
                         string? posterLabel = scanned.FirstOrDefault()?.SourceMountKey;
                         if (!string.IsNullOrWhiteSpace(posterLabel))
-                                SaveCatalogCacheToDisk(new[] { posterLabel! });
+                                SaveCatalogCacheToDisk(preserveLabels: new[] { posterLabel! }); // v20 posters only, completeness unchanged
                 }
                 catch { }
         }
@@ -6756,6 +6851,8 @@ public sealed partial class MainWindow : Window
                         using var gate = new SemaphoreSlim(6);
                         await Task.WhenAll(targets.Select(async item =>
                         {
+                                // v20: enrichment yields bandwidth while a scan runs
+                                while (_libraryScanning) await Task.Delay(1000);
                                 await gate.WaitAsync();
                                 try { await EnrichOneCatalogItemAsync(item, dir); }
                                 catch { }
@@ -6918,12 +7015,17 @@ public sealed partial class MainWindow : Window
                                 q = q.Where(i => i.Year == _selFilterYear);
                 }
 
-                q = _selFilterSort switch
+                // v20: while scanning keep wall order (no per-batch reshuffle
+                // stealing scroll/focus); the chosen sort reapplies at scan end.
+                if (!_libraryScanning)
                 {
-                        "最新上映" => q.OrderByDescending(i => i.Year),
-                        "影片评分" => q.OrderByDescending(i => double.TryParse(i.Rating, out var r) ? r : 0),
-                        _ => q.OrderByDescending(i => i.LastModified)
-                };
+                        q = _selFilterSort switch
+                        {
+                                "最新上映" => q.OrderByDescending(i => i.Year),
+                                "影片评分" => q.OrderByDescending(i => double.TryParse(i.Rating, out var r) ? r : 0),
+                                _ => q.OrderByDescending(i => i.LastModified)
+                        };
+                }
 
                 var list = q.ToList();
                 MediaPosterGrid.ItemsSource = list;
@@ -7007,7 +7109,7 @@ public sealed partial class MainWindow : Window
                 double recentOffset = CaptureRowOffset(RecentAddedRow);
                 double catOffset = CaptureRowOffset(CategoryRow);
                 var visible = _allCatalogItems.Where(i => _p01PrivacySessionUnlocked || (!IsProtectedGroupName(i.Category) && !IsProtectedGroupName(i.FolderPath ?? "") && !IsProtectedGroupName(i.Title ?? ""))).ToList();
-                var recent = visible.OrderByDescending(i => i.LastModified).Take(20).ToList();
+                var recent = (_libraryScanning ? visible : visible.OrderByDescending(i => i.LastModified)).Take(20).ToList();
                 // v55: Continue Watching row removed from library home; watch history remains in Mine.
                 if (RecentAddedRow != null) RecentAddedRow.ItemsSource = recent;
                 if (RecentSection != null) RecentSection.Visibility = Visibility.Collapsed; // v59: replaced by HomeDetailSection
@@ -7018,6 +7120,14 @@ public sealed partial class MainWindow : Window
                 // v48: hero pool comes from the whole library, poster-first.
                 // (Was: continue-watching only, so one poster-less title made
                 // a black hero with no carousel.)
+                if (_libraryScanning && _featuredCatalogItem != null && visible.Contains(_featuredCatalogItem))
+                {
+                        // v20: hero stays put during scan batches
+                        RenderHomeDetail(_featuredCatalogItem);
+                        RestoreRowOffset(RecentAddedRow, recentOffset);
+                        RestoreRowOffset(CategoryRow, catOffset);
+                        return;
+                }
                 var heroSource = visible
                         .OrderByDescending(i => !string.IsNullOrWhiteSpace(i.PosterLocalPath) || !string.IsNullOrWhiteSpace(i.PosterUrl))
                         .ThenByDescending(i => i.LastModified)
@@ -7041,7 +7151,7 @@ public sealed partial class MainWindow : Window
                         if (HomeDetailSection == null) return;
                         if (item == null) { HomeDetailSection.Visibility = Visibility.Collapsed; return; }
                         HomeDetailSection.Visibility = Visibility.Visible;
-                        HomeDetailTitle.Text = item.Title;
+                        HomeDetailTitle.Text = item.DisplayTitle;
                         var meta = new List<string>();
                         if (!string.IsNullOrWhiteSpace(item.Rating)) meta.Add("评分 " + item.Rating.Trim());
                         if (!string.IsNullOrWhiteSpace(item.ReleaseDate)) meta.Add(item.ReleaseDate.Trim());
@@ -7144,7 +7254,7 @@ public sealed partial class MainWindow : Window
         {
                 if (LibraryDetailPanel == null) return;
                 _detailCatalogItem = item;
-                LibraryDetailTitle.Text = item.Title;
+                LibraryDetailTitle.Text = item.DisplayTitle;
                 var parts = new List<string>();
                 if (!string.IsNullOrWhiteSpace(item.Year)) parts.Add(item.Year);
                 if (!string.IsNullOrWhiteSpace(item.Rating)) parts.Add("评分 " + item.Rating);
@@ -7153,7 +7263,7 @@ public sealed partial class MainWindow : Window
                         if (!string.IsNullOrWhiteSpace(v) && v != "未分类" && !parts.Contains(v)) parts.Add(v);
                 LibraryDetailMeta.Text = string.Join(" · ", parts);
                 LibraryDetailFolder.Text = string.IsNullOrEmpty(item.SourceType) ? "" : $"来源：{item.SourceName}";
-                LibraryDetailPosterTitle.Text = item.Title;
+                LibraryDetailPosterTitle.Text = item.DisplayTitle;
                 try { LibraryDetailPosterImg.Source = string.IsNullOrWhiteSpace(item.PosterDisplayPath) ? null : new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(item.PosterDisplayPath)); } catch { LibraryDetailPosterImg.Source = null; }
                 var eps = item.Episodes ?? new List<BuluskyTV.Windows.Services.MediaEpisodeItem>();
                 LibraryDetailEpisodes.ItemsSource = eps;
@@ -7240,7 +7350,7 @@ public sealed partial class MainWindow : Window
 				OpenMountByDisplayText(displayText);
 			}
 		}
-		else if (!_libraryScanning && !_catalogBackgroundRefreshDone)
+		else if (!_libraryScanning && (!_catalogBackgroundRefreshDone || ShouldAutoScanCatalog(out _))) // v20 12h/incomplete re-check on open
 		{
 			// v35: 有缓存先上墙，后台检查一次；无缓存走全量扫描
 			_ = ScanCatalogForActiveMountAsync(_activeMount);
@@ -7263,7 +7373,7 @@ public sealed partial class MainWindow : Window
 			_activeMount = value;
 			_browseHistory.Clear();
 			BrowseDirectoryAsync(value, value.Url);
-                        if (!_libraryScanning && !_catalogBackgroundRefreshDone)
+                        if (!_libraryScanning && (!_catalogBackgroundRefreshDone || ShouldAutoScanCatalog(out _)))
                                 _ = ScanCatalogForActiveMountAsync(value);
 			return;
 		}
@@ -8911,8 +9021,9 @@ public sealed partial class MainWindow : Window
                 var deduped = new List<BuluskyTV.Windows.Services.MediaCatalogItem>();
                 foreach (var item in all)
                 {
-                        string key = item.Title ?? "";
-                        if (seen.Add(key)) deduped.Add(item);
+                        string key = CatalogAddressKey(item);
+                        if (key.Length == 0) key = "title:" + (item.Title ?? "");
+                        if (seen.Add((item.SourceMountKey ?? "") + "|" + key)) deduped.Add(item);
                 }
                 var featured = deduped
                         .OrderByDescending(i => !string.IsNullOrWhiteSpace(i.PosterLocalPath) || !string.IsNullOrWhiteSpace(i.PosterUrl))
@@ -8999,9 +9110,9 @@ public sealed partial class MainWindow : Window
                                 "纪录片" => "纪录精选",
                                 _ => "精选推荐"
                         };
-                LibraryHeroTitle.Text = first.Title;
+                LibraryHeroTitle.Text = first.DisplayTitle;
                 if (LibraryHeroPosterCard != null) LibraryHeroPosterCard.Visibility = Visibility.Collapsed; // v80 whole-screen: no boxed poster card
-                if (LibraryHeroPosterCardTitle != null) LibraryHeroPosterCardTitle.Text = first.Title;
+                if (LibraryHeroPosterCardTitle != null) LibraryHeroPosterCardTitle.Text = first.DisplayTitle;
                 // 金色评分徽章：仅真实评分非空时显示；meta 只拼真实非空字段
                 bool hasRating = !string.IsNullOrWhiteSpace(first.Rating);
                 if (LibraryHeroRatingBadge != null)
@@ -9037,7 +9148,7 @@ public sealed partial class MainWindow : Window
                                         try
                                         {
                                                 var sb = new Storyboard();
-                                                var fade = new DoubleAnimation { From = 0.35, To = 1.0, Duration = new Duration(TimeSpan.FromMilliseconds(450)) };
+                                                var fade = new DoubleAnimation { From = 0.2, To = 0.55, Duration = new Duration(TimeSpan.FromMilliseconds(450)) }; // v20 backdrop stays dimmed
                                                 Storyboard.SetTarget(fade, LibraryHeroPosterImg);
                                                 Storyboard.SetTargetProperty(fade, "Opacity");
                                                 sb.Children.Add(fade);
@@ -9054,7 +9165,7 @@ public sealed partial class MainWindow : Window
                                                 }
                                                 sb.Begin();
                                         }
-                                        catch { LibraryHeroPosterImg.Opacity = 1.0; }
+                                        catch { LibraryHeroPosterImg.Opacity = 0.55; }
                                 }
                         }
                 }

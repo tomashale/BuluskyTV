@@ -40,6 +40,25 @@ public sealed class MediaCatalogItem : INotifyPropertyChanged
 
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Title { get; set; } = "";
+    // v20: cards never show information-free titles (e.g. "来自链接分享"
+    // folder names from share imports); fall back to the real category.
+    public string DisplayTitle
+    {
+        get
+        {
+            string t = (Title ?? "").Trim();
+            if (t.Length > 0 && !IsInformationFreeTitle(t)) return t;
+            string cat = (Category ?? "").Trim();
+            if (cat.Length > 0 && cat != "未分类" && !IsInformationFreeTitle(cat)) return cat;
+            string genre = (Genre ?? "").Trim();
+            if (genre.Length > 0 && genre != "未分类") return genre;
+            return "影片";
+        }
+    }
+    private static bool IsInformationFreeTitle(string t) =>
+        t is "来自链接分享" or "链接分享" or "分享" or "未命名" or "未知" or "影视资源"
+            or "电影和电视剧" or "视频" or "影片" or "资源"
+        || t.StartsWith("来自链接分享", StringComparison.Ordinal);
     public string Category { get; set; } = "未分类";      // 电视剧 / 电影 / 动漫 / 综艺 / 演唱会 / 纪录片
     public string Genre { get; set; } = "";         // 剧情 / 喜剧 / 动作 / 科幻 / 悬疑 / 动画...
     public string Region { get; set; } = "";     // 中国大陆 / 中国香港 / 欧美 / 日本 / 韩国...
@@ -74,7 +93,7 @@ public sealed class MediaCatalogItem : INotifyPropertyChanged
         get => _posterLocalPath;
         set { if (_posterLocalPath != value) { _posterLocalPath = value; Raise(); Raise(nameof(PosterDisplayPath)); Raise(nameof(HasPosterDisplay)); } }
     }
-    public string InitialBadge => string.IsNullOrWhiteSpace(Title) ? "TV" : Title.Substring(0, Math.Min(2, Title.Length));
+    public string InitialBadge => DisplayTitle.Substring(0, Math.Min(2, DisplayTitle.Length));
     public string PlayUrl { get; set; } = "";
     public string FolderPath { get; set; } = "";
     public string SourceName { get; set; } = "";      // 来源挂载标签（海报墙合并展示标记）

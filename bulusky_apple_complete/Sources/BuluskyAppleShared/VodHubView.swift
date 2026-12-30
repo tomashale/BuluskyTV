@@ -17,6 +17,7 @@ public struct VodHubView: View {
     @State private var reloadNonce: Int = 0
     @State private var showManager: Bool = false
     @State private var activeDetailItem: VodSummary?
+    @FocusState private var focusedItemId: String?
 
     private let columns = [
         GridItem(.adaptive(minimum: 112), spacing: 12)
@@ -41,6 +42,7 @@ public struct VodHubView: View {
     public var body: some View {
         Group {
             if let source = activeSource {
+                ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if store.enabledSourcesSorted.count > 1 {
@@ -89,9 +91,13 @@ public struct VodHubView: View {
                                         VodPosterTile(item: item)
                                     }
                                     .buttonStyle(.plain)
+                                    .focused($focusedItemId, equals: item.id)
+                                    .id(item.id)
                                 }
                             }
                             .padding(.horizontal)
+                            .focusSection()
+                            .defaultFocus($focusedItemId, items.first?.id)
 
                             if currentPage < pageCount {
                                 Button {
@@ -113,7 +119,13 @@ public struct VodHubView: View {
                     }
                     .padding(.vertical, 12)
                 }
-                .background(BuluskyTheme.surface)
+                .onChange(of: focusedItemId) { _, newValue in
+                    if let newValue {
+                        withAnimation { proxy.scrollTo(newValue, anchor: .center) }
+                    }
+                }
+                }
+                .background(BuluskyAmbientBackground())
                 .searchable(text: $searchInput, prompt: "搜索影片")
                 .onSubmit(of: .search) {
                     submittedQuery = searchInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -130,7 +142,7 @@ public struct VodHubView: View {
                 emptySourceState
             }
         }
-        .navigationTitle("点播")
+        .navigationTitle("点播源库")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -186,7 +198,7 @@ public struct VodHubView: View {
             .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(BuluskyTheme.surface)
+        .background(BuluskyAmbientBackground())
     }
 
     private func sourceSelectorRow(active: VodSourceConfig) -> some View {
@@ -200,17 +212,17 @@ public struct VodHubView: View {
                     } label: {
                         Text(src.name)
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(src.id == active.id ? BuluskyTheme.accent : BuluskyTheme.card)
-                            .foregroundStyle(.white)
-                            .clipShape(Capsule())
+                            .modifier(BuluskyBareChip(
+                                selected: src.id == active.id, horizontal: 12, vertical: 6
+                            ))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal)
+            .padding(.vertical, 8)
         }
+        .focusSection()
     }
 
     private var categoryRow: some View {
@@ -235,17 +247,17 @@ public struct VodHubView: View {
                     } label: {
                         Text(cat.name)
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(selectedCategoryId == cat.id ? BuluskyTheme.accent.opacity(0.28) : BuluskyTheme.card)
-                            .foregroundStyle(selectedCategoryId == cat.id ? BuluskyTheme.accent : .primary)
-                            .clipShape(Capsule())
+                            .modifier(BuluskyBareChip(
+                                selected: selectedCategoryId == cat.id, horizontal: 12, vertical: 6
+                            ))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal)
+            .padding(.vertical, 8)
         }
+        .focusSection()
     }
 
     private func loadFirstPage(source: VodSourceConfig) async {
@@ -261,7 +273,7 @@ public struct VodHubView: View {
             if !res.categories.isEmpty && categories.isEmpty {
                 categories = res.categories
             }
-            items = res.items
+            items = Self.dedupeItems(res.items)
             currentPage = res.page
             pageCount = res.pageCount
         } catch {
@@ -270,6 +282,14 @@ public struct VodHubView: View {
             }
         }
         isLoading = false
+    }
+
+    /// True duplicates only: same source + same remote id / poster address.
+    private static func dedupeItems(_ input: [VodSummary]) -> [VodSummary] {
+        var seen = Set<String>()
+        return input.filter { item in
+            seen.insert("\(item.sourceId):\(item.remoteId)").inserted
+        }
     }
 
     private func loadMore(source: VodSourceConfig) async {
@@ -283,7 +303,7 @@ public struct VodHubView: View {
                 page: currentPage + 1
             )
             let existing = Set(items.map(\.id))
-            items.append(contentsOf: next.items.filter { !existing.contains($0.id) })
+            items.append(contentsOf: Self.dedupeItems(next.items).filter { !existing.contains($0.id) })
             currentPage = next.page
             pageCount = next.pageCount
         } catch {
@@ -295,6 +315,7 @@ public struct VodHubView: View {
 
 private struct VodPosterTile: View {
     let item: VodSummary
+    @Environment(\.isFocused) private var isFocused
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -338,7 +359,7 @@ private struct VodPosterTile: View {
             }
             .clipped()
 
-            Text(item.title)
+            Text(BuluskyTitleFilter.displayTitle(item.title, category: item.category))
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -350,6 +371,13 @@ private struct VodPosterTile: View {
                     .lineLimit(1)
             }
         }
+        // tvOS focus must be unmistakable at distance: scale + brand ring.
+        .scaleEffect(isFocused ? 1.06 : 1.0)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(BuluskyTheme.accent, lineWidth: isFocused ? 4 : 0)
+        )
+        .animation(.easeInOut(duration: 0.18), value: isFocused)
     }
 }
 

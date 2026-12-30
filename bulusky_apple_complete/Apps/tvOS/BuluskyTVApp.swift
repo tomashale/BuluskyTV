@@ -24,20 +24,37 @@ struct BuluskyTVApp: App {
 struct TvRootTabView: View {
     @EnvironmentObject var appState: BuluskyAppState
     @EnvironmentObject var vodStore: VodSourceStore
+    @State private var selectedTab = 0
 
     var body: some View {
-        TabView {
-            TvLiveView()
+        // Five confirmed tabs: 直播 / 影视库 / 收藏 / 搜索 / 设置.
+        TabView(selection: $selectedTab) {
+            TvLiveView(goSettings: { selectedTab = 4 })
                 .tabItem { Label("直播", systemImage: "play.tv.fill") }
-            NavigationStack { VodHubView(store: vodStore) }
-                .tabItem { Label("点播", systemImage: "film.stack.fill") }
+                .tag(0)
             NavigationStack {
-                BuluskyMyView(state: appState, large: true)
-                    .navigationTitle("我的")
+                BuluskyLibraryView(state: appState, formFactor: .tv)
             }
-            .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
-            NavigationStack { BuluskySettingsView(state: appState) }
-                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+            .tabItem { Label("影视库", systemImage: "film.stack.fill") }
+            .tag(1)
+            NavigationStack {
+                BuluskyFavoritesView(state: appState, formFactor: .tv)
+            }
+            .tabItem { Label("收藏", systemImage: "star.fill") }
+            .tag(2)
+            NavigationStack {
+                BuluskySearchView(state: appState, formFactor: .tv)
+            }
+            .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+            .tag(3)
+            NavigationStack {
+                BuluskySettingsView(
+                    state: appState, formFactor: .tv,
+                    onTvMenuExit: { selectedTab = 0 }
+                )
+            }
+            .tabItem { Label("设置", systemImage: "gearshape.fill") }
+            .tag(4)
         }
     }
 }
@@ -45,12 +62,18 @@ struct TvRootTabView: View {
 private enum TvFocus: Hashable {
     case category(FixedLiveCategory)
     case channel(String)
+    case fullscreenButton
+    case emptySettings
+    case fullscreenSurface
 }
 
 struct TvLiveView: View {
     @EnvironmentObject var appState: BuluskyAppState
+    var goSettings: () -> Void = {}
     @FocusState private var focus: TvFocus?
     @State private var isFullscreen = false
+    @State private var showChannelBar = true
+    @State private var hideBarTask: Task<Void, Never>?
     @State private var playPauseNonce = 0
     @State private var revealHudNonce = 0
     @State private var digitBuffer = ""
@@ -84,8 +107,13 @@ struct TvLiveView: View {
                     .lineLimit(1)
                 Spacer()
                 if appState.selectedChannel != nil {
-                    Button("全屏播放") { isFullscreen = true }
-                        .font(.title3)
+                    Button { enterFullscreen() } label: {
+                        Text("全屏播放")
+                            .font(.title3.weight(.semibold))
+                            .modifier(BuluskyBareChip(horizontal: 24, vertical: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .focused($focus, equals: .fullscreenButton)
                 }
             }
             .padding(.horizontal, 64)
@@ -101,10 +129,19 @@ struct TvLiveView: View {
             categoryRow
 
             if appState.channels.isEmpty {
-                Text("暂无频道，请前往“设置”添加订阅，或扫码同步。")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 64)
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("暂无频道，请前往“设置”添加订阅，或扫码同步。")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    Button { goSettings() } label: {
+                        Text("前往设置添加订阅")
+                            .font(.title3.weight(.semibold))
+                            .modifier(BuluskyBareChip(horizontal: 24, vertical: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .focused($focus, equals: .emptySettings)
+                }
+                .padding(.horizontal, 64)
             } else if appState.filteredGroups.isEmpty {
                 Text("该分类暂无频道")
                     .font(.title3)
@@ -119,6 +156,7 @@ struct TvLiveView: View {
     }
 
     private var categoryRow: some View {
+        ScrollViewReader { proxy in
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 20) {
                 ForEach(FixedLiveCategory.allCases) { category in
@@ -126,23 +164,33 @@ struct TvLiveView: View {
                     Button {
                         appState.selectFixedCategory(category)
                     } label: {
+                        // Unfocused: text only, no dark tray; selected keeps
+                        // a light hint, true focus is the strong highlight.
                         Label(category.displayName, systemImage: category.systemImage)
                             .font(.title3.weight(.semibold))
-                            .padding(.horizontal, 26)
-                            .padding(.vertical, 14)
+                            .modifier(BuluskyBareChip(
+                                selected: selected, horizontal: 26, vertical: 14
+                            ))
                     }
-                    .buttonStyle(.bordered)
-                    .tint(selected ? BuluskyTheme.accent : nil)
+                    .buttonStyle(.plain)
                     .focused($focus, equals: .category(category))
+                    .id(TvFocus.category(category))
                 }
             }
             .padding(.horizontal, 64)
             .padding(.vertical, 12)
         }
         .focusSection()
+        .onChange(of: focus) { _, newValue in
+            if case .category = newValue {
+                withAnimation { proxy.scrollTo(newValue, anchor: .center) }
+            }
+        }
+        }
     }
 
     private var channelCardBar: some View {
+        ScrollViewReader { proxy in
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 28) {
                 ForEach(Array(appState.filteredGroups.enumerated()), id: \.element.id) { index, group in
@@ -168,14 +216,36 @@ struct TvLiveView: View {
                         .frame(width: 300, alignment: .leading)
                         .padding(22)
                     }
-                    .buttonStyle(.card)
+                    .buttonStyle(.plain)
+                    .buluskyGlassCard(cornerRadius: 20)
                     .focused($focus, equals: .channel(group.key))
+                    .id(TvFocus.channel(group.key))
+                    .contextMenu {
+                        Button("喜欢 / 取消喜欢") {
+                            if let first = group.lines.first {
+                                appState.toggleFavorite(first)
+                            }
+                        }
+                        if group.lines.count > 1 {
+                            ForEach(Array(group.lines.enumerated()), id: \.element.id) { index, line in
+                                Button("切换线路 \(index + 1)") { appState.playChannel(line) }
+                            }
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 64)
             .padding(.vertical, 16)
         }
         .focusSection()
+        .onChange(of: focus) { _, newValue in
+            if case .channel = newValue {
+                withAnimation { proxy.scrollTo(newValue, anchor: .center) }
+            }
+            // Any focus movement in fullscreen keeps the bar alive.
+            if isFullscreen && showChannelBar { scheduleBarHide() }
+        }
+        }
     }
 
     // MARK: Fullscreen immersive (exit returns to browse, HUD idle-hides)
@@ -185,25 +255,130 @@ struct TvLiveView: View {
             BuluskyPlayerSurface(state: appState, playPauseNonce: playPauseNonce,
                                  revealHudNonce: revealHudNonce)
                 .ignoresSafeArea()
-            channelCardBar
-                .background(
-                    LinearGradient(colors: [Color.clear, Color.black.opacity(0.72)],
-                                   startPoint: .top, endPoint: .bottom)
-                )
-        }
-        .onExitCommand {
-            // Layered back: fullscreen -> browse (tabs handled by the system).
-            isFullscreen = false
-            if let current = appState.selectedChannel {
-                focus = .channel(ChannelMerger.normalizedKey(current.name))
+
+            if showChannelBar {
+                channelCardBar
+                    .background(
+                        LinearGradient(colors: [Color.clear, Color.black.opacity(0.72)],
+                                       startPoint: .top, endPoint: .bottom)
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                // Invisible focus target while immersive: OK reveals the bar,
+                // left/right switch channel, up/down reveal the bar. Attached
+                // only while the bar is hidden so it never hijacks focus
+                // movement inside the bar.
+                Button { revealChannelBar() } label: {
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focused($focus, equals: .fullscreenSurface)
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .left: stepChannel(-1)
+                    case .right: stepChannel(1)
+                    case .up, .down: revealChannelBar()
+                    @unknown default: revealChannelBar()
+                    }
+                }
+            }
+
+            if !digitBuffer.isEmpty {
+                Text(digitBuffer)
+                    .font(.system(size: 64, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 36)
+                    .padding(.vertical, 18)
+                    .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 20))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(64)
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: showChannelBar)
+        .onExitCommand {
+            // Layered back: bar visible -> hide bar; bar hidden -> browse
+            // with focus restored to the playing channel card.
+            if showChannelBar {
+                hideChannelBar()
+            } else {
+                exitFullscreen()
+            }
+        }
+        .onAppear { scheduleBarHide() }
+        .onDisappear { hideBarTask?.cancel() }
+    }
+
+    private func enterFullscreen() {
+        isFullscreen = true
+        showChannelBar = true
+        restoreFocusToCurrentChannel()
+        scheduleBarHide()
+    }
+
+    private func exitFullscreen() {
+        hideBarTask?.cancel()
+        isFullscreen = false
+        showChannelBar = true
+        restoreFocusToCurrentChannel()
+    }
+
+    private func restoreFocusToCurrentChannel() {
+        guard let current = appState.selectedChannel else { return }
+        let key = ChannelMerger.normalizedKey(current.name)
+        // Set after the view switch settles, otherwise the focus engine
+        // drops it and focus lands on the tab bar.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            focus = .channel(key)
+        }
+    }
+
+    private func revealChannelBar() {
+        showChannelBar = true
+        restoreFocusToCurrentChannel()
+        scheduleBarHide()
+    }
+
+    private func hideChannelBar() {
+        hideBarTask?.cancel()
+        showChannelBar = false
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            focus = .fullscreenSurface
+        }
+    }
+
+    private func scheduleBarHide() {
+        hideBarTask?.cancel()
+        hideBarTask = Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { hideChannelBar() }
+        }
+    }
+
+    private func stepChannel(_ delta: Int) {
+        let groups = appState.filteredGroups
+        guard !groups.isEmpty else { return }
+        let currentKey = appState.selectedChannel.map { ChannelMerger.normalizedKey($0.name) }
+        let index = groups.firstIndex { $0.key == currentKey } ?? 0
+        let next = (index + delta + groups.count) % groups.count
+        play(groups[next], fullscreen: true)
+        revealHudNonce += 1
     }
 
     private func play(_ group: ChannelGroup, fullscreen: Bool) {
         if let first = group.lines.first {
             appState.playChannel(first)
-            if fullscreen { isFullscreen = true }
+            if fullscreen {
+                if isFullscreen {
+                    scheduleBarHide()
+                } else {
+                    enterFullscreen()
+                }
+            }
         }
     }
 
@@ -215,6 +390,7 @@ struct TvLiveView: View {
             return .ignored
         }
         digitBuffer.append(digit)
+        revealHudNonce += 1
         if digitBuffer.count >= 3 {
             jumpToDigitChannel()
             return .handled

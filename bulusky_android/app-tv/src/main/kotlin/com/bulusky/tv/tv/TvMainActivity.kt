@@ -132,6 +132,7 @@ import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import com.bulusky.tv.core.BuluskyDesignTokens
 import com.bulusky.tv.core.HomeCacheStore
+import com.bulusky.tv.core.LocalCrashReporter
 import com.bulusky.tv.core.M3uSubscriptionParser
 import com.bulusky.tv.core.PlaybackErrorKind
 import com.bulusky.tv.core.PlaybackUrlSafety
@@ -435,6 +436,9 @@ class TvMainActivity : ComponentActivity() {
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 崩溃日志落盘（此前只有手机端装了，TV 崩溃无迹可查）：
+        // 写 filesDir/bulusky_crash.log 后仍交回系统默认处理。
+        LocalCrashReporter.install(filesDir)
         StartupOptimizer.markAppStart()
         // 系统启动窗保留到首帧真正上屏，避免重主屏组合期间露出无 Logo 蓝底；
         // 首帧即应用内星空启动页（Activity 根层），两者同深色底衔接。
@@ -2372,6 +2376,21 @@ private fun TvLiveExperienceScreen(
             val oldWall = collectedByMount.mapValues { it.value.toList() }
             var anyFailedOrPartial = false
             var lastPublishMs = 0L
+            var lastPartialSaveMs = 0L
+            var partialSaveJob: Job? = null
+            val priorComplete = TvLibraryCache.meta(
+                context, TvMountStore.load(context)
+            ).first
+            // 增量合并：partial/批次与旧墙按 id 合并，数量不回退；
+            // 删除条目只在完整 SUCCESS 整表替换时移除。
+            fun mergeCollected(
+                mountId: String, fresh: List<TvMediaItem>
+            ): List<TvMediaItem> {
+                val byId = LinkedHashMap<String, TvMediaItem>()
+                oldWall[mountId].orEmpty().forEach { byId[it.id] = it }
+                fresh.forEach { byId[it.id] = it }
+                return byId.values.toList()
+            }
             fun publishCollected(force: Boolean = true) {
                 if (!TvMountScanGate.isCurrent(gateToken)) return
                 val now = System.currentTimeMillis()
@@ -2386,6 +2405,22 @@ private fun TvLiveExperienceScreen(
                     libraryItemsCache.filter {
                         !it.id.startsWith("mount:$onlyMountId:")
                     } + collected
+                }
+                // partial 节流落盘（8 秒，IO 线程）：崩溃/退出后
+                // 下次显示已扫部分，complete=false 不冒充完整。
+                if (libraryItemsCache.isNotEmpty() &&
+                    now - lastPartialSaveMs >= 8_000L
+                ) {
+                    lastPartialSaveMs = now
+                    val snapshot = libraryItemsCache
+                    partialSaveJob = mainScope.launch {
+                        runCatching {
+                            TvLibraryCache.save(
+                                context, TvMountStore.load(context),
+                                snapshot, complete = false
+                            )
+                        }
+                    }
                 }
             }
             // recordScan 只合并 lastScan 到最新落盘列表，防旧快照覆盖。
@@ -2404,6 +2439,7 @@ private fun TvLiveExperienceScreen(
                 }
             }
             try {
+                TvWebDavSharedCache.ensureLoaded(context)
                 for (mount in targets) {
                     if (!TvMountScanGate.isCurrent(gateToken)) break
                     when (mount.type) {
@@ -2437,9 +2473,12 @@ private fun TvLiveExperienceScreen(
                                             .isCurrent(gateToken)
                                     ) return@post
                                     collectedByMount[mount.id] =
-                                        synchronized(batchItems) {
-                                            batchItems.toList()
-                                        }
+                                        mergeCollected(
+                                            mount.id,
+                                            synchronized(batchItems) {
+                                                batchItems.toList()
+                                            }
+                                        )
                                     publishCollected(force = false)
                                     if (notify) {
                                         statusNotice =
@@ -2467,7 +2506,8 @@ private fun TvLiveExperienceScreen(
                                 }
                                 TvWebDavScanStatus.PARTIAL -> {
                                     anyFailedOrPartial = true
-                                    collectedByMount[mount.id] = mapped
+                                    collectedByMount[mount.id] =
+                                        mergeCollected(mount.id, mapped)
                                     publishCollected()
                                 }
                                 TvWebDavScanStatus.SUCCESS -> {
@@ -2552,12 +2592,13 @@ private fun TvLiveExperienceScreen(
                                         if (!TvMountScanGate
                                                 .isCurrent(gateToken)
                                         ) return@post
-                                        collectedByMount[mount.id] = batch
+                                        collectedByMount[mount.id] =
+                                            mergeCollected(mount.id, batch)
                                         publishCollected(force = false)
                                         if (notify) {
                                             statusNotice =
                                                 "${mount.displayName()}：正在扫描，" +
-                                                "已显示 ${batch.size} 部"
+                                                "已显示 ${libraryItemsCache.size} 部"
                                         }
                                     }
                                 }
@@ -2573,7 +2614,8 @@ private fun TvLiveExperienceScreen(
                                 }
                                 TvLibraryFetchStatus.PARTIAL -> {
                                     anyFailedOrPartial = true
-                                    collectedByMount[mount.id] = result.items
+                                    collectedByMount[mount.id] =
+                                        mergeCollected(mount.id, result.items)
                                     publishCollected()
                                 }
                                 TvLibraryFetchStatus.SUCCESS -> {
@@ -2622,12 +2664,16 @@ private fun TvLiveExperienceScreen(
                                     if (!TvMountScanGate
                                             .isCurrent(gateToken)
                                     ) return@post
-                                    collectedByMount[mount.id] = batch
+                                    collectedByMount[mount.id] =
+                                        mergeCollected(mount.id, batch)
                                     publishCollected(force = false)
                                 }
                             }
                             if (localTruncated) anyFailedOrPartial = true
-                            collectedByMount[mount.id] = scanned
+                            collectedByMount[mount.id] =
+                                if (localTruncated) {
+                                    mergeCollected(mount.id, scanned)
+                                } else scanned
                             publishCollected()
                             recordMountScan(
                                 mount, true,
@@ -2654,12 +2700,14 @@ private fun TvLiveExperienceScreen(
                         }
                     }
                 }
-                if (!anyFailedOrPartial &&
-                    TvMountScanGate.isCurrent(gateToken)
-                ) {
+                partialSaveJob?.join()
+                if (TvMountScanGate.isCurrent(gateToken)) {
+                    runCatching { TvWebDavSharedCache.flush(context) }
                     TvLibraryCache.save(
                         context, TvMountStore.load(context),
-                        libraryItemsCache
+                        libraryItemsCache,
+                        complete = !anyFailedOrPartial &&
+                            (onlyMountId == null || priorComplete)
                     )
                 }
             } catch (e: kotlin.coroutines.cancellation.CancellationException) {
@@ -2675,8 +2723,25 @@ private fun TvLiveExperienceScreen(
 
     fun ensureLibraryScan() {
         if (libraryScanning || libraryItemsCache.isNotEmpty()) return
-        if (TvMountStore.load(context).none { it.enabled }) return
-        scanMountsMain()
+        val mounts = TvMountStore.load(context)
+        if (mounts.none { it.enabled }) return
+        // 先载入上次缓存墙（完整/partial 都显示），策略与影视库一致：
+        // 缓存为空/未完成/距完整扫描超 12 小时才后台增量，
+        // 完整且新鲜不打服务器、不从头重扫。
+        mainScope.launch {
+            if (libraryItemsCache.isEmpty()) {
+                val snapshot = TvLibraryCache.loadSnapshot(context, mounts)
+                if (snapshot.items.isNotEmpty()) {
+                    libraryItemsCache = snapshot.items
+                }
+                val staleMs = 12L * 60 * 60 * 1000
+                val needScan = snapshot.items.isEmpty() ||
+                    !snapshot.complete ||
+                    System.currentTimeMillis() -
+                        snapshot.lastCompleteAtMs > staleMs
+                if (needScan && !libraryScanning) scanMountsMain()
+            }
+        }
     }
 
     /** 设置页挂载操作：经 TvMountStore 真落盘并刷新条目与影视库缓存。 */
@@ -2696,7 +2761,10 @@ private fun TvLiveExperienceScreen(
                 !it.id.startsWith("mount:$mountId:")
             }
             mainScope.launch {
-                TvLibraryCache.save(context, next, libraryItemsCache)
+                TvLibraryCache.save(
+                    context, next, libraryItemsCache,
+                    complete = TvLibraryCache.meta(context, mounts).first
+                )
             }
         }
         refreshMountEntries()
@@ -2731,7 +2799,10 @@ private fun TvLiveExperienceScreen(
             }
         }
         mainScope.launch {
-            TvLibraryCache.save(context, next, libraryItemsCache)
+            TvLibraryCache.save(
+                context, next, libraryItemsCache,
+                complete = TvLibraryCache.meta(context, mounts).first
+            )
         }
         refreshMountEntries()
         statusNotice =
@@ -8115,6 +8186,8 @@ private fun TvFocusChip(
     surfaceAlpha: Float = 0.88f,
     // v18 追加（带默认值）：顶栏导航紧凑档，其余调用保持原尺寸。
     compact: Boolean = false,
+    // v20 追加：bare=未聚焦无底托（顶栏导航），其余调用保持原样。
+    bare: Boolean = false,
     onFocused: () -> Unit = {},
     onPreviewKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean =
         { false }
@@ -8135,6 +8208,7 @@ private fun TvFocusChip(
                     focused -> TvAccentCyan.copy(alpha = 0.32f)
                     selected -> TvAccentCyan.copy(alpha = 0.16f)
                     hovered -> Color.White.copy(alpha = 0.12f)
+                    bare -> Color.Transparent
                     else -> TvBgElevated.copy(alpha = surfaceAlpha)
                 }
             )
@@ -8602,13 +8676,9 @@ private fun TvMainTopBar(
             contentDescription = "Bulusky",
             modifier = Modifier.height(34.dp)
         )
+        // 顶栏导航无整条容器底：文字直接悬浮在整屏背景上，
+        // 选中页浅青提示、真焦点青色高亮，未聚焦无底托。
         Row(
-            modifier = Modifier
-                .tvGlassSurface(
-                    LocalTvGlassSpec.current, 16,
-                    TvBgElevated.copy(alpha = 0.72f)
-                )
-                .padding(horizontal = 5.dp, vertical = 3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             TvTopTab.entries.forEach { tab ->
@@ -8616,6 +8686,7 @@ private fun TvMainTopBar(
                     label = tab.label,
                     selected = activeTab == tab,
                     compact = true,
+                    bare = true,
                     modifier = if (tab == TvTopTab.LIVE &&
                         liveFocusRequester != null
                     ) Modifier.focusRequester(liveFocusRequester)

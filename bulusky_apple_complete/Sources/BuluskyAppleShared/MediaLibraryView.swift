@@ -85,7 +85,13 @@ public struct MediaPosterWallView: View {
 
     private var filteredAndSorted: [LibraryItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = items.filter { q.isEmpty || $0.title.lowercased().contains(q) }
+        // True duplicates (same stream address) collapse; meaningless
+        // titles are filtered at display time below.
+        var seen = Set<String>()
+        let deduped = items.filter { seen.insert($0.streamUrl).inserted }
+        let filtered = deduped.filter {
+            q.isEmpty || BuluskyTitleFilter.displayTitle($0.title).lowercased().contains(q)
+        }
         switch sortMode {
         case .nameAsc: return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .nameDesc: return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedDescending }
@@ -139,12 +145,15 @@ public struct MediaPosterWallView: View {
                                     Image(systemName: "film").font(.title2).foregroundStyle(.secondary)
                                 }
                             }
-                            Text(item.title)
+                            Text(BuluskyTitleFilter.displayTitle(item.title))
                                 .font(.caption.weight(.medium))
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
-                            if let year = item.year {
-                                Text("\(year)  ★\(String(format: "%.1f", item.rating))")
+                            if item.year != nil || item.rating > 0 {
+                                Text([
+                                    item.year.map { "\($0)" },
+                                    item.rating > 0 ? String(format: "★ %.1f", item.rating) : nil
+                                ].compactMap { $0 }.joined(separator: "  "))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }

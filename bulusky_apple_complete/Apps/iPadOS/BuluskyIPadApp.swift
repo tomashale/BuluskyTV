@@ -21,15 +21,17 @@ struct BuluskyIPadApp: App {
 
 private enum IPadSection: String, CaseIterable, Identifiable {
     case live = "直播"
-    case vod = "点播"
-    case my = "我的"
+    case library = "影视库"
+    case favorites = "收藏"
+    case search = "搜索"
     case settings = "设置"
     var id: String { rawValue }
     var systemImage: String {
         switch self {
         case .live: return "play.tv.fill"
-        case .vod: return "film.stack.fill"
-        case .my: return "person.crop.circle.fill"
+        case .library: return "film.stack.fill"
+        case .favorites: return "star.fill"
+        case .search: return "magnifyingglass"
         case .settings: return "gearshape.fill"
         }
     }
@@ -66,7 +68,9 @@ struct IPadWorkspaceView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: listSelection) {
                 Section {
-                    BuluskyLogoView(height: 36)
+                    // Letters kept on desktop/tablet, inline in the sidebar
+                    // row: no tray and no independent top-bar height.
+                    BuluskyLogoView(height: 26)
                         .listRowBackground(Color.clear)
                 }
                 ForEach(IPadSection.allCases) { item in
@@ -108,13 +112,22 @@ struct IPadWorkspaceView: View {
             channelList
                 .navigationTitle(state.selectedFixedCategory.displayName)
                 .searchable(text: $state.searchText, prompt: "搜索频道")
-        case .vod:
-            VodHubView(store: vodStore)
-        case .my:
-            BuluskyMyView(state: state)
-                .navigationTitle("我的")
+        case .library:
+            NavigationStack {
+                BuluskyLibraryView(state: state, formFactor: .desktop)
+            }
+        case .favorites:
+            NavigationStack {
+                BuluskyFavoritesView(state: state, formFactor: .desktop)
+            }
+        case .search:
+            NavigationStack {
+                BuluskySearchView(state: state, formFactor: .desktop)
+            }
         case .settings:
-            BuluskySettingsView(state: state)
+            NavigationStack {
+                BuluskySettingsView(state: state, formFactor: .desktop)
+            }
         }
     }
 
@@ -177,7 +190,6 @@ struct IPadWorkspaceView: View {
         TabView(selection: $section) {
             NavigationStack {
                 VStack(spacing: 0) {
-                    BuluskyFloatingTopBar(title: "直播")
                     BuluskyPlayerSurface(state: state)
                         .frame(height: 220)
                         .background(Color.black)
@@ -190,19 +202,29 @@ struct IPadWorkspaceView: View {
             .tabItem { Label("直播", systemImage: "play.tv.fill") }
             .tag(IPadSection.live)
 
-            NavigationStack { VodHubView(store: vodStore) }
-                .tabItem { Label("点播", systemImage: "film.stack.fill") }
-                .tag(IPadSection.vod)
+            NavigationStack {
+                BuluskyLibraryView(state: state, formFactor: .desktop)
+            }
+            .tabItem { Label("影视库", systemImage: "film.stack.fill") }
+            .tag(IPadSection.library)
 
             NavigationStack {
-                BuluskyMyView(state: state).navigationTitle("我的")
+                BuluskyFavoritesView(state: state, formFactor: .desktop)
             }
-            .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
-            .tag(IPadSection.my)
+            .tabItem { Label("收藏", systemImage: "star.fill") }
+            .tag(IPadSection.favorites)
 
-            NavigationStack { BuluskySettingsView(state: state) }
-                .tabItem { Label("设置", systemImage: "gearshape.fill") }
-                .tag(IPadSection.settings)
+            NavigationStack {
+                BuluskySearchView(state: state, formFactor: .desktop)
+            }
+            .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+            .tag(IPadSection.search)
+
+            NavigationStack {
+                BuluskySettingsView(state: state, formFactor: .desktop)
+            }
+            .tabItem { Label("设置", systemImage: "gearshape.fill") }
+            .tag(IPadSection.settings)
         }
     }
 }
