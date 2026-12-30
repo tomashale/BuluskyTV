@@ -75,7 +75,6 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.nativeKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
@@ -504,6 +503,7 @@ fun TvTextInputField(
             .padding(horizontal = 14.dp, vertical = 9.dp)
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val fieldMaxWidth = maxWidth
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -521,7 +521,7 @@ fun TvTextInputField(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (maxWidth > 230.dp) {
+                if (fieldMaxWidth > 230.dp) {
                     Spacer(Modifier.width(10.dp))
                     Box(
                         Modifier

@@ -903,7 +903,7 @@ object TvLibraryCache {
         }.getOrNull() ?: sp.getString(KEY, null)
             ?: return@withContext emptyList()
         val json = TvCrypto.decryptOrNull(enc) ?: return@withContext emptyList()
-        return runCatching {
+        runCatching {
             val arr = JSONArray(json)
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null

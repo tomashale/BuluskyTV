@@ -816,8 +816,8 @@ private fun TvLiveExperienceScreen(
     }
     // 状态文案脱敏：地址/令牌/账号参数永不进 Toast/状态行/AI 提示词/诊断页。
     fun sanitizeNotice(raw: String): String = raw
-        .replace(Regex("https?://\S+"), "[地址已隐藏]")
-        .replace(Regex("(?i)(token|password|passwd|username|api[_-]?key)=[^&\s]+"), "$1=[已隐藏]")
+        .replace(Regex("https?://\\S+"), "[地址已隐藏]")
+        .replace(Regex("(?i)(token|password|passwd|username|api[_-]?key)=[^&\\s]+"), "$1=[已隐藏]")
         .take(160)
 
     fun deadRouteMap(): MutableMap<String, LongArray> {
@@ -1213,7 +1213,7 @@ private fun TvLiveExperienceScreen(
             val min = digits.substring(10, 12).toInt()
             val sec = if (digits.length >= 14) digits.substring(12, 14).toInt() else 0
             // XMLTV 时区偏移（如 +0800）必须解析，跨时区节目不错位；无偏移按本地。
-            val offsetMatch = Regex("([+-])(\d{2})(\d{2})")
+            val offsetMatch = Regex("([+-])(\\d{2})(\\d{2})")
                 .find(raw.substring(digits.length))
             val zone = if (offsetMatch != null) {
                 val sign = if (offsetMatch.groupValues[1] == "-") -1 else 1
@@ -6128,7 +6128,7 @@ private fun TvLiveExperienceScreen(
                                     item.region.contains(query, true) ||
                                     item.year.contains(query, true))
                         }
-                        val filmResults = when (searchSort) {
+                        when (searchSort) {
                             "影片评分" -> filmMatched.sortedWith(
                                 compareByDescending<TvMediaItem> {
                                     it.rating.toDoubleOrNull()
