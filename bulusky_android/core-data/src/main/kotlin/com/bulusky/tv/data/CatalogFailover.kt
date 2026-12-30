@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 
 /**
  * 订阅文本拉取（GitHub 镜像容错）与合并频道多线路聚合。
@@ -36,12 +37,24 @@ object GithubMirrorFetcher {
         return result
     }
 
+    /** 拉取结果：正文 + 实际命中的候选 + 重定向后的最终地址（相对地址解析用）。 */
+    data class FetchResult(val body: String, val candidate: String, val finalUrl: String)
+
     fun fetchTextWithMirrors(
         url: String,
         mirrorPrefixes: List<String> = emptyList(),
         connectTimeoutMs: Int = 10_000,
         readTimeoutMs: Int = 15_000
-    ): Pair<String, String> {
+    ): Pair<String, String> =
+        fetchTextDetailed(url, mirrorPrefixes, connectTimeoutMs, readTimeoutMs)
+            .let { it.body to it.candidate }
+
+    fun fetchTextDetailed(
+        url: String,
+        mirrorPrefixes: List<String> = emptyList(),
+        connectTimeoutMs: Int = 10_000,
+        readTimeoutMs: Int = 15_000
+    ): FetchResult {
         if (!PlaybackUrlSafety.isHttpUrl(url)) {
             throw IllegalArgumentException("订阅地址不合法，已拒绝拉取")
         }
@@ -49,23 +62,54 @@ object GithubMirrorFetcher {
         for ((index, candidate) in buildCandidateUrls(url, mirrorPrefixes).withIndex()) {
             runCatching {
                 fetchTextFollowingRedirects(candidate, connectTimeoutMs, readTimeoutMs)
-            }.onSuccess { body ->
-                return body to candidate
+            }.onSuccess { (body, finalUrl) ->
+                return FetchResult(body, candidate, finalUrl)
             }.onFailure { err ->
-                // 只记录候选序号与失败类型，不回显地址（镜像候选内嵌原订阅地址）。
-                errors.add("候选${index + 1}: ${err.message ?: err.javaClass.simpleName}")
+                // 只记录候选序号与失败分类，不回显地址（镜像候选内嵌原订阅地址）。
+                errors.add(
+                    if (index == 0) classifyFetchError(err)
+                    else "镜像${index}: ${classifyFetchError(err)}"
+                )
             }
         }
-        throw IllegalStateException("订阅拉取失败（${errors.joinToString("；")}），已保留原频道列表")
+        throw IllegalStateException(
+            "订阅拉取失败：${errors.joinToString("；")}，已保留原频道列表"
+        )
     }
+
+    /** 失败分类文案：只含状态码/类型，不含地址与异常原文里的主机信息。 */
+    private fun classifyFetchError(err: Throwable): String {
+        val msg = err.message.orEmpty()
+        val httpCode = Regex("HTTP (\\d{3})").find(msg)?.groupValues?.get(1)
+        return when {
+            httpCode == "401" || httpCode == "403" ->
+                "服务器拒绝访问（HTTP $httpCode，可能需要特定播放器标识或地址已失效）"
+            httpCode == "404" -> "订阅地址不存在（HTTP 404）"
+            httpCode != null -> "服务器返回 HTTP $httpCode"
+            err is java.net.SocketTimeoutException -> "连接超时"
+            err is java.net.UnknownHostException -> "无法解析服务器地址"
+            err is javax.net.ssl.SSLException -> "HTTPS 证书校验失败"
+            err is java.net.ConnectException -> "无法连接服务器"
+            msg.isNotBlank() && !msg.contains("://") -> msg.take(80)
+            else -> "网络请求失败（${err.javaClass.simpleName}）"
+        }
+    }
+
+    // 部分 IPTV 面板按 UA 拦截：默认标识被拒（401/403）时换通用播放器标识重试一次。
+    private val userAgents = listOf(
+        "BuluskyTV/1.0 (Android)",
+        "Mozilla/5.0 (Linux; Android 10; TV) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+    )
 
     private fun fetchTextFollowingRedirects(
         startUrl: String,
         connectTimeoutMs: Int,
         readTimeoutMs: Int
-    ): String {
-        var current = startUrl
+    ): Pair<String, String> {
+        var current = encodeUnsafeUrlChars(startUrl)
         var redirects = 0
+        var uaIndex = 0
         while (true) {
             if (!PlaybackUrlSafety.isHttpUrl(current)) {
                 throw IllegalStateException("重定向目标不合法，已中止")
@@ -74,8 +118,9 @@ object GithubMirrorFetcher {
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "BuluskyTV/1.0 (Android)")
-                setRequestProperty("Accept-Encoding", "gzip")
+                setRequestProperty("User-Agent", userAgents[uaIndex])
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "gzip, deflate")
             }
             try {
                 val code = conn.responseCode
@@ -84,14 +129,25 @@ object GithubMirrorFetcher {
                     if (location.isEmpty() || redirects >= MAX_REDIRECTS) {
                         throw IllegalStateException("重定向次数过多或目标缺失")
                     }
-                    current = URL(URL(current), location).toString()
+                    current = encodeUnsafeUrlChars(
+                        URL(URL(current), location.replace(" ", "%20")).toString()
+                    )
                     redirects++
+                    continue
+                }
+                if ((code == 401 || code == 403) && uaIndex < userAgents.lastIndex) {
+                    uaIndex++
                     continue
                 }
                 if (code !in 200..299) throw IllegalStateException("HTTP $code")
                 val declaredLength = conn.contentLengthLong
-                val isGzip = conn.contentEncoding?.contains("gzip", true) == true
-                val rawStream = if (isGzip) GZIPInputStream(conn.inputStream) else conn.inputStream
+                val encoding = conn.contentEncoding.orEmpty().lowercase()
+                val isGzip = encoding.contains("gzip")
+                val rawStream = when {
+                    isGzip -> GZIPInputStream(conn.inputStream)
+                    encoding.contains("deflate") -> InflaterInputStream(conn.inputStream)
+                    else -> conn.inputStream
+                }
                 val bytes = rawStream.use { input ->
                     val out = ByteArrayOutputStream()
                     val buffer = ByteArray(16 * 1024)
@@ -108,17 +164,58 @@ object GithubMirrorFetcher {
                 if (declaredLength > 0 && !isGzip && bytes.size.toLong() < declaredLength) {
                     throw IllegalStateException("订阅下载不完整，已保留原频道列表")
                 }
-                val charset = conn.contentType
-                    ?.substringAfter("charset=", "")
-                    ?.trim()?.trim('"')
-                    ?.takeIf { it.isNotEmpty() }
-                    ?.let { runCatching { charset(it) }.getOrNull() }
-                    ?: Charsets.UTF_8
-                return String(bytes, charset)
+                return decodeBodyText(bytes, conn.contentType) to current
             } finally {
                 conn.disconnect()
             }
         }
+    }
+    /** 地址内空格/中文等未编码字符百分号编码（已有 %XX 与查询结构保留）。 */
+    private fun encodeUnsafeUrlChars(url: String): String {
+        if (url.none { it.code > 0x7F || it == ' ' || it in "<>\"{ }|^`" }) return url
+        val out = StringBuilder(url.length)
+        for (ch in url) {
+            if (ch.code > 0x7F || ch == ' ' || ch in "<>\"{ }|^`") {
+                for (b in ch.toString().toByteArray(Charsets.UTF_8)) {
+                    out.append('%').append("%02X".format(b.toInt() and 0xFF))
+                }
+            } else {
+                out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+
+    /**
+     * 正文解码：Content-Type charset 优先；无声明时按 BOM（UTF-8/16）与
+     * UTF-8 合法性嗅探，未声明的 GBK 中文 TXT 回退 GB18030，避免整表乱码
+     * 后频道名/分组全错（地址为 ASCII 时至少频道能出）。
+     */
+    private fun decodeBodyText(bytes: ByteArray, contentType: String?): String {
+        if (bytes.size >= 2 &&
+            ((bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+                (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()))
+        ) {
+            return String(bytes, Charsets.UTF_16).trimStart('\uFEFF')
+        }
+        val declared = contentType
+            ?.substringAfter("charset=", "")
+            ?.substringBefore(';')?.trim()?.trim('"')
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { charset(it) }.getOrNull() }
+        if (declared != null) return String(bytes, declared).trimStart('\uFEFF')
+        val utf8 = String(bytes, Charsets.UTF_8)
+        val replacementRatio = if (utf8.isEmpty()) 0.0
+        else utf8.count { it == '\uFFFD' }.toDouble() / utf8.length
+        if (replacementRatio > 0.01) {
+            val gb = runCatching {
+                String(bytes, charset("GB18030"))
+            }.getOrNull()
+            if (gb != null && gb.count { it == '\uFFFD' } < utf8.count { it == '\uFFFD' }) {
+                return gb.trimStart('\uFEFF')
+            }
+        }
+        return utf8.trimStart('\uFEFF')
     }
 }
 

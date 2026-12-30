@@ -38,23 +38,42 @@ object TxtLiveParser {
             }
             val norm = line.replace("，", ",")
             // 分组行：名称,#genre#（名称本身可含逗号，取最后一个 ,#genre# 前缀）
-            val genreIdx = norm.lowercase().lastIndexOf(",#genre#")
+            val genreIdx = norm.lowercase().lastIndexOf("#genre#")
             if (genreIdx >= 0 &&
-                norm.substring(genreIdx + 1).trim().equals("#genre#", ignoreCase = true)
+                norm.substring(genreIdx).trim().equals("#genre#", ignoreCase = true)
             ) {
-                currentGroup = norm.substring(0, genreIdx).trim().ifEmpty { "默认分组" }
+                currentGroup = norm.substring(0, genreIdx).trim()
+                    .trimEnd(',', ':', '：').trim().ifEmpty { "默认分组" }
                 continue
             }
             // 频道行：名称,地址[#地址...]。名称可含逗号，因此以「,协议://」
             // 的位置切分，而不是第一个逗号。
+            // 容错：逗号后可有空格（"名称, http://…" 很常见，旧逻辑只认
+            // ",http" 会整表 0 频道）；也容忍名称与地址空格分隔。
             var splitIdx = -1
+            var valueStart = -1
+            val lowerNorm = norm.lowercase()
             for (scheme in schemePrefixes) {
-                val idx = norm.lowercase().indexOf(",$scheme")
-                if (idx >= 0 && (splitIdx < 0 || idx < splitIdx)) splitIdx = idx
+                var searchFrom = 0
+                while (true) {
+                    val idx = lowerNorm.indexOf(scheme, searchFrom)
+                    if (idx < 0) break
+                    val before = norm.substring(0, idx).trimEnd()
+                    if (before.endsWith(",") || before.isEmpty() ||
+                        (idx > 0 && norm[idx - 1].isWhitespace())
+                    ) {
+                        if (splitIdx < 0 || idx < valueStart) {
+                            splitIdx = before.removeSuffix(",").length
+                            valueStart = idx
+                        }
+                        break
+                    }
+                    searchFrom = idx + scheme.length
+                }
             }
-            if (splitIdx < 0) continue
-            val name = norm.substring(0, splitIdx).trim()
-            val value = norm.substring(splitIdx + 1).trim()
+            if (valueStart < 0) continue
+            val name = norm.substring(0, splitIdx).trim().trimEnd(',')
+            val value = norm.substring(valueStart).trim()
             // 多线路以 # 分隔，但地址本身的片段（# 后不是协议头）不能切断。
             for (part in splitMultiUrls(value)) {
                 val url = part.trim()

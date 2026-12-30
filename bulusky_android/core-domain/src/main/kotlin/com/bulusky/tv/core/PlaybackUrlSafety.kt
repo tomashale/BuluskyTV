@@ -183,4 +183,43 @@ object PlaybackUrlSafety {
         name.isNotBlank() && name.all {
             it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_'
         }
+
+    /**
+     * 凭据型请求头（小写名）：重定向跨 origin 时逐跳剥离，绝不带到其他
+     * 主机/端口/scheme。Range/User-Agent/Referer 不在此列，播放请求保留。
+     */
+    val sensitiveHeaderNames: Set<String> = setOf(
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-emby-authorization",
+        "x-emby-token",
+        "x-mediabrowser-token",
+        "x-auth",
+        "x-token"
+    )
+
+    fun isSensitiveHeader(name: String): Boolean =
+        name.lowercase() in sensitiveHeaderNames
+
+    /** 有效端口：显式端口优先，否则按 scheme 默认（https 443 / http 80）。 */
+    fun effectivePort(scheme: String, port: Int): Int =
+        if (port > 0) port else if (scheme.equals("https", true)) 443 else 80
+
+    /**
+     * origin 全等校验：scheme + host（不分大小写）+ 有效端口三者全一致
+     * 才算同源；任一不同（含 https→http 降级、同主机不同端口）都不是。
+     * 任一地址解析不出主机时返回 false（宁可剥离凭据，不可误放行）。
+     */
+    fun isSameOrigin(first: String, second: String): Boolean {
+        val a = parseUriForValidation(first.trim()) ?: return false
+        val b = parseUriForValidation(second.trim()) ?: return false
+        val hostA = a.host?.removeSurrounding("[", "]") ?: return false
+        val hostB = b.host?.removeSurrounding("[", "]") ?: return false
+        val schemeA = a.scheme.orEmpty().lowercase()
+        val schemeB = b.scheme.orEmpty().lowercase()
+        return schemeA == schemeB &&
+            hostA.equals(hostB, ignoreCase = true) &&
+            effectivePort(schemeA, a.port) == effectivePort(schemeB, b.port)
+    }
 }

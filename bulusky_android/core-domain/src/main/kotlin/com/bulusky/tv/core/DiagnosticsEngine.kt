@@ -98,9 +98,13 @@ data class M3uParseOutcome(
 )
 
 object M3uSubscriptionParser {
-    private val attrRegex = Regex("""([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"""")
+    private val attrRegex = Regex("""([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))""")
 
-    fun parse(content: String, subscriptionId: String): Pair<List<Channel>, ImportReport> {
+    fun parse(
+        content: String,
+        subscriptionId: String,
+        baseUrl: String? = null
+    ): Pair<List<Channel>, ImportReport> {
         val cleaned = content.trimStart('\uFEFF')
         val lowerHead = cleaned.take(2048).lowercase()
         if (lowerHead.contains("#ext-x-stream-inf") || lowerHead.contains("#ext-x-targetduration")) {
@@ -124,6 +128,7 @@ object M3uSubscriptionParser {
         var pendingName = ""
         val pendingHeaders = mutableMapOf<String, String>()
         var pendingLine = 0
+        var pendingGroup: String? = null
         var dangling = 0
         var total = 0
         var skipped = 0
@@ -143,19 +148,22 @@ object M3uSubscriptionParser {
                             if (PlaybackUrlSafety.isHttpUrl(candidate)) epgUrl = candidate
                         }
                 }
-                line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                line.startsWith("#EXTINF", ignoreCase = true) &&
+                    (line.length == 7 || line[7] in ": \t-0123456789.,") -> {
                     if (pendingAttrs != null) {
                         // 上一条 EXTINF 没有等到 URL 行就被下一条覆盖：条目残缺。
                         dangling++
                         issues.add(ImportIssue(pendingLine, "频道条目缺少播放地址"))
                     }
                     total++
-                    val body = line.substringAfter(':').trim()
+                    val body = line.substring(7).trimStart(':', ' ', '\t').trim()
                     val splitIdx = findSplitComma(body)
                     val meta = if (splitIdx >= 0) body.substring(0, splitIdx) else body
                     pendingName = if (splitIdx >= 0) body.substring(splitIdx + 1).trim() else ""
-                    pendingAttrs = attrRegex.findAll(meta).associate {
-                        it.groupValues[1].lowercase() to it.groupValues[2].trim()
+                    pendingAttrs = attrRegex.findAll(meta).associate { m ->
+                        m.groupValues[1].lowercase() to
+                            m.groupValues.drop(2).firstOrNull { it.isNotEmpty() }
+                                .orEmpty().trim()
                     }
                     pendingHeaders.clear()
                     // 部分订阅把请求头写在 EXTINF 属性里，同样要透传到播放请求。
@@ -165,6 +173,9 @@ object M3uSubscriptionParser {
                         attrs["http-referer"]?.let { putHeader(pendingHeaders, "Referer", it) }
                     }
                     pendingLine = lineNo
+                }
+                line.startsWith("#EXTGRP:", ignoreCase = true) -> {
+                    pendingGroup = line.substringAfter(':').trim().ifEmpty { null }
                 }
                 line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
                     val kv = line.substringAfter(":").split("=", limit = 2)
@@ -196,7 +207,17 @@ object M3uSubscriptionParser {
                 line.startsWith("#") -> Unit
                 else -> {
                     val parts = line.split("|", limit = 2)
-                    val urlRaw = parts[0].trim()
+                    var urlRaw = parts[0].trim()
+                    // 相对地址（部分面板 M3U 用相对路径）按订阅地址解析；
+                    // 地址内未编码空格/中文先百分号编码再校验，不整条误杀。
+                    if (!urlRaw.contains("://") && !baseUrl.isNullOrBlank()) {
+                        urlRaw = runCatching {
+                            java.net.URI(baseUrl).resolve(
+                                urlRaw.replace(" ", "%20")
+                            ).toASCIIString()
+                        }.getOrDefault(urlRaw)
+                    }
+                    urlRaw = encodeUnsafeUrlChars(urlRaw)
                     // URL 注入拒绝（第十四节第 6 项）：控制字符、file:// 等非播放
                     // scheme、无主机名一律跳过该条目；问题记录不回显原始地址，
                     // 避免订阅令牌进日志/界面。
@@ -210,6 +231,7 @@ object M3uSubscriptionParser {
                             )
                         )
                         pendingAttrs = null
+                        pendingGroup = null
                         pendingHeaders.clear()
                         return@forEachIndexed
                     }
@@ -224,7 +246,7 @@ object M3uSubscriptionParser {
                     val attrs = pendingAttrs.orEmpty()
                     val name = pendingName.ifBlank { attrs["tvg-name"].orEmpty().ifBlank { "Channel $total" } }
                     val tvgId = attrs["tvg-id"]
-                    val rawGroup = attrs["group-title"]
+                    val rawGroup = attrs["group-title"]?.ifBlank { null } ?: pendingGroup
                     val category = ChannelClassifier.classify(name, rawGroup)
                     val key = sha1Short((tvgId ?: name).lowercase())
                     if (!seenKeys.add(key)) duplicates++
@@ -256,6 +278,7 @@ object M3uSubscriptionParser {
                     )
                     categoryCounts[category] = (categoryCounts[category] ?: 0) + 1
                     pendingAttrs = null
+                    pendingGroup = null
                     pendingHeaders.clear()
                 }
             }
@@ -286,7 +309,11 @@ object M3uSubscriptionParser {
      * 截断（尾部 EXTINF 无 URL）整次判失败，[M3uParseOutcome.channels]
      * 在失败时为空，调用方保留旧频道表与用户修改。
      */
-    fun parseAtomic(content: String, subscriptionId: String): M3uParseOutcome {
+    fun parseAtomic(
+        content: String,
+        subscriptionId: String,
+        baseUrl: String? = null
+    ): M3uParseOutcome {
         if (content.isBlank()) {
             return M3uParseOutcome(
                 false, emptyList(),
@@ -294,14 +321,21 @@ object M3uSubscriptionParser {
                 "订阅内容为空，已保留原频道列表"
             )
         }
-        val (channels, report) = parse(content, subscriptionId)
+        val (channels, report) = parse(content, subscriptionId, baseUrl)
         val error = when {
             report.detectedFormat.startsWith("hls_") ->
                 "该地址是 HLS 播放清单，不是频道订阅列表，已保留原频道列表"
-            report.truncated ->
+            // 个别残缺条目（EXTINF 无地址）只跳过该条，不整表拒绝：
+            // 常见订阅尾部/中间有一两条残缺就把整源判死是「添加了没节目」
+            // 的主因之一。只有残缺占比高（真截断/半截下载）才整次失败。
+            report.truncated && channels.isNotEmpty() &&
+                report.danglingEntries > maxOf(4, channels.size / 4) ->
                 "订阅下载不完整（内容被截断），已保留原频道列表"
+            channels.isEmpty() && report.totalEntries > 0 ->
+                "订阅里有 ${report.totalEntries} 条条目但地址均不可用" +
+                    "（已跳过 ${report.skippedInvalid} 条），已保留原频道列表"
             channels.isEmpty() ->
-                "未解析到可用频道，已保留原频道列表"
+                "未解析到可用频道（内容不是 M3U/TXT 频道列表），已保留原频道列表"
             else -> ""
         }
         return if (error.isEmpty()) {
@@ -388,6 +422,22 @@ object M3uSubscriptionParser {
      * 频道名本身可含逗号（如「新闻, 天气」），取最后一个逗号会把名称前半
      * 截进属性区、名称错位；属性值里的逗号在引号内，不误判。
      */
+    /** 地址内空格/非 ASCII 等未编码字符百分号编码（已有 %XX 保留）。 */
+    private fun encodeUnsafeUrlChars(url: String): String {
+        if (url.none { it.code > 0x7F || it == ' ' || it in "<>\"{ }|^`" }) return url
+        val out = StringBuilder(url.length)
+        for (ch in url) {
+            if (ch.code > 0x7F || ch == ' ' || ch in "<>\"{ }|^`") {
+                for (b in ch.toString().toByteArray(Charsets.UTF_8)) {
+                    out.append('%').append("%02X".format(b.toInt() and 0xFF))
+                }
+            } else {
+                out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+
     private fun findSplitComma(body: String): Int {
         var inQuotes = false
         for (i in body.indices) {

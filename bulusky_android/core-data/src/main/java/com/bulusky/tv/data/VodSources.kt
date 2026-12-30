@@ -102,28 +102,23 @@ object M3uEpisodeAggregator {
     }
 }
 
-data class SmbConfig(val name: String = "我的 SMB", val host: String = "", val share: String = "", val path: String = "", val username: String = "", val password: String = "") {
-    /**
-     * SMB URL（凭据百分号编码后进 userinfo；该 URL 内含密码，
-     * 禁止写日志、禁止以明文文字展示）。主机含控制字符/斜杠时返回空串。
-     */
-    fun buildSmbUrl(): String {
-        val cleanHost = host.trim()
-        if (cleanHost.isEmpty() || PlaybackUrlSafety.hasControlCharacters(cleanHost) ||
-            cleanHost.contains('/') || cleanHost.contains('@')
-        ) {
-            return ""
-        }
-        fun encSeg(v: String) = URLEncoder.encode(v, "UTF-8").replace("+", "%20")
-        val auth = if (username.isNotBlank()) "${encSeg(username)}:${encSeg(password)}@" else ""
-        val cleanShare = share.trim('/').split('/').filter { it.isNotEmpty() }
-            .joinToString("/") { encSeg(it) }
-        val cleanPath = path.trim('/').split('/').filter { it.isNotEmpty() && it != ".." }
-            .joinToString("/") { encSeg(it) }
-        return if (cleanPath.isEmpty()) "smb://$auth$cleanHost/$cleanShare"
-        else "smb://$auth$cleanHost/$cleanShare/$cleanPath"
-    }
-
+/**
+ * SMB 挂载配置（数据层诚实化）：当前只有协议探测，文件读取未接通
+ * （SMBJ 等依赖待决策，不在此引入）。凭据绝不拼进 URL——旧
+ * buildSmbUrl 把账号密码编码进 userinfo 且无调用方，已删除；
+ * 将来接通会话时凭据只进 SMB 会话认证，不进地址/日志。
+ * [domain] 为 Windows 域/工作组（NTLM 认证用），默认空兼容旧数据。
+ */
+data class SmbConfig(
+    val name: String = "我的 SMB",
+    val host: String = "",
+    val share: String = "",
+    val path: String = "",
+    val username: String = "",
+    val password: String = "",
+    val domain: String = ""
+) {
     override fun toString(): String =
-        "SmbConfig(name=$name, host=$host, share=$share, path=$path, username=$username, password=***)"
+        "SmbConfig(name=$name, host=$host, share=$share, path=$path, " +
+            "username=$username, password=***, domain=$domain)"
 }

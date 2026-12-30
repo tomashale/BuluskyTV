@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -42,6 +43,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -141,7 +143,11 @@ internal fun TvPreviewPlayer(
     headers: Map<String, String>,
     resumeMs: Long,
     active: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // 与正式播放同口径：绿联自签 verifyCert=false、WebDAV Digest 凭据。
+    verifyCert: Boolean = true,
+    digestUsername: String = "",
+    digestPassword: String = ""
 ) {
     val context = LocalContext.current
     val player = remember(context) {
@@ -170,18 +176,35 @@ internal fun TvPreviewPlayer(
             player.release()
         }
     }
-    LaunchedEffect(playUrl, headers, active) {
+    // 键含全部凭据字段（headers/verifyCert/digestUsername/digestPassword）：
+    // 只改密码也要重建数据源，否则预览仍用旧凭据。
+    LaunchedEffect(
+        playUrl, headers, active, verifyCert, digestUsername, digestPassword
+    ) {
         if (!active || playUrl.isBlank()) {
             player.pause()
             return@LaunchedEffect
         }
         windowStartMs = -1L
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("BuluskyTV-AndroidTV/1.0")
-            .apply {
-                if (headers.isNotEmpty()) setDefaultRequestProperties(headers)
+        // http(s) 走自带数据源（证书开关 + Digest 应答 + 跨 origin 剥头）；
+        // content:// 本地 SAF 走默认数据源。
+        val dataSourceFactory = if (
+            playUrl.startsWith("http://", true) ||
+            playUrl.startsWith("https://", true)
+        ) {
+            androidx.media3.datasource.DataSource.Factory {
+                TvPreviewHttpDataSource(
+                    verifyCert = verifyCert,
+                    digestUsername = digestUsername,
+                    digestPassword = digestPassword,
+                    defaultHeaders = headers
+                )
             }
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        } else {
+            DefaultDataSource.Factory(
+                context, DefaultHttpDataSource.Factory()
+            )
+        }
         val source = DefaultMediaSourceFactory(dataSourceFactory)
             .createMediaSource(MediaItem.fromUri(playUrl))
         player.stop()
@@ -272,6 +295,10 @@ fun TvMediaLibraryScreen(
     val webDavDirCache = TvWebDavSharedCache.cache
     var showMountManager by remember { mutableStateOf(initialShowMountManager) }
     var editingMount by remember { mutableStateOf<TvMount?>(null) }
+    var diagnosticMount by remember { mutableStateOf<TvMount?>(null) }
+    // 本地挂载重新选择目录的目标（null=新增）；改名目标同理。
+    var localReselectTarget by remember { mutableStateOf<TvMount?>(null) }
+    var localRenameTarget by remember { mutableStateOf<TvMount?>(null) }
     var episodeItem by remember { mutableStateOf<TvMediaItem?>(null) }
     var detailItem by remember { mutableStateOf<TvMediaItem?>(null) }
     var menuItem by remember { mutableStateOf<TvMediaItem?>(null) }
@@ -286,6 +313,8 @@ fun TvMediaLibraryScreen(
     fun handleLibraryBack() {
         when {
             menuItem != null -> menuItem = null
+            diagnosticMount != null -> diagnosticMount = null
+            localRenameTarget != null -> localRenameTarget = null
             editingMount != null -> editingMount = null
             episodeItem != null -> episodeItem = null
             detailItem != null -> detailItem = null
@@ -294,7 +323,8 @@ fun TvMediaLibraryScreen(
         }
     }
     val overlayOpen = menuItem != null || editingMount != null || episodeItem != null ||
-        detailItem != null || showMountManager
+        detailItem != null || showMountManager || diagnosticMount != null ||
+        localRenameTarget != null
     LaunchedEffect(overlayOpen) {
         if (overlayOpen) {
             overlayWasOpen = true
@@ -312,8 +342,10 @@ fun TvMediaLibraryScreen(
     LaunchedEffect(backRequestTick) {
         if (backRequestTick > initialBackTick) handleLibraryBack()
     }
+    var initialCacheLoaded by remember { mutableStateOf(false) }
     LaunchedEffect(items) {
-        if (items.isNotEmpty()) onItemsChanged(items)
+        // 初始缓存加载后空墙也同步主屏（停用/删除撤墙不残留主屏）。
+        if (items.isNotEmpty() || initialCacheLoaded) onItemsChanged(items)
         // 在线刮削：缓存先补空字段上墙（不覆盖 NFO/服务端数据），
         // 缺海报/简介后台限速入队，边刮边更新；受保护内容引擎内过滤。
         if (items.isNotEmpty()) {
@@ -384,44 +416,62 @@ fun TvMediaLibraryScreen(
             statusText = if (targets.isEmpty()) {
                 "尚未挂载影视库，可扫码添加或手动添加"
             } else "挂载已停用，可在挂载管理中启用"
-            if (onlyMountId == null && targets.isEmpty()) items = emptyList()
+            if (onlyMountId == null) {
+                // 全部停用/删除即撤墙，不留旧墙冒充。
+                items = emptyList()
+            }
             return
         }
-        scanJob?.cancel()
+        // 全局单扫描锁：与主屏扫描互斥，防并发快照互相覆盖。
+        val gateToken = TvMountScanGate.tryAcquire()
+        if (gateToken == null) {
+            statusText = "正在扫描挂载，请稍候"
+            return
+        }
         scanJob = scope.launch {
-            val currentScanJob = coroutineContext[Job]
             isScanning = true
-            val byMount = items.groupBy { mountIdOf(it) }.toMutableMap()
-            var currentMounts = targets
+            // 全量扫描只保留启用挂载的旧墙（停用/已删撤墙）；
+            // 单挂载重扫保留其他挂载墙面。
+            val enabledIds = enabled.map { it.id }.toSet()
+            val byMount = items.groupBy { mountIdOf(it) }
+                .filterKeys { onlyMountId != null || it in enabledIds }
+                .toMutableMap()
+            val oldWall = byMount.mapValues { it.value.toList() }
             val errors = mutableListOf<String>()
             val partialWarnings = mutableListOf<String>()
+            var anyFailedOrPartial = false
             var lastPublishMs = 0L
             fun publish() {
-                // 几万部时 flatten+distinct+sort 是 O(n log n)，只在节流/收尾时做。
+                if (!TvMountScanGate.isCurrent(gateToken)) return
                 items = byMount.values.flatten()
                     .distinctBy { it.id }
                     .sortedByDescending { it.updatedAt }
                 lastPublishMs = System.currentTimeMillis()
             }
-            /** 增量批次上墙节流：最多每 500ms 全量发布一次，避免 O(n²)。 */
             fun publishThrottled() {
                 if (System.currentTimeMillis() - lastPublishMs >= 500L) publish()
             }
+            // recordScan 只合并 lastScan 到最新落盘列表，防旧快照覆盖并发改动。
             fun recordScan(mount: TvMount, ok: Boolean, message: String) {
-                val clean = tvSanitizeStatus(mount, message)
-                currentMounts = currentMounts.map {
-                    if (it.id == mount.id) {
-                        it.copy(
-                            lastScanMs = System.currentTimeMillis(),
-                            lastScanStatus = clean
-                        )
-                    } else it
+                val merged = tvRecordMountScan(context, mount.id, message, mount)
+                if (merged != null) {
+                    mounts = merged
+                } else {
+                    statusText = tvSanitizeStatus(
+                        null,
+                        TvMountStore.lastSaveError ?: "挂载记录保存失败，旧记录已保留"
+                    )
                 }
-                persistMounts(currentMounts)
-                if (!ok) errors.add("${mount.displayName()}：$clean")
+                if (!ok) {
+                    errors.add(
+                        "${mount.displayName()}：" +
+                            tvSanitizeStatus(mount, message)
+                    )
+                }
             }
             try {
                 for (mount in enabled) {
+                    if (!TvMountScanGate.isCurrent(gateToken)) break
                     statusText = "${mount.displayName()}：正在扫描，已显示 ${items.size} 部"
                     when (mount.type) {
                         TvMountType.WEBDAV -> {
@@ -442,15 +492,14 @@ fun TvMediaLibraryScreen(
                                 maxDepth = 10,
                                 concurrency = 6,
                                 maxDirs = 100_000,
-                                cache = webDavDirCache
+                                cache = webDavDirCache,
+                                context = context
                             ) { batch, progress ->
-                                // 批次回调在 IO 线程：只累积不拷贝全量快照；
-                                // 切主线程后按 500ms 节流上墙+进度（几万部防 O(n²)）。
                                 synchronized(batchItems) {
                                     batchItems.addAll(mapWebDavItems(batch))
                                 }
                                 scope.launch {
-                                    if (currentScanJob?.isActive != true) {
+                                    if (!TvMountScanGate.isCurrent(gateToken)) {
                                         return@launch
                                     }
                                     if (System.currentTimeMillis() -
@@ -470,15 +519,25 @@ fun TvMediaLibraryScreen(
                                 }
                             }
                             val mapped = mapWebDavItems(result.items)
-                            // 整轮失败且无结果时保留旧墙面，不清空已扫影片。
-                            if (mapped.isNotEmpty() ||
-                                !result.diagnostic.isError
-                            ) {
-                                byMount[mount.id] = mapped
-                                publish()
+                            // 结构化状态：FAILED 保留旧墙不报成功；
+                            // PARTIAL 上墙标注不完整；SUCCESS 整表替换（含真空清墙）。
+                            when (result.status) {
+                                TvWebDavScanStatus.FAILED -> {
+                                    anyFailedOrPartial = true
+                                    byMount[mount.id] =
+                                        oldWall[mount.id].orEmpty()
+                                    publish()
+                                }
+                                TvWebDavScanStatus.PARTIAL -> {
+                                    anyFailedOrPartial = true
+                                    byMount[mount.id] = mapped
+                                    publish()
+                                }
+                                TvWebDavScanStatus.SUCCESS -> {
+                                    byMount[mount.id] = mapped
+                                    publish()
+                                }
                             }
-                            // 探测路径回填：同步改 serverUrl=origin（照表单
-                            // withResolvedPath），不只改 path，避免基础路径重复拼。
                             var effectiveMount = mount
                             if (result.resolvedPath.isNotBlank() &&
                                 result.resolvedPath.trimEnd('/') !=
@@ -494,12 +553,23 @@ fun TvMediaLibraryScreen(
                                     password = mount.password
                                         .ifEmpty { resolved.password }
                                 )
-                                currentMounts = currentMounts.map {
-                                    if (it.id == mount.id) effectiveMount else it
+                                // 探测路径合并到最新落盘列表，不整表覆盖。
+                                val latest = TvMountStore.load(context)
+                                val next = latest.map {
+                                    if (it.id == mount.id) {
+                                        it.copy(
+                                            serverUrl = effectiveMount.serverUrl,
+                                            path = effectiveMount.path,
+                                            username = effectiveMount.username,
+                                            password = effectiveMount.password
+                                        )
+                                    } else it
+                                }
+                                if (TvMountStore.save(context, next)) {
+                                    mounts = next
                                 }
                             }
                             val diagnostic = result.diagnostic
-                            // 截断/部分失败上屏：不报完整计数。
                             val partialNotes = mutableListOf<String>()
                             if (result.truncatedByLimit) {
                                 partialNotes.add("已达扫描上限，结果可能不完整")
@@ -514,7 +584,17 @@ fun TvMediaLibraryScreen(
                                     "${result.xmlErrorCount} 个目录数据无法解析"
                                 )
                             }
-                            if (partialNotes.isNotEmpty() && !diagnostic.isError) {
+                            result.firstFailure?.takeIf {
+                                partialNotes.isNotEmpty()
+                            }?.let { partialNotes.add(it.message) }
+                            if (result.status == TvWebDavScanStatus.PARTIAL &&
+                                partialNotes.isEmpty()
+                            ) {
+                                partialNotes.add("结果可能不完整")
+                            }
+                            if (partialNotes.isNotEmpty() &&
+                                result.status != TvWebDavScanStatus.FAILED
+                            ) {
                                 partialWarnings.add(
                                     "${mount.displayName()}：" +
                                         partialNotes.joinToString("；")
@@ -522,13 +602,17 @@ fun TvMediaLibraryScreen(
                             }
                             recordScan(
                                 effectiveMount,
-                                !diagnostic.isError || mapped.isNotEmpty(),
-                                when {
-                                    diagnostic.isError -> diagnostic.message
-                                    partialNotes.isNotEmpty() ->
+                                result.status != TvWebDavScanStatus.FAILED,
+                                when (result.status) {
+                                    TvWebDavScanStatus.FAILED ->
+                                        diagnostic.message.ifBlank {
+                                            "扫描失败，已保留上次结果"
+                                        }
+                                    TvWebDavScanStatus.PARTIAL ->
                                         "已扫描 ${mapped.size} 部（" +
                                             partialNotes.joinToString("；") + "）"
-                                    else -> "已扫描 ${mapped.size} 部"
+                                    TvWebDavScanStatus.SUCCESS ->
+                                        "已扫描 ${mapped.size} 部"
                                 }
                             )
                         }
@@ -536,55 +620,134 @@ fun TvMediaLibraryScreen(
                         TvMountType.FEINIU, TvMountType.ZSPACE, TvMountType.UGREEN -> {
                             var active = mount
                             if (active.token.isBlank() || active.userId.isBlank()) {
-                                val (loggedIn, loginMsg) = TvMediaServerClient.login(active)
+                                val (loggedIn, loginMsg) =
+                                    TvMediaServerClient.login(active, context)
                                 if (loggedIn == null) {
-                                    // 登录失败保留旧墙面，不清空已扫影片。
+                                    anyFailedOrPartial = true
+                                    publish()
                                     recordScan(mount, false, loginMsg)
                                     continue
                                 }
                                 active = loggedIn
-                                currentMounts = currentMounts.map {
-                                    if (it.id == active.id) active else it
+                                tvPersistUpdatedMount(context, active)?.let {
+                                    mounts = it
                                 }
-                                persistMounts(currentMounts)
                             }
-                            val (fetched, err) =
-                                TvMediaServerClient.fetchLibraryIncremental(active) { batch ->
-                                    byMount[mount.id] = batch
-                                    publishThrottled()
-                                    statusText = "${mount.displayName()}：正在扫描，" +
-                                        "已显示 ${items.size} 部"
+                            val result =
+                                TvMediaServerClient.fetchLibraryStructured(
+                                    active,
+                                    context = context,
+                                    onMountUpdated = { updated ->
+                                        // 401 自动重登新令牌合并落盘。
+                                        tvPersistUpdatedMount(context, updated)
+                                            ?.let { mounts = it }
+                                    }
+                                ) { batch ->
+                                    if (TvMountScanGate.isCurrent(gateToken)) {
+                                        byMount[mount.id] = batch
+                                        publishThrottled()
+                                        statusText =
+                                            "${mount.displayName()}：正在扫描，" +
+                                            "已显示 ${items.size} 部"
+                                    }
                                 }
-                            // 分页异常/整轮失败且无结果时保留旧墙面不清墙；
-                            // 部分结果（fetched 非空带 err）照常上墙并明示不完整。
-                            if (fetched.isNotEmpty() || err == null) {
-                                byMount[mount.id] = fetched
-                                publish()
+                            result.updatedMount?.let { updated ->
+                                tvPersistUpdatedMount(context, updated)?.let {
+                                    mounts = it
+                                }
                             }
-                            if (err != null && fetched.isNotEmpty()) {
-                                partialWarnings.add(
-                                    "${mount.displayName()}：" +
-                                        tvSanitizeStatus(mount, err)
-                                )
+                            when (result.status) {
+                                TvLibraryFetchStatus.FAILED -> {
+                                    // 保留旧墙、不写缓存、不报成功。
+                                    anyFailedOrPartial = true
+                                    byMount[mount.id] =
+                                        oldWall[mount.id].orEmpty()
+                                    publish()
+                                }
+                                TvLibraryFetchStatus.PARTIAL -> {
+                                    anyFailedOrPartial = true
+                                    byMount[mount.id] = result.items
+                                    publish()
+                                    partialWarnings.add(
+                                        "${mount.displayName()}：结果不完整" +
+                                            (result.message?.let {
+                                                "（${tvSanitizeStatus(mount, it)}）"
+                                            } ?: "")
+                                    )
+                                }
+                                TvLibraryFetchStatus.SUCCESS -> {
+                                    byMount[mount.id] = result.items
+                                    publish()
+                                }
                             }
                             recordScan(
-                                mount, err == null || fetched.isNotEmpty(),
-                                err ?: "已扫描 ${fetched.size} 部"
+                                mount,
+                                result.status != TvLibraryFetchStatus.FAILED,
+                                when (result.status) {
+                                    TvLibraryFetchStatus.FAILED ->
+                                        result.message ?: "扫描失败，已保留上次结果"
+                                    TvLibraryFetchStatus.PARTIAL ->
+                                        "已扫描 ${result.items.size} 部（结果不完整）"
+                                    TvLibraryFetchStatus.SUCCESS ->
+                                        "已扫描 ${result.items.size} 部"
+                                }
                             )
                         }
                         TvMountType.LOCAL -> {
+                            // 权限失效分类：无持久授权时引导重新授权，保留旧墙。
+                            val hasGrant = runCatching {
+                                context.contentResolver.persistedUriPermissions
+                                    .any {
+                                        it.uri.toString() == mount.serverUrl &&
+                                            it.isReadPermission
+                                    }
+                            }.getOrDefault(false)
+                            val rootReadable = hasGrant && runCatching {
+                                val treeUri = Uri.parse(mount.serverUrl)
+                                val rootDocId =
+                                    DocumentsContract.getTreeDocumentId(treeUri)
+                                val rootUri = DocumentsContract
+                                    .buildDocumentUriUsingTree(treeUri, rootDocId)
+                                context.contentResolver.query(
+                                    rootUri,
+                                    arrayOf(
+                                        DocumentsContract.Document
+                                            .COLUMN_DOCUMENT_ID
+                                    ),
+                                    null, null, null
+                                )?.use { it.moveToFirst() } == true
+                            }.getOrDefault(false)
+                            if (!rootReadable) {
+                                anyFailedOrPartial = true
+                                publish()
+                                recordScan(
+                                    mount, false,
+                                    "本地目录授权已失效，请在挂载管理中重新选择目录授权"
+                                )
+                                continue
+                            }
                             var localTruncated = false
                             val scanned = scanLocalTree(
                                 context, mount,
                                 onTruncated = { localTruncated = true }
                             ) { batch ->
-                                byMount[mount.id] = batch
-                                publishThrottled()
-                                statusText = "${mount.displayName()}：正在扫描，" +
-                                    "已显示 ${items.size} 部"
+                                if (TvMountScanGate.isCurrent(gateToken)) {
+                                    byMount[mount.id] = batch
+                                    publishThrottled()
+                                    statusText =
+                                        "${mount.displayName()}：正在扫描，" +
+                                        "已显示 ${items.size} 部"
+                                }
                             }
-                            byMount[mount.id] = scanned
-                            publish()
+                            if (scanned.isEmpty() && localTruncated) {
+                                anyFailedOrPartial = true
+                                publish()
+                            } else {
+                                // 真空目录 SUCCESS 清墙；截断 PARTIAL 标注。
+                                if (localTruncated) anyFailedOrPartial = true
+                                byMount[mount.id] = scanned
+                                publish()
+                            }
                             if (localTruncated) {
                                 partialWarnings.add(
                                     "${mount.displayName()}：" +
@@ -592,10 +755,10 @@ fun TvMediaLibraryScreen(
                                 )
                             }
                             recordScan(
-                                mount, scanned.isNotEmpty(),
+                                mount, true,
                                 when {
                                     scanned.isEmpty() ->
-                                        "未发现视频或目录授权已失效（路径问题）"
+                                        "已扫描 0 部（目录中未发现视频）"
                                     localTruncated ->
                                         "已扫描 ${scanned.size} 部" +
                                             "（目录数已达安全上限，结果可能不完整）"
@@ -604,26 +767,38 @@ fun TvMediaLibraryScreen(
                             )
                         }
                         TvMountType.SMB -> {
-                            val (reachable, detail) = TvSmbProbe.probe(mount)
-                            // SMB 读取未接通：保留旧墙面，不清空。
-                            recordScan(mount, false, detail)
-                            if (reachable) {
-                                statusText = "${mount.displayName()}：$detail"
-                            }
+                            val diagnostic = TvSmbProbe.probeDiagnostic(mount)
+                            // SMB 未接通：保留旧墙，不假装扫描成功，不写缓存。
+                            anyFailedOrPartial = true
+                            publish()
+                            recordScan(
+                                mount, false,
+                                if (diagnostic.isError) {
+                                    "未接通：仅协议探测；${diagnostic.message}"
+                                } else {
+                                    "未接通：仅协议探测；${diagnostic.message}"
+                                }
+                            )
                         }
                     }
                 }
-                TvLibraryCache.save(context, currentMounts, items)
+                // 只有全 SUCCESS 才整表写缓存；FAILED/PARTIAL 不覆盖旧全量缓存。
+                if (!anyFailedOrPartial &&
+                    TvMountScanGate.isCurrent(gateToken)
+                ) {
+                    TvLibraryCache.save(
+                        context, TvMountStore.load(context), items
+                    )
+                }
                 val baseStatus = when {
-                    items.isNotEmpty() && errors.isEmpty() &&
-                        partialWarnings.isEmpty() ->
-                        "已扫描 ${items.size} 部影片（${enabled.size} 个挂载）"
-                    items.isNotEmpty() && errors.isNotEmpty() ->
-                        "已扫描 ${items.size} 部影片；部分挂载失败：${errors.first()}"
-                    items.isNotEmpty() ->
-                        "已扫描 ${items.size} 部影片；${partialWarnings.first()}"
+                    errors.isNotEmpty() && items.isNotEmpty() ->
+                        "已显示 ${items.size} 部影片；部分挂载失败（保留上次结果）：" +
+                            errors.first()
                     errors.isNotEmpty() -> errors.first()
-                    partialWarnings.isNotEmpty() -> partialWarnings.first()
+                    partialWarnings.isNotEmpty() ->
+                        "已扫描 ${items.size} 部影片；${partialWarnings.first()}"
+                    items.isNotEmpty() ->
+                        "已扫描 ${items.size} 部影片（${enabled.size} 个挂载）"
                     else -> "已连通，但挂载中未发现视频文件"
                 }
                 statusText = TvMountStore.lastLoadError?.let { loadError ->
@@ -634,6 +809,7 @@ fun TvMediaLibraryScreen(
                 throw e
             } finally {
                 isScanning = false
+                TvMountScanGate.release(gateToken)
             }
         }
     }
@@ -641,20 +817,54 @@ fun TvMediaLibraryScreen(
     val localDirLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
+        val reselect = localReselectTarget
+        localReselectTarget = null
         if (uri != null) {
-            runCatching {
+            val granted = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
+                // 回读校验：持久授权真落盘才保存，失败不保存不毁旧记录。
+                context.contentResolver.persistedUriPermissions.any {
+                    it.uri == uri && it.isReadPermission
+                }
+            }.getOrDefault(false)
+            if (!granted) {
+                statusText = "目录授权未生效，未保存；请重新选择目录并允许访问"
+                showMountManager = true
+                return@rememberLauncherForActivityResult
             }
-            val mount = TvMount(
-                type = TvMountType.LOCAL, name = "本地影片", serverUrl = uri.toString(),
-                path = ""
-            )
-            val next = mounts + mount
-            persistMounts(next)
-            showMountManager = false
-            triggerScan(next)
+            val duplicate = mounts.firstOrNull {
+                it.type == TvMountType.LOCAL &&
+                    it.serverUrl == uri.toString() &&
+                    it.id != reselect?.id
+            }
+            if (duplicate != null) {
+                statusText = "该本地目录已挂载（${duplicate.displayName()}），未重复添加"
+                showMountManager = true
+                return@rememberLauncherForActivityResult
+            }
+            if (reselect != null) {
+                // 重新选择目录：保留挂载 id/名称，只换 SAF URI。
+                val next = mounts.map {
+                    if (it.id == reselect.id) {
+                        it.copy(serverUrl = uri.toString(), path = "")
+                    } else it
+                }
+                persistMounts(next)
+                items = items.filter { mountIdOf(it) != reselect.id }
+                showMountManager = false
+                triggerScan(next, onlyMountId = reselect.id)
+            } else {
+                val mount = TvMount(
+                    type = TvMountType.LOCAL, name = "本地影片",
+                    serverUrl = uri.toString(), path = ""
+                )
+                val next = mounts + mount
+                persistMounts(next)
+                showMountManager = false
+                triggerScan(next, onlyMountId = mount.id)
+            }
         }
     }
 
@@ -667,10 +877,16 @@ fun TvMediaLibraryScreen(
     }
 
     LaunchedEffect(Unit) {
+        TvMediaServerClient.bindContext(context)
         // 旧单 WebDAV 配置只在挂载 save 回读校验通过后由 store 清理，
         // 进页面禁止无条件清（迁移未落盘时会丢旧配置）。
         // 先上缓存墙，后台增量刷新，禁止白屏全量重扫。
+        // 缓存墙只保留启用且仍存在的挂载条目（停用/删除即撤墙）。
+        initialCacheLoaded = true
+        val enabledMountIds = mounts.filter { it.enabled }
+            .map { it.id }.toSet()
         val cached = TvLibraryCache.load(context, mounts)
+            .filter { mountIdOf(it) in enabledMountIds }
         if (cached.isNotEmpty()) {
             items = cached
             statusText = "已显示上次扫描的 ${cached.size} 部，正在后台刷新..."
@@ -707,7 +923,13 @@ fun TvMediaLibraryScreen(
                 ?: TvMountStore.load(context).firstOrNull { it.id == targetId }
             if (target != null) {
                 showMountManager = true
-                editingMount = target
+                if (target.type == TvMountType.LOCAL) {
+                    // 本地挂载硬拦截表单编辑（防毁 SAF URI）：
+                    // 只给重新选择目录/改名，见挂载管理详情。
+                    statusText = "本地挂载请在详情中重新选择目录或改名"
+                } else {
+                    editingMount = target
+                }
             }
         }
     }
@@ -715,9 +937,7 @@ fun TvMediaLibraryScreen(
     // 受保护隔离：未解锁受保护条目不进列表、不进预览（与直播同一口径）。
     val visibleItems = remember(items, securityUnlocked) {
         val base = if (securityUnlocked) items else items.filter { item ->
-            !TvPinLockManager.isTitleProtected(
-                context, item.title, item.category, item.genre, item.subText
-            )
+            !tvIsProtectedItem(context, item)
         }
         base.sortedByDescending { it.updatedAt }
     }
@@ -755,12 +975,16 @@ fun TvMediaLibraryScreen(
         if (previewItem != null && previewEpisode != null &&
             previewEpisode.second.isNotBlank()
         ) {
+            val previewConfig = posterConfigFor(previewItem)
             TvPreviewPlayer(
                 playUrl = previewEpisode.second,
                 headers = previewItem.headers,
                 resumeMs = previewEpisode.third,
                 active = !overlayOpen,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                verifyCert = previewConfig.verifyCert,
+                digestUsername = previewConfig.username,
+                digestPassword = previewConfig.password
             )
         } else if (selectedItem != null && selectedItem.posterUrl.isNotBlank()) {
             TvLibraryPoster(
@@ -804,7 +1028,10 @@ fun TvMediaLibraryScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (isScanning) {
-                        TvActionCapsule("取消扫描") { scanJob?.cancel() }
+                        TvActionCapsule("取消扫描") {
+                        TvMountScanGate.cancel()
+                        scanJob?.cancel()
+                    }
                     } else {
                         TvActionCapsule("刷新扫描") { triggerScan() }
                     }
@@ -931,14 +1158,47 @@ fun TvMediaLibraryScreen(
                 onAdd = { openAddForm(it) },
                 onEdit = { editingMount = it },
                 onToggle = { mount ->
-                    persistMounts(mounts.map {
+                    val next = mounts.map {
                         if (it.id == mount.id) it.copy(enabled = !it.enabled) else it
-                    })
+                    }
+                    persistMounts(next)
+                    if (mount.enabled) {
+                        // 停用即撤墙（影视库）+ 清缓存条目。
+                        items = items.filter { mountIdOf(it) != mount.id }
+                        scope.launch {
+                            TvLibraryCache.save(context, next, items)
+                        }
+                        statusText = "已停用挂载：${mount.displayName()}，影片已撤下"
+                    } else {
+                        triggerScan(next, onlyMountId = mount.id)
+                    }
                 },
                 onDelete = { mount ->
-                    persistMounts(mounts.filter { it.id != mount.id })
+                    val next = mounts.filter { it.id != mount.id }
+                    persistMounts(next)
                     items = items.filter { mountIdOf(it) != mount.id }
+                    if (mount.type == TvMountType.LOCAL) {
+                        // 删除本地挂载释放持久授权（无其他挂载共用同一 URI 时）。
+                        if (next.none { it.serverUrl == mount.serverUrl }) {
+                            runCatching {
+                                context.contentResolver
+                                    .releasePersistableUriPermission(
+                                        Uri.parse(mount.serverUrl),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                            }
+                        }
+                    }
+                    scope.launch { TvLibraryCache.save(context, next, items) }
+                    statusText =
+                        "已删除挂载：${mount.displayName()}（收藏将标记来源已删除）"
                 },
+                onDiagnose = { mount -> diagnosticMount = mount },
+                onReselectLocal = { mount ->
+                    localReselectTarget = mount
+                    localDirLauncher.launch(null)
+                },
+                onRenameLocal = { mount -> localRenameTarget = mount },
                 onRescanMount = { mount ->
                     showMountManager = false
                     triggerScan(mounts, onlyMountId = mount.id)
@@ -955,6 +1215,16 @@ fun TvMediaLibraryScreen(
                 initial = mount,
                 onDismiss = { editingMount = null },
                 onSaved = { saved ->
+                    val previous = mounts.firstOrNull { it.id == saved.id }
+                    if (previous != null &&
+                        (previous.username != saved.username ||
+                            previous.password != saved.password ||
+                            previous.userId != saved.userId ||
+                            previous.serverUrl != saved.serverUrl)
+                    ) {
+                        // 凭据/账号/地址变化：旧墙与旧缓存条目先撤，防旧账号影片残留。
+                        items = items.filter { mountIdOf(it) != saved.id }
+                    }
                     val exists = mounts.any { it.id == saved.id }
                     val next = if (exists) {
                         mounts.map { if (it.id == saved.id) saved else it }
@@ -967,10 +1237,73 @@ fun TvMediaLibraryScreen(
             )
         }
 
+        diagnosticMount?.let { mount ->
+            TvMountDiagnosticsOverlay(
+                mount = mount,
+                onDismiss = { diagnosticMount = null },
+                onMountUpdated = { updated ->
+                    tvPersistUpdatedMount(context, updated)?.let { mounts = it }
+                }
+            )
+        }
+
+        localRenameTarget?.let { target ->
+            var renameText by remember(target.id) {
+                mutableStateOf(target.name)
+            }
+            val renameFocus = remember { FocusRequester() }
+            LaunchedEffect(target.id) {
+                delay(60L)
+                runCatching { renameFocus.requestFocus() }
+            }
+            Box(
+                modifier = Modifier.fillMaxSize()
+                    .background(Color(0xCC000000))
+                    .focusProperties { exit = { FocusRequester.Cancel } },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF1A2130))
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        "本地挂载改名",
+                        color = Color.White, fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    TvTextInputField(
+                        value = renameText,
+                        onValueChange = { renameText = it },
+                        label = "名称",
+                        placeholder = "本地影片",
+                        kind = TvKeyboardKind.TEXT,
+                        modifier = Modifier.fillMaxWidth()
+                            .focusRequester(renameFocus)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvActionCapsule("取消") { localRenameTarget = null }
+                        TvActionCapsule("保存名称", accent = true) {
+                            persistMounts(mounts.map {
+                                if (it.id == target.id) {
+                                    it.copy(name = renameText.trim())
+                                } else it
+                            })
+                            localRenameTarget = null
+                        }
+                    }
+                }
+            }
+        }
+
         detailItem?.let { item ->
             val related = visibleItems.filter {
                 it.id != item.id &&
-                    (it.category == item.category || it.genre == item.genre)
+                    (securityUnlocked || !tvIsProtectedItem(context, it)) &&
+                    ((it.category.isNotBlank() && it.category == item.category) ||
+                        (it.genre.isNotBlank() && it.genre == item.genre))
             }.take(10)
             TvMediaDetailOverlay(
                 item = item,
@@ -1015,11 +1348,7 @@ fun TvMediaLibraryScreen(
                 },
                 onRescrape = {
                     menuItem = null
-                    if (TvPinLockManager.isTitleProtected(
-                            context, item.title, item.category,
-                            item.genre, item.subText
-                        )
-                    ) {
+                    if (tvIsProtectedItem(context, item)) {
                         statusText = "受保护内容不参与在线刮削"
                     } else {
                         TvMetadataScraper.enqueue(
@@ -1130,7 +1459,8 @@ internal suspend fun scanLocalTree(
                         TvMediaItem(
                             id = "mount:${mount.id}:${child.docId}",
                             title = title,
-                            category = "电影",
+                            // 本地无真实分类元数据：留空归「全部」，不猜电影。
+                            category = "",
                             genre = "", region = "",
                             year = yearRegex.find(title)?.value.orEmpty(),
                             rating = "",
@@ -1190,6 +1520,8 @@ internal fun TvLibraryPoster(
 /**
  * 海报卡：半透明融入背景，未聚焦略暗，聚焦清晰 + 单青框；
  * 方向键焦点与指针 hover/点击都能选，长按出菜单。
+ * 与 TvActionCapsule 同口径：强青框只给真焦点，hover 只弱高亮，
+ * 指针悬停在别卡时不得与焦点卡双强框。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1235,10 +1567,17 @@ internal fun TvPosterCard(
                 .clip(RoundedCornerShape(10.dp))
                 .background(Color(0xFF232838).copy(alpha = 0.55f))
                 .border(
-                    width = if (isFocused || hovered) 2.5.dp else 0.dp,
-                    color = if (isFocused || hovered) {
-                        Color(0xFF38E1FF)
-                    } else Color.Transparent,
+                    // 真焦点唯一强青框；hover 细框低透明弱高亮（同 TvActionCapsule）。
+                    width = when {
+                        isFocused -> 2.5.dp
+                        hovered -> 1.dp
+                        else -> 0.dp
+                    },
+                    color = when {
+                        isFocused -> Color(0xFF38E1FF)
+                        hovered -> Color.White.copy(alpha = 0.30f)
+                        else -> Color.Transparent
+                    },
                     shape = RoundedCornerShape(10.dp)
                 )
         ) {
@@ -1310,35 +1649,42 @@ internal fun TvActionCapsule(
         modifier = modifier
             .then(
                 when {
-                    focused || hovered -> Modifier.clip(RoundedCornerShape(18.dp))
-                        .background(
-                            if (accent) Color(0xFF0E7490) else Color.White
-                        )
+                    // 全局只有一个焦点高亮：实心只给真焦点，hover 只弱高亮，
+                    // accent 非焦点只浅色强调+描边，不得与焦点同色实心。
+                    focused -> Modifier.clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF38E1FF).copy(alpha = 0.92f))
                     accent -> Modifier.clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF38E1FF).copy(alpha = 0.28f))
+                        .background(Color(0xFF38E1FF).copy(alpha = 0.14f))
+                    hovered -> Modifier.clip(RoundedCornerShape(18.dp))
+                        .background(Color.White.copy(alpha = 0.14f))
                     else -> Modifier.tvGlassSurface(
                         LocalTvGlassSpec.current, 18,
-                        Color(0xFF232838).copy(alpha = 0.72f)
+                        Color(0xFF232838).copy(alpha = 0.88f)
                     )
                 }
             )
             .border(
-                if (focused || hovered || accent) 1.5.dp else 0.dp,
-                if (focused || hovered || accent) {
-                    Color(0xFF38E1FF)
-                } else Color.Transparent,
+                when {
+                    focused -> 2.dp
+                    accent || hovered -> 1.dp
+                    else -> 0.dp
+                },
+                when {
+                    focused -> Color(0xFF38E1FF)
+                    accent -> Color(0xFF38E1FF).copy(alpha = 0.45f)
+                    hovered -> Color.White.copy(alpha = 0.30f)
+                    else -> Color.Transparent
+                },
                 RoundedCornerShape(18.dp)
             )
             .onFocusChanged { focused = it.isFocused }
             .hoverable(interaction)
             .clickable { onClick() }
-            .padding(horizontal = 16.dp, vertical = 7.dp)
+            .padding(horizontal = 14.dp, vertical = 6.dp)
     ) {
         Text(
             label,
-            color = if ((focused || hovered) && !accent) {
-                Color(0xFF14161C)
-            } else Color.White,
+            color = if (focused) Color(0xFF06222B) else Color.White,
             fontSize = 13.sp, fontWeight = FontWeight.SemiBold
         )
     }
@@ -1357,7 +1703,8 @@ private fun TvLongPressMenu(
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0x80000000)),
+        modifier = Modifier.fillMaxSize().background(Color(0xE6000000))
+            .focusProperties { exit = { FocusRequester.Cancel } },
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -1397,7 +1744,8 @@ internal fun TvEpisodeOverlay(
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xD90B0E14))
+        modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14))
+            .focusProperties { exit = { FocusRequester.Cancel } }
             .padding(horizontal = 48.dp, vertical = 36.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1471,7 +1819,10 @@ internal fun TvMediaDetailOverlay(
                 headers = item.headers,
                 resumeMs = resumeMs,
                 active = true,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                verifyCert = posterConfig.verifyCert,
+                digestUsername = posterConfig.username,
+                digestPassword = posterConfig.password
             )
         } else if (item.posterUrl.isNotBlank()) {
             TvLibraryPoster(
@@ -1595,9 +1946,12 @@ internal fun TvMediaDetailOverlay(
 }
 
 /**
- * 挂载管理定版整屏子页：第一行居中大扫码，第二/三行八图标同尺寸四列对齐，
- * 无“添加挂载”字样；已连接挂载状态/上次扫描在下方列表，
- * 焦点挂载操作对齐在其正下方，删除二次确认，不暴露地址账号。
+ * 挂载管理整屏子页（v18 修正信息架构）：先列已有挂载（状态/上次扫描行内，
+ * 焦点行操作对齐其正下方，OK 进详情：状态/上次扫描/打码地址 +
+ * 重新扫描/编辑/停用，删除单独危险操作+确认）；「新增挂载」才进类型选择
+ * 网格（第一行居中大扫码，第二/三行八图标同尺寸四列对齐，无“添加挂载”
+ * 字样）。无已有挂载时直接显示新增网格。覆盖层不透明 + 焦点陷阱，
+ * 底层不可读、不可聚焦。
  */
 @Composable
 private fun TvMountManagerOverlay(
@@ -1609,16 +1963,59 @@ private fun TvMountManagerOverlay(
     onToggle: (TvMount) -> Unit,
     onDelete: (TvMount) -> Unit,
     onRescanMount: (TvMount) -> Unit,
-    onRescanAll: () -> Unit
+    onRescanAll: () -> Unit,
+    onDiagnose: (TvMount) -> Unit = {},
+    onReselectLocal: (TvMount) -> Unit = {},
+    onRenameLocal: (TvMount) -> Unit = {}
 ) {
-    val qrFocus = remember { FocusRequester() }
     var focusedMountId by remember { mutableStateOf<String?>(null) }
+    var detailMountId by remember { mutableStateOf<String?>(null) }
+    var showAddGrid by remember { mutableStateOf(mounts.isEmpty()) }
     var deleteTarget by remember { mutableStateOf<TvMount?>(null) }
+    val firstFocus = remember { FocusRequester() }
+    val scanFocus = remember { FocusRequester() }
+    val addButtonFocus = remember { FocusRequester() }
+    val detailBackFocus = remember { FocusRequester() }
+    val detailMount = mounts.firstOrNull { it.id == detailMountId }
+    var hadMounts by remember { mutableStateOf(mounts.isNotEmpty()) }
+    LaunchedEffect(mounts.isEmpty()) {
+        if (mounts.isNotEmpty()) {
+            hadMounts = true
+        } else if (hadMounts) {
+            detailMountId = null
+            showAddGrid = true
+        }
+    }
     LaunchedEffect(Unit) {
         delay(60L)
-        runCatching { qrFocus.requestFocus() }
+        runCatching { firstFocus.requestFocus() }
     }
-    BackHandler(enabled = deleteTarget != null) { deleteTarget = null }
+    var wasAddGrid by remember { mutableStateOf(showAddGrid) }
+    LaunchedEffect(showAddGrid, detailMountId) {
+        when {
+            detailMountId != null -> {
+                delay(60L)
+                runCatching { detailBackFocus.requestFocus() }
+            }
+            showAddGrid && mounts.isNotEmpty() -> {
+                delay(60L)
+                runCatching { scanFocus.requestFocus() }
+            }
+            !showAddGrid && wasAddGrid && mounts.isNotEmpty() -> {
+                delay(60L)
+                runCatching { addButtonFocus.requestFocus() }
+            }
+        }
+        wasAddGrid = showAddGrid
+    }
+    BackHandler {
+        when {
+            deleteTarget != null -> deleteTarget = null
+            detailMountId != null -> detailMountId = null
+            showAddGrid && mounts.isNotEmpty() -> showAddGrid = false
+            else -> onDismiss()
+        }
+    }
     val rows = listOf(
         listOf(
             TvMountType.WEBDAV, TvMountType.EMBY,
@@ -1629,12 +2026,24 @@ private fun TvMountManagerOverlay(
             TvMountType.ZSPACE, TvMountType.SMB
         )
     )
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xF20B0E14))) {
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF0B0E14), Color(0xFF101828), Color(0xFF0D111C))
+                )
+            )
+            .focusProperties { exit = { FocusRequester.Cancel } }
+            .pointerInput(Unit) {
+                // 吞掉覆盖层空白处指针，防穿透点击底层海报。
+                detectTapGestures { }
+            }
+    ) {
         Column(
             modifier = Modifier.fillMaxSize()
-                .padding(horizontal = 56.dp, vertical = 30.dp)
+                .padding(horizontal = 44.dp, vertical = 24.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1642,12 +2051,32 @@ private fun TvMountManagerOverlay(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "影视库与网盘", color = Color.White, fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold
+                    when {
+                        detailMount != null -> detailMount.displayName()
+                        showAddGrid && mounts.isNotEmpty() -> "新增挂载"
+                        else -> "影视库与网盘"
+                    },
+                    color = Color.White, fontSize = 23.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvActionCapsule("重新扫描全部") { onRescanAll() }
-                    TvActionCapsule("返回") { onDismiss() }
+                    if (detailMount == null && !showAddGrid) {
+                        TvActionCapsule("重新扫描全部") { onRescanAll() }
+                    }
+                    TvActionCapsule(
+                        "返回",
+                        if (detailMount != null) {
+                            Modifier.focusRequester(detailBackFocus)
+                        } else Modifier
+                    ) {
+                        when {
+                            detailMountId != null -> detailMountId = null
+                            showAddGrid && mounts.isNotEmpty() ->
+                                showAddGrid = false
+                            else -> onDismiss()
+                        }
+                    }
                 }
             }
             TvMountStore.lastLoadError?.let { loadError ->
@@ -1656,141 +2085,316 @@ private fun TvMountManagerOverlay(
                     color = Color(0xFFFCA5A5), fontSize = 14.sp
                 )
             }
-            // 第一行：居中大号扫码添加（默认焦点）
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                var qrFocused by remember { mutableStateOf(false) }
-                val qrInteraction = remember { MutableInteractionSource() }
-                val qrHovered by qrInteraction.collectIsHoveredAsState()
-                Column(
-                    modifier = Modifier.width(520.dp).height(104.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(
-                            if (qrFocused || qrHovered) {
-                                Color(0xFF0E7490).copy(alpha = 0.85f)
-                            } else Color(0xFF38E1FF).copy(alpha = 0.16f)
-                        )
-                        .border(
-                            1.5.dp, Color(0xFF38E1FF), RoundedCornerShape(20.dp)
-                        )
-                        .focusRequester(qrFocus)
-                        .onFocusChanged { qrFocused = it.isFocused }
-                        .hoverable(qrInteraction)
-                        .clickable { onQrAdd() },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        "扫码添加", color = Color.White, fontSize = 26.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        "手机填写，电视自动接收",
-                        color = Color(0xCCFFFFFF), fontSize = 14.sp
-                    )
-                }
-            }
-            rows.forEach { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp)
-                ) {
-                    row.forEach { type ->
-                        TvMountTypeTile(
-                            type = type,
-                            count = mounts.count { it.type == type },
-                            modifier = Modifier.weight(1f)
-                        ) { onAdd(type) }
-                    }
-                }
-            }
-            if (mounts.isNotEmpty()) {
-                Text(
-                    "已连接", color = Color.White, fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                mounts.forEach { mount ->
-                    val isFocusedMount = focusedMountId == mount.id
-                    Column {
-                        var rowFocused by remember(mount.id) { mutableStateOf(false) }
-                        val rowInteraction = remember(mount.id) {
-                            MutableInteractionSource()
-                        }
-                        val rowHovered by rowInteraction.collectIsHoveredAsState()
-                        Row(
-                            modifier = Modifier.fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (rowFocused || rowHovered) {
-                                        Color(0xFF38E1FF).copy(alpha = 0.18f)
-                                    } else Color(0x14FFFFFF)
-                                )
-                                .border(
-                                    if (rowFocused || rowHovered) 1.5.dp else 0.dp,
-                                    if (rowFocused || rowHovered) {
-                                        Color(0xFF38E1FF)
-                                    } else Color.Transparent,
-                                    RoundedCornerShape(14.dp)
-                                )
-                                .onFocusChanged {
-                                    rowFocused = it.isFocused
-                                    if (it.isFocused) focusedMountId = mount.id
-                                }
-                                .hoverable(rowInteraction)
-                                .clickable { focusedMountId = mount.id }
-                                .padding(horizontal = 18.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column {
+            when {
+                detailMount != null -> {
+                    // ---- 已有挂载详情 ----
+                    val mount = detailMount
+                    val statusText = tvMountStatusText(mount)
+                    val lastScanText = tvMountLastScanText(mount)
+                    Column(
+                        modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()
+                    ) {
+                        listOf(
+                            "类型" to if (mount.type == TvMountType.LOCAL) {
+                                "本地影片"
+                            } else mount.type.label,
+                            "连接状态" to statusText,
+                            (if (mount.type == TvMountType.SMB) {
+                                "上次探测"
+                            } else "上次扫描") to lastScanText,
+                            "地址" to tvMaskedMountAddress(mount)
+                        ).forEach { (label, value) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().height(42.dp)
+                                    .padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    mount.displayName(), color = Color.White,
-                                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    label, color = Color(0x99FFFFFF),
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.width(110.dp)
                                 )
                                 Text(
-                                    mount.type.label, color = Color(0x99FFFFFF),
-                                    fontSize = 12.sp
+                                    value, color = Color.White, fontSize = 15.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    when {
-                                        !mount.enabled -> "已停用"
-                                        mount.lastScanStatus.isNotBlank() ->
-                                            tvSanitizeStatus(mount, mount.lastScanStatus)
-                                        else -> "尚未扫描"
-                                    },
-                                    color = Color(0xCCFFFFFF), fontSize = 13.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                                )
-                                if (mount.lastScanMs > 0L) {
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvActionCapsule(
+                                if (mount.type == TvMountType.SMB) {
+                                    "重新探测"
+                                } else "重新扫描",
+                                accent = true
+                            ) { onRescanMount(mount) }
+                            if (mount.type == TvMountType.LOCAL) {
+                                TvActionCapsule("重新选择目录") {
+                                    onReselectLocal(mount)
+                                }
+                                TvActionCapsule("改名") {
+                                    onRenameLocal(mount)
+                                }
+                            } else {
+                                TvActionCapsule("编辑") { onEdit(mount) }
+                            }
+                            TvActionCapsule("运行诊断") { onDiagnose(mount) }
+                            TvActionCapsule(
+                                if (mount.enabled) "停用" else "启用"
+                            ) { onToggle(mount) }
+                        }
+                        if (mount.type == TvMountType.SMB) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                "SMB 文件读取未接通：当前仅协议探测，不会扫描出影片。",
+                                color = Color(0xFFFBBF24), fontSize = 13.sp
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(22.dp))
+                        TvActionCapsule("删除挂载") { deleteTarget = mount }
+                    }
+                }
+                showAddGrid -> {
+                    // ---- 新增挂载：居中大扫码 + 八图标四列对齐 ----
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            modifier = Modifier.widthIn(max = 760.dp)
+                                .fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                var qrFocused by remember { mutableStateOf(false) }
+                                val qrInteraction = remember {
+                                    MutableInteractionSource()
+                                }
+                                val qrHovered by qrInteraction
+                                    .collectIsHoveredAsState()
+                                val qrShape = RoundedCornerShape(16.dp)
+                                Column(
+                                    modifier = Modifier.width(400.dp)
+                                        .height(80.dp)
+                                        .clip(qrShape)
+                                        .background(
+                                            when {
+                                                qrFocused ->
+                                                    Color(0xFF38E1FF)
+                                                        .copy(alpha = 0.92f)
+                                                qrHovered -> Color.White
+                                                    .copy(alpha = 0.08f)
+                                                else -> Color(0xFF38E1FF)
+                                                    .copy(alpha = 0.10f)
+                                            }
+                                        )
+                                        .border(
+                                            if (qrFocused) 2.5.dp else 1.dp,
+                                            if (qrFocused) Color(0xFF38E1FF)
+                                            else Color(0xFF38E1FF)
+                                                .copy(alpha = 0.45f),
+                                            qrShape
+                                        )
+                                        .focusRequester(
+                                            if (mounts.isEmpty()) firstFocus
+                                            else scanFocus
+                                        )
+                                        .onFocusChanged {
+                                            qrFocused = it.isFocused
+                                        }
+                                        .hoverable(qrInteraction)
+                                        .clickable(
+                                            interactionSource = qrInteraction,
+                                            indication = null
+                                        ) { onQrAdd() },
+                                    horizontalAlignment =
+                                        Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
                                     Text(
-                                        "上次扫描 " + SimpleDateFormat(
-                                            "MM-dd HH:mm", Locale.getDefault()
-                                        ).format(Date(mount.lastScanMs)),
-                                        color = Color(0x80FFFFFF), fontSize = 12.sp
+                                        "扫码添加",
+                                        color = if (qrFocused) {
+                                            Color(0xFF06222B)
+                                        } else Color.White,
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        "手机填写，电视自动接收",
+                                        color = if (qrFocused) {
+                                            Color(0xFF06222B)
+                                        } else Color(0xCCFFFFFF),
+                                        fontSize = 13.sp
                                     )
                                 }
                             }
-                        }
-                        if (isFocusedMount) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth()
-                                    .padding(start = 18.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                TvActionCapsule("重新扫描") { onRescanMount(mount) }
-                                if (mount.type != TvMountType.LOCAL) {
-                                    TvActionCapsule("编辑") { onEdit(mount) }
+                            rows.forEach { row ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(14.dp)
+                                ) {
+                                    row.forEach { type ->
+                                        TvMountTypeTile(
+                                            type = type,
+                                            count = mounts.count {
+                                                it.type == type
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { onAdd(type) }
+                                    }
                                 }
-                                TvActionCapsule(
-                                    if (mount.enabled) "停用" else "启用"
-                                ) { onToggle(mount) }
-                                TvActionCapsule("删除") { deleteTarget = mount }
+                            }
+                            if (mounts.isEmpty()) {
+                                Text(
+                                    "还没有挂载：扫码添加，或点上方类型在电视上填写。" +
+                                        "同一类型可以添加多个。" +
+                                        "SMB 当前未接通，仅协议探测。",
+                                    color = Color(0x99FFFFFF), fontSize = 13.sp
+                                )
                             }
                         }
                     }
+                }
+                else -> {
+                    // ---- 已有挂载列表（默认页） ----
+                    Text(
+                        "已保存挂载（${mounts.size}）",
+                        color = Color(0xFF38E1FF), fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    mounts.forEach { mount ->
+                        val isFocusedMount = focusedMountId == mount.id
+                        Column {
+                            var rowFocused by remember(mount.id) {
+                                mutableStateOf(false)
+                            }
+                            val rowInteraction = remember(mount.id) {
+                                MutableInteractionSource()
+                            }
+                            val rowHovered by rowInteraction
+                                .collectIsHoveredAsState()
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        when {
+                                            rowFocused -> Color(0xFF38E1FF)
+                                                .copy(alpha = 0.18f)
+                                            rowHovered -> Color.White
+                                                .copy(alpha = 0.08f)
+                                            else -> Color(0x14FFFFFF)
+                                        }
+                                    )
+                                    .border(
+                                        if (rowFocused) 2.dp else 0.dp,
+                                        if (rowFocused) Color(0xFF38E1FF)
+                                        else Color.Transparent,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .then(
+                                        if (mount.id == mounts.first().id) {
+                                            Modifier.focusRequester(firstFocus)
+                                        } else Modifier
+                                    )
+                                    .onFocusChanged {
+                                        rowFocused = it.isFocused
+                                        if (it.isFocused) {
+                                            focusedMountId = mount.id
+                                        }
+                                    }
+                                    .hoverable(rowInteraction)
+                                    .clickable(
+                                        interactionSource = rowInteraction,
+                                        indication = null
+                                    ) {
+                                        focusedMountId = mount.id
+                                        detailMountId = mount.id
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text(
+                                        mount.displayName(),
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        if (mount.type == TvMountType.LOCAL) {
+                                            "本地影片"
+                                        } else mount.type.label,
+                                        color = Color(0x99FFFFFF),
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(
+                                        tvMountStatusText(mount),
+                                        color = Color(0xCCFFFFFF),
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        tvMountLastScanText(mount),
+                                        color = Color(0x80FFFFFF),
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                            if (isFocusedMount) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth()
+                                        .padding(start = 16.dp),
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(10.dp)
+                                ) {
+                                    TvActionCapsule(
+                                        if (mount.type == TvMountType.SMB) {
+                                            "重新探测"
+                                        } else "重新扫描",
+                                        accent = true
+                                    ) {
+                                        onRescanMount(mount)
+                                    }
+                                    if (mount.type == TvMountType.LOCAL) {
+                                        TvActionCapsule("重新选择目录") {
+                                            onReselectLocal(mount)
+                                        }
+                                        TvActionCapsule("改名") {
+                                            onRenameLocal(mount)
+                                        }
+                                    } else {
+                                        TvActionCapsule("编辑") { onEdit(mount) }
+                                    }
+                                    TvActionCapsule("运行诊断") {
+                                        onDiagnose(mount)
+                                    }
+                                    TvActionCapsule(
+                                        if (mount.enabled) "停用" else "启用"
+                                    ) { onToggle(mount) }
+                                    TvActionCapsule("删除") {
+                                        deleteTarget = mount
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TvActionCapsule(
+                        "＋ 新增挂载",
+                        Modifier.focusRequester(addButtonFocus),
+                        accent = true
+                    ) { showAddGrid = true }
                 }
             }
         }
@@ -1798,28 +2402,28 @@ private fun TvMountManagerOverlay(
             val cancelFocus = remember { FocusRequester() }
             LaunchedEffect(Unit) { runCatching { cancelFocus.requestFocus() } }
             Box(
-                modifier = Modifier.fillMaxSize().background(Color(0x99000000)),
+                modifier = Modifier.fillMaxSize()
+                    .background(Color(0xCC000000))
+                    .focusProperties { exit = { FocusRequester.Cancel } },
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     modifier = Modifier.width(420.dp)
-                        .tvGlassSurface(
-                            LocalTvGlassSpec.current, 18,
-                            Color(0xFF1E2230).copy(alpha = 0.92f)
-                        )
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF1A2130))
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
                         "删除挂载「${target.displayName()}」？",
-                        color = Color.White, fontSize = 18.sp,
+                        color = Color.White, fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         "只删除本机挂载记录，不删除服务器上的文件。",
                         color = Color(0xB3FFFFFF), fontSize = 13.sp
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TvActionCapsule(
                             "取消", Modifier.focusRequester(cancelFocus)
                         ) { deleteTarget = null }
@@ -1827,6 +2431,9 @@ private fun TvMountManagerOverlay(
                             onDelete(target)
                             deleteTarget = null
                             focusedMountId = null
+                            if (detailMountId == target.id) {
+                                detailMountId = null
+                            }
                         }
                     }
                 }
@@ -1857,38 +2464,57 @@ private fun TvMountTypeTile(
     }
     val label = if (type == TvMountType.LOCAL) "本地影片" else type.label
     Column(
-        modifier = modifier.height(118.dp)
-            .clip(RoundedCornerShape(18.dp))
+        modifier = modifier.height(92.dp)
+            .clip(RoundedCornerShape(16.dp))
             .background(
-                if (focused || hovered) {
-                    Color(0xFF38E1FF).copy(alpha = 0.22f)
-                } else Color(0x14FFFFFF)
+                when {
+                    focused -> Color(0xFF38E1FF).copy(alpha = 0.18f)
+                    hovered -> Color.White.copy(alpha = 0.08f)
+                    else -> Color(0x14FFFFFF)
+                }
             )
             .border(
-                if (focused || hovered) 2.dp else 0.dp,
-                if (focused || hovered) Color(0xFF38E1FF) else Color.Transparent,
-                RoundedCornerShape(18.dp)
+                if (focused) 2.dp else 0.dp,
+                if (focused) Color(0xFF38E1FF) else Color.Transparent,
+                RoundedCornerShape(16.dp)
             )
             .onFocusChanged { focused = it.isFocused }
             .hoverable(interaction)
-            .clickable { onClick() },
+            .clickable(
+                interactionSource = interaction, indication = null
+            ) { onClick() },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Box(
-            modifier = Modifier.size(52.dp).clip(CircleShape)
-                .background(Color(0xFF38E1FF).copy(alpha = 0.20f)),
+            modifier = Modifier.size(40.dp).clip(CircleShape)
+                .background(
+                    if (focused) Color(0xFF38E1FF).copy(alpha = 0.92f)
+                    else Color.White.copy(alpha = 0.08f)
+                ),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                glyph, color = Color.White, fontSize = 22.sp,
+                glyph,
+                color = if (focused) Color(0xFF06222B)
+                else Color(0xFF38E1FF),
+                fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(label, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        if (count > 0) {
-            Text("已连接 $count 个", color = Color(0x99FFFFFF), fontSize = 12.sp)
+        Spacer(modifier = Modifier.height(5.dp))
+        Text(
+            label, color = Color.White, fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold, maxLines = 1
+        )
+        if (type == TvMountType.SMB) {
+            Text(
+                "未接通：仅探测", color = Color(0xFFFBBF24), fontSize = 11.sp
+            )
+        } else if (count > 0) {
+            Text(
+                "已保存 $count 个", color = Color(0x99FFFFFF), fontSize = 11.sp
+            )
         }
     }
 }
@@ -1907,27 +2533,38 @@ private fun TvMountFormOverlay(
     onSaved: (TvMount) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val type = initial.type
     val parsedInitial = remember(initial.id) {
         tvParseSmartPaste(initial.serverUrl)
     }
-    var name by remember { mutableStateOf(initial.name) }
-    var scheme by remember {
-        mutableStateOf(parsedInitial?.scheme ?: type.defaultScheme)
+    // 全部字段 remember(initial.id)：切换编辑对象不串字段。
+    val isNewMount = initial.serverUrl.isBlank()
+    var name by remember(initial.id) { mutableStateOf(initial.name) }
+    var scheme by remember(initial.id) {
+        mutableStateOf(
+            parsedInitial?.scheme?.takeIf { it == "http" || it == "https" }
+                ?: type.defaultScheme
+        )
     }
-    var host by remember {
+    var host by remember(initial.id) {
         mutableStateOf(
             parsedInitial?.host
                 ?: initial.serverUrl.removePrefix("smb://").substringBefore('/')
         )
     }
-    var port by remember {
+    var port by remember(initial.id) {
         mutableStateOf(
-            parsedInitial?.port?.ifBlank { null }
-                ?: type.defaultPort.takeIf { it > 0 }?.toString().orEmpty()
+            when {
+                parsedInitial != null && parsedInitial.port.isNotBlank() ->
+                    parsedInitial.port
+                // 编辑回填不改原端口：原地址无端口保持空，不填默认值。
+                !isNewMount -> ""
+                else -> type.defaultPort.takeIf { it > 0 }?.toString().orEmpty()
+            }
         )
     }
-    var path by remember {
+    var path by remember(initial.id) {
         mutableStateOf(
             when {
                 type == TvMountType.SMB -> initial.path
@@ -1939,22 +2576,32 @@ private fun TvMountFormOverlay(
             }
         )
     }
-    var user by remember { mutableStateOf(initial.username) }
-    var pass by remember { mutableStateOf(initial.password) }
-    var verifyCert by remember { mutableStateOf(initial.verifyCert) }
-    var msg by remember {
+    var user by remember(initial.id) { mutableStateOf(initial.username) }
+    var pass by remember(initial.id) { mutableStateOf(initial.password) }
+    var domain by remember(initial.id) { mutableStateOf(initial.domain) }
+    var verifyCert by remember(initial.id) {
+        mutableStateOf(initial.verifyCert)
+    }
+    var msg by remember(initial.id) {
         mutableStateOf(
             when (type) {
-                TvMountType.FEINIU -> "飞牛影视默认 HTTP 8005，密码可选；保存将真实登录验证"
-                TvMountType.ZSPACE -> "极空间影视默认 HTTP 8021；保存将真实登录验证"
-                TvMountType.UGREEN -> "绿联云默认 HTTPS 9443，密码可选；保存将真实登录验证"
-                TvMountType.SMB -> "保存将做 SMB 协议协商探测；当前版本文件读取未接通"
+                TvMountType.FEINIU ->
+                    "飞牛影视默认 HTTP 8005；请填影视密码（与 NAS 密码可能不同），" +
+                        "密码可选；保存将真实登录验证"
+                TvMountType.ZSPACE ->
+                    "极空间影视默认 HTTP 8021；请先开启媒体库服务、用专用账号；" +
+                        "保存将真实登录验证"
+                TvMountType.UGREEN ->
+                    "绿联云默认 HTTPS 9443；请先在影视中心开启媒体服务器、" +
+                        "用专用账号（注意固件要求），密码可选；保存将真实登录验证"
+                TvMountType.SMB ->
+                    "SMB 文件读取未接通：保存只做协议协商探测，不会扫描影片"
                 TvMountType.WEBDAV -> "地址可粘贴完整链接自动拆分；未填路径时使用默认路径"
                 else -> "保存将真实登录验证，令牌加密存本机"
             }
         )
     }
-    var testing by remember { mutableStateOf(false) }
+    var testing by remember(initial.id) { mutableStateOf(false) }
 
     val nameFocus = remember { FocusRequester() }
     val hostFocus = remember { FocusRequester() }
@@ -1970,14 +2617,47 @@ private fun TvMountFormOverlay(
     }
 
     fun applySmartPaste(text: String): Boolean {
-        val parsed = tvParseSmartPaste(text) ?: return false
-        scheme = if (type == TvMountType.SMB) "smb" else parsed.scheme
+        // emby://|jellyfin:// 规范化为 http；剥 /web 网页路径。
+        var normalized = text.trim()
+        val lower = normalized.lowercase()
+        normalized = when {
+            lower.startsWith("emby://") ->
+                "http://" + normalized.substring("emby://".length)
+            lower.startsWith("jellyfin://") ->
+                "http://" + normalized.substring("jellyfin://".length)
+            else -> normalized
+        }
+        val parsed = tvParseSmartPaste(normalized) ?: return false
+        if (parsed.scheme !in listOf("http", "https", "smb")) return false
+        scheme = if (type == TvMountType.SMB) {
+            "smb"
+        } else if (parsed.scheme == "smb") {
+            "http"
+        } else parsed.scheme
         host = parsed.host
-        if (parsed.port.isNotBlank()) port = parsed.port
-        if (parsed.path.isNotBlank()) path = parsed.path
-        if (parsed.username.isNotBlank()) user = parsed.username
-        if (parsed.password.isNotBlank()) pass = parsed.password
+        // 粘贴为准：清残留 port/path/user/pass，不留旧值混拼。
+        port = parsed.port
+        path = parsed.path
+            .removeSuffix("/web/index.html")
+            .removeSuffix("/web")
+            .removeSuffix("/web/")
+            .let { if (it == "/") "" else it }
+        user = parsed.username
+        pass = parsed.password
         msg = "已拆分粘贴的链接，请确认各字段后保存"
+        return true
+    }
+
+    /** host 栏手填 host:port（非 IPv6）拆分到端口栏。 */
+    fun splitHostPort(text: String): Boolean {
+        val value = text.trim()
+        if (value.contains("://") || value.startsWith("[")) return false
+        val parts = value.split(":")
+        if (parts.size != 2) return false
+        val portNum = parts[1].toIntOrNull() ?: return false
+        if (parts[0].isBlank() || portNum !in 1..65535) return false
+        host = parts[0]
+        port = portNum.toString()
         return true
     }
 
@@ -2006,7 +2686,8 @@ private fun TvMountFormOverlay(
         // 地址/用户名/密码任一变化都清旧 token/userId，强制重新登录；
         // 只改密码保留旧 token 会拿旧令牌冒充新凭据。
         val unchanged = serverUrl == initial.serverUrl &&
-            user.trim() == initial.username && pass == initial.password
+            user.trim() == initial.username && pass == initial.password &&
+            domain.trim() == initial.domain
         return initial.copy(
             name = name.trim(),
             serverUrl = serverUrl,
@@ -2019,37 +2700,50 @@ private fun TvMountFormOverlay(
             username = user.trim(),
             password = pass,
             verifyCert = verifyCert,
+            domain = if (type == TvMountType.SMB) domain.trim() else initial.domain,
             token = if (unchanged) initial.token else "",
             userId = if (unchanged) initial.userId else ""
         )
     }
 
-    fun validate(cand: TvMount): String? = when {
-        host.isBlank() -> "请填写服务器地址"
-        port.isNotBlank() && (port.trim().toIntOrNull() !in 1..65535) ->
-            "端口不正确，请填写 1-65535"
-        type.isMediaServer && user.isBlank() -> "请填写用户名"
-        type.isMediaServer && !type.passwordOptional && pass.isBlank() ->
-            "请填写密码"
-        type == TvMountType.SMB && path.isBlank() -> "请填写共享名"
-        else -> null
+    fun validate(cand: TvMount): String? {
+        val cleanHost = host.trim().trim('/')
+        return when {
+            cleanHost.isBlank() -> "请填写服务器地址"
+            cleanHost.any { it.isWhitespace() || it.isISOControl() } ||
+                cleanHost.contains("://") || cleanHost.contains('@') ||
+                cleanHost.contains('/') || cleanHost.contains('?') ||
+                cleanHost.contains('#') ->
+                "服务器地址不正确，请只填主机名或 IP（可粘贴完整链接自动拆分）"
+            port.isNotBlank() && (port.trim().toIntOrNull() !in 1..65535) ->
+                "端口不正确，请填写 1-65535"
+            type.isMediaServer && user.isBlank() -> "请填写用户名"
+            // Emby/Jellyfin 无密码用户放行；其余媒体服务按 passwordOptional。
+            type.isMediaServer &&
+                type !in listOf(TvMountType.EMBY, TvMountType.JELLYFIN) &&
+                !type.passwordOptional && pass.isBlank() ->
+                "请填写密码"
+            type == TvMountType.SMB && path.isBlank() -> "请填写共享名"
+            else -> null
+        }
     }
 
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xF20B0E14))
-            .padding(horizontal = 56.dp, vertical = 28.dp),
+        modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14))
+            .focusProperties { exit = { FocusRequester.Cancel } }
+            .padding(horizontal = 44.dp, vertical = 22.dp),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
             modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
                 if (initial.serverUrl.isBlank()) {
                     "添加${type.label}"
                 } else "编辑${type.label}",
-                color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold
+                color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold
             )
             TvTextInputField(
                 value = name,
@@ -2068,9 +2762,12 @@ private fun TvMountFormOverlay(
                 ) {
                     Text("协议", color = Color(0xCCFFFFFF), fontSize = 14.sp)
                     TvActionCapsule("HTTP", accent = scheme == "http") {
+                        // 端口仍为旧默认时同步：8920 -> 8096。
+                        if (port.trim() == "8920") port = "8096"
                         scheme = "http"
                     }
                     TvActionCapsule("HTTPS", accent = scheme == "https") {
+                        if (port.trim() == "8096") port = "8920"
                         scheme = "https"
                     }
                     if (scheme == "https") {
@@ -2093,12 +2790,19 @@ private fun TvMountFormOverlay(
                 TvTextInputField(
                     value = host,
                     onValueChange = { text ->
-                        if (!applySmartPaste(text)) host = text
+                        if (!applySmartPaste(text) && !splitHostPort(text)) {
+                            host = text
+                        }
                     },
-                    label = "服务器地址（可粘贴完整链接）",
+                    label = if (initial.serverUrl.isBlank()) {
+                        "服务器地址（可粘贴完整链接）"
+                    } else "服务器地址（已打码，可粘贴新链接）",
                     placeholder = "局域网地址或域名",
+                    isPassword = initial.serverUrl.isNotBlank(),
                     kind = TvKeyboardKind.URL,
-                    onDone = { applySmartPaste(host) },
+                    onDone = {
+                        if (!applySmartPaste(host)) splitHostPort(host)
+                    },
                     modifier = Modifier.weight(2.2f)
                         .focusRequester(hostFocus)
                         .focusProperties {
@@ -2144,7 +2848,9 @@ private fun TvMountFormOverlay(
                 TvTextInputField(
                     value = user,
                     onValueChange = { user = it },
-                    label = "用户名",
+                    label = if (initial.username.isBlank()) "用户名"
+                    else "用户名（已打码）",
+                    isPassword = initial.username.isNotBlank(),
                     kind = TvKeyboardKind.TEXT,
                     modifier = Modifier.weight(1f)
                         .focusRequester(userFocus)
@@ -2156,7 +2862,10 @@ private fun TvMountFormOverlay(
                 TvTextInputField(
                     value = pass,
                     onValueChange = { pass = it },
-                    label = if (type.passwordOptional) "密码（可选）" else "密码",
+                    label = if (
+                        type.passwordOptional ||
+                        type in listOf(TvMountType.EMBY, TvMountType.JELLYFIN)
+                    ) "密码（可选）" else "密码",
                     isPassword = true,
                     kind = TvKeyboardKind.TEXT,
                     modifier = Modifier.weight(1f)
@@ -2165,6 +2874,20 @@ private fun TvMountFormOverlay(
                             up = portFocus; left = userFocus; down = saveFocus
                             next = saveFocus; previous = userFocus
                         }
+                )
+            }
+            if (type == TvMountType.SMB) {
+                TvTextInputField(
+                    value = domain,
+                    onValueChange = { domain = it },
+                    label = "域 / 工作组（可选）",
+                    placeholder = "WORKGROUP",
+                    kind = TvKeyboardKind.TEXT,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "SMB 文件读取未接通：保存只做协议探测，不会扫描出影片。",
+                    color = Color(0xFFFBBF24), fontSize = 13.sp
                 )
             }
             Text(
@@ -2184,7 +2907,11 @@ private fun TvMountFormOverlay(
                 ) { onDismiss() }
                 Spacer(modifier = Modifier.width(12.dp))
                 TvActionCapsule(
-                    if (testing) "验证中..." else "验证并保存",
+                    when {
+                        testing -> "验证中..."
+                        type == TvMountType.SMB -> "探测并保存"
+                        else -> "验证并保存"
+                    },
                     Modifier.focusRequester(saveFocus)
                         .focusProperties {
                             up = passFocus; left = cancelFocus
@@ -2207,7 +2934,8 @@ private fun TvMountFormOverlay(
                                         // resolvedPath 自动填回表单并随保存落盘。
                                         val result = TvWebDavScanner
                                             .testConnectionDetailed(
-                                                cand.toWebDavConfig()
+                                                cand.toWebDavConfig(),
+                                                context = context
                                             )
                                         testing = false
                                         msg = tvSanitizeStatus(
@@ -2251,20 +2979,27 @@ private fun TvMountFormOverlay(
                                     TvMountType.FEINIU, TvMountType.ZSPACE,
                                     TvMountType.UGREEN -> {
                                         val (loggedIn, detail) =
-                                            TvMediaServerClient.login(cand)
+                                            TvMediaServerClient.login(cand, context)
                                         testing = false
                                         msg = tvSanitizeStatus(cand, detail)
                                         if (loggedIn != null) onSaved(loggedIn)
                                     }
                                     TvMountType.SMB -> {
-                                        val (ok, detail) = TvSmbProbe.probe(cand)
+                                        val diagnostic =
+                                            TvSmbProbe.probeDiagnostic(cand)
                                         testing = false
-                                        msg = tvSanitizeStatus(cand, detail)
-                                        if (ok) onSaved(cand)
+                                        msg = tvSanitizeStatus(
+                                            cand,
+                                            "未接通：仅协议探测；" +
+                                                diagnostic.message
+                                        )
+                                        if (!diagnostic.isError) onSaved(cand)
                                     }
                                     TvMountType.LOCAL -> {
+                                        // 本地挂载禁止表单保存（防毁 SAF URI）。
                                         testing = false
-                                        onSaved(cand)
+                                        msg = "本地挂载请重新选择目录或改名，" +
+                                            "不能在此编辑"
                                     }
                                 }
                             }

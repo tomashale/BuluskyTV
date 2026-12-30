@@ -55,6 +55,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -80,6 +81,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.bulusky.tv.core.BuluskyDesignTokens
 import kotlin.math.abs
 import kotlinx.coroutines.delay
@@ -387,21 +390,21 @@ private fun kbNeighbors(
 }
 
 /**
- * 玻璃面：树内覆盖层走 tvGlassSurface（Haze 真模糊/实心/跟随系统由主屏下发）；
- * Dialog 窗口内 Haze 采样源在主窗口、跨窗口不可用，退化为同色系渐变实心面
- * （不冒充真实模糊，与现有设置弹窗的实心面口径一致）。
+ * 键盘面（v18）：一律不透明深色实心渐变。原 Haze 玻璃白雾 tint 叠亮底
+ * 导致键盘发白发淡、底层文字透出鬼影；键盘是输入覆盖层，可读性优先于
+ * 玻璃效果，不冒充真实模糊。spec/useHaze 参数保留兼容调用点，不再改变面色。
  */
 private fun Modifier.kbSurface(
     spec: TvGlassSpec?,
     useHaze: Boolean,
     radiusDp: Int,
     solid: Color
-): Modifier = if (useHaze) {
-    tvGlassSurface(spec, radiusDp, solid)
-} else {
-    clip(RoundedCornerShape(radiusDp.dp))
-        .background(Brush.verticalGradient(listOf(solid, solid.copy(alpha = 0.94f))))
-}
+): Modifier = clip(RoundedCornerShape(radiusDp.dp))
+    .background(
+        Brush.verticalGradient(
+            listOf(solid.copy(alpha = 1f), solid.copy(alpha = 1f))
+        )
+    )
 
 /**
  * 遥控 OK/Enter/空格激活：在 preview 阶段消费，避免宿主 Activity 的长按菜单
@@ -479,8 +482,8 @@ fun TvTextInputField(
     }
     Box(
         modifier = modifier
-            .heightIn(min = 58.dp)
-            .kbSurface(glassSpec, useHaze = true, radiusDp = 14, solid = KbSurface.copy(alpha = 0.88f))
+            .heightIn(min = 50.dp)
+            .kbSurface(glassSpec, useHaze = true, radiusDp = 14, solid = Color(0xFF161D2A))
             .background(
                 when {
                     focused -> KbCyan.copy(alpha = 0.16f)
@@ -490,8 +493,8 @@ fun TvTextInputField(
                 RoundedCornerShape(14.dp)
             )
             .border(
-                width = if (focused) 2.dp else 0.dp,
-                color = if (focused) KbCyan else Color.Transparent,
+                width = if (focused) 2.5.dp else 1.dp,
+                color = if (focused) KbCyan else Color.White.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(14.dp)
             )
             .focusRequester(fieldFocus)
@@ -500,7 +503,7 @@ fun TvTextInputField(
             .clickable(interactionSource = interaction, indication = null) {
                 keyboardOpen = true
             }
-            .padding(horizontal = 14.dp, vertical = 9.dp)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val fieldMaxWidth = maxWidth
@@ -516,7 +519,7 @@ fun TvTextInputField(
                     Text(
                         text = display,
                         color = if (value.isEmpty()) KbTextMuted else KbTextPrimary,
-                        fontSize = 17.sp,
+                        fontSize = 15.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -557,9 +560,26 @@ fun TvTextInputField(
             },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
-                dismissOnClickOutside = false
+                dismissOnClickOutside = false,
+                decorFitsSystemWindows = false
             )
         ) {
+            // Dialog 窗口默认 wrap 高度会让遮罩只盖键盘区、底层透出；
+            // 强制全屏窗口 + 透明窗底，遮罩与焦点陷阱覆盖整屏。
+            val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)
+                ?.window
+            SideEffect {
+                dialogWindow?.setLayout(
+                    android.view.WindowManager.LayoutParams.MATCH_PARENT,
+                    android.view.WindowManager.LayoutParams.MATCH_PARENT
+                )
+                dialogWindow?.setBackgroundDrawable(
+                    android.graphics.drawable.ColorDrawable(
+                        android.graphics.Color.TRANSPARENT
+                    )
+                )
+                dialogWindow?.setDimAmount(0f)
+            }
             TvKeyboardSheet(
                 initialValue = value,
                 label = label,
@@ -668,15 +688,20 @@ private fun TvKeyboardSheet(
     val pwCancelFocus = remember { FocusRequester() }
     val pwConfirmFocus = remember { FocusRequester() }
 
+    // v18 紧凑自适应：覆盖层约占屏高一半，宽度显式按屏宽钳制
+    // （Dialog wrap 测量下 fillMaxWidth 会把键行撑出屏外，右侧键被切）。
+    // 每行权重合计 12（数字行 3），键宽由权重均分，10 列完整不溢出。
     val keyHeight = when {
-        configuration.screenHeightDp < 500 -> 42.dp
-        configuration.screenHeightDp < 620 -> 48.dp
-        else -> 54.dp
+        configuration.screenHeightDp < 500 -> 34.dp
+        configuration.screenHeightDp < 620 -> 36.dp
+        configuration.screenHeightDp < 800 -> 40.dp
+        else -> 44.dp
     }
-    val keyGap = if (configuration.screenHeightDp < 500) 6.dp else 8.dp
+    val keyGap = 5.dp
     val keysAreaHeight = keyHeight * layout.size + keyGap * (layout.size - 1)
-    val crossWidth = if (configuration.screenWidthDp < 900) 178.dp else 214.dp
-    val qrSize = (keysAreaHeight - 8.dp).coerceIn(150.dp, 252.dp)
+    val crossWidth = if (configuration.screenWidthDp < 900) 150.dp else 168.dp
+    val sheetWidth = minOf(configuration.screenWidthDp - 48, 920).dp
+    val qrSize = (keysAreaHeight - 8.dp).coerceIn(140.dp, 220.dp)
 
     val cursorTransition = rememberInfiniteTransition(label = "kbCursor")
     val cursorAlpha by cursorTransition.animateFloat(
@@ -945,7 +970,7 @@ private fun TvKeyboardSheet(
 
     BackHandler(enabled = !closing) { handleBack() }
     val scrimAlpha by animateFloatAsState(
-        targetValue = if (shown) 0.55f else 0f,
+        targetValue = if (shown) 0.80f else 0f,
         animationSpec = tween(200),
         label = "kbScrim"
     )
@@ -953,6 +978,7 @@ private fun TvKeyboardSheet(
     Box(
         Modifier
             .fillMaxSize()
+            .focusProperties { exit = { FocusRequester.Cancel } }
             .onPreviewKeyEvent { ev ->
                 when {
                     ev.key == Key.Back || ev.key == Key.Escape -> {
@@ -1003,10 +1029,9 @@ private fun TvKeyboardSheet(
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
                 Column(
                     Modifier
-                        .widthIn(max = 1240.dp)
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 14.dp)
-                        .kbSurface(glassSpec, useHazeGlass, 24, KbElevated.copy(alpha = 0.95f))
+                        .width(sheetWidth)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .kbSurface(glassSpec, useHazeGlass, 20, Color(0xFF10151F))
                         .pointerInput(Unit) {
                             // 吞掉面板空白处指针，防穿透到下层 UI / 误触遮罩关闭。
                             awaitPointerEventScope {
@@ -1015,7 +1040,7 @@ private fun TvKeyboardSheet(
                                 }
                             }
                         }
-                        .padding(horizontal = 22.dp, vertical = 18.dp)
+                        .padding(horizontal = 18.dp, vertical = 12.dp)
                 ) {
                     // 顶部：标签 + 当前输入内容（密码掩码，长文本自动滚到尾部）+ 状态
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1023,7 +1048,7 @@ private fun TvKeyboardSheet(
                             Text(
                                 text = label,
                                 color = KbCyan,
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -1043,7 +1068,7 @@ private fun TvKeyboardSheet(
                                     Text(
                                         text = displayText,
                                         color = if (draft.isEmpty()) KbTextMuted else KbTextPrimary,
-                                        fontSize = 22.sp,
+                                        fontSize = 19.sp,
                                         maxLines = 1,
                                         softWrap = false
                                     )
@@ -1051,7 +1076,7 @@ private fun TvKeyboardSheet(
                                 Spacer(Modifier.width(6.dp))
                                 Box(
                                     Modifier
-                                        .size(width = 2.dp, height = 24.dp)
+                                        .size(width = 2.dp, height = 20.dp)
                                         .background(KbCyan.copy(alpha = cursorAlpha))
                                 )
                                 if (masked && draft.isNotEmpty()) {
@@ -1073,7 +1098,7 @@ private fun TvKeyboardSheet(
                             maxLines = 1
                         )
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(10.dp))
                     when {
                         pending != null -> {
                             Column(
@@ -1158,12 +1183,12 @@ private fun TvKeyboardSheet(
                                         )
                                     }
                                 }
-                                Spacer(Modifier.width(28.dp))
-                                Column(Modifier.widthIn(max = 420.dp)) {
+                                Spacer(Modifier.width(22.dp))
+                                Column(Modifier.widthIn(max = 380.dp)) {
                                     Text(
                                         text = "跨屏输入",
                                         color = KbTextPrimary,
-                                        fontSize = 24.sp,
+                                        fontSize = 21.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Spacer(Modifier.height(6.dp))
@@ -1243,7 +1268,7 @@ private fun TvKeyboardSheet(
                                 horizontalArrangement = if (isNumberKind) {
                                     Arrangement.Center
                                 } else {
-                                    Arrangement.spacedBy(14.dp)
+                                    Arrangement.spacedBy(12.dp)
                                 },
                                 verticalAlignment = Alignment.Top
                             ) {
@@ -1270,7 +1295,7 @@ private fun TvKeyboardSheet(
                                 }
                                 Column(
                                     modifier = if (isNumberKind) {
-                                        Modifier.widthIn(max = 440.dp).fillMaxWidth()
+                                        Modifier.widthIn(max = 360.dp).fillMaxWidth()
                                     } else {
                                         Modifier.weight(1f)
                                     },
@@ -1278,6 +1303,7 @@ private fun TvKeyboardSheet(
                                 ) {
                                     layout.forEach { row ->
                                         Row(
+                                            modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(keyGap)
                                         ) {
                                             row.forEach { kbKey ->
@@ -1359,21 +1385,25 @@ private fun KbKeyButton(
                 scaleX = sc
                 scaleY = sc
             }
-            .kbSurface(glassSpec, useHazeGlass, 12, KbElevated.copy(alpha = 0.92f))
+            .kbSurface(glassSpec, useHazeGlass, 10, Color(0xFF1D2636))
             .background(
                 when {
-                    focused -> KbCyan.copy(alpha = 0.30f)
-                    kbKey.active -> KbCyan.copy(alpha = 0.22f)
-                    hovered -> Color.White.copy(alpha = 0.10f)
+                    focused -> KbCyan.copy(alpha = 0.92f)
+                    kbKey.active -> KbCyan.copy(alpha = 0.28f)
+                    hovered -> Color.White.copy(alpha = 0.12f)
                     kbKey.emphasized -> KbCyan.copy(alpha = 0.12f)
                     else -> Color.Transparent
                 },
-                RoundedCornerShape(12.dp)
+                RoundedCornerShape(10.dp)
             )
             .border(
-                width = if (focused) 2.dp else 0.dp,
-                color = if (focused) KbCyan else Color.Transparent,
-                shape = RoundedCornerShape(12.dp)
+                width = if (focused) 2.5.dp else 1.dp,
+                color = when {
+                    focused -> KbCyan
+                    kbKey.active -> KbCyan.copy(alpha = 0.55f)
+                    else -> Color.White.copy(alpha = 0.12f)
+                },
+                shape = RoundedCornerShape(10.dp)
             )
             .focusRequester(focusRequester)
             .focusProperties {
@@ -1404,15 +1434,16 @@ private fun KbKeyButton(
         Text(
             text = kbKey.label,
             color = when {
+                focused -> Color(0xFF06222B)
                 kbKey.action == KbAction.DONE -> KbCyan
                 kbKey.active -> KbCyan
-                else -> KbTextPrimary.copy(alpha = 0.94f)
+                else -> Color.White
             },
             fontSize = when {
-                kbKey.label.length <= 1 -> 21.sp
-                kbKey.label.length == 2 -> 17.sp
-                kbKey.label.length <= 4 -> 15.sp
-                else -> 13.sp
+                kbKey.label.length <= 1 -> 18.sp
+                kbKey.label.length == 2 -> 15.sp
+                kbKey.label.length <= 4 -> 13.sp
+                else -> 12.sp
             },
             fontWeight = if (focused || kbKey.emphasized || kbKey.action != KbAction.CHAR) {
                 FontWeight.SemiBold
@@ -1448,26 +1479,26 @@ private fun KbCrossCard(
                 scaleX = sc
                 scaleY = sc
             }
-            .kbSurface(glassSpec, useHazeGlass, 18, KbElevated.copy(alpha = 0.94f))
+            .kbSurface(glassSpec, useHazeGlass, 16, Color(0xFF141C2A))
             .background(
                 Brush.verticalGradient(
                     listOf(
                         KbCyan.copy(
                             alpha = when {
-                                focused -> 0.34f
-                                hovered -> 0.24f
-                                else -> 0.16f
+                                focused -> 0.24f
+                                hovered -> 0.16f
+                                else -> 0.09f
                             }
                         ),
-                        KbCyan.copy(alpha = 0.05f)
+                        KbCyan.copy(alpha = 0.03f)
                     )
                 ),
-                RoundedCornerShape(18.dp)
+                RoundedCornerShape(16.dp)
             )
             .border(
                 width = if (focused) 2.5.dp else 1.dp,
                 color = if (focused) KbCyan else KbCyan.copy(alpha = 0.35f),
-                shape = RoundedCornerShape(18.dp)
+                shape = RoundedCornerShape(16.dp)
             )
             .focusRequester(focusRequester)
             .focusProperties {
@@ -1485,19 +1516,19 @@ private fun KbCrossCard(
             .hoverable(interaction)
             .kbActivationKeys(onActivate = onActivate)
             .clickable(interactionSource = interaction, indication = null, onClick = onActivate)
-            .padding(16.dp),
+            .padding(12.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             KbQrGlyph(
-                modifier = Modifier.size(52.dp),
+                modifier = Modifier.size(40.dp),
                 tint = if (providerAvailable) KbCyan else KbTextMuted
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = "跨屏输入",
                 color = KbTextPrimary,
-                fontSize = 22.sp,
+                fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1
             )
@@ -1505,10 +1536,10 @@ private fun KbCrossCard(
             Text(
                 text = "手机扫码输入更方便",
                 color = KbTextSecondary,
-                fontSize = 14.sp,
+                fontSize = 13.sp,
                 textAlign = TextAlign.Center
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
             Box(
                 Modifier
                     .clip(RoundedCornerShape(50))
@@ -1556,19 +1587,23 @@ private fun KbPillButton(
     val hovered by interaction.collectIsHoveredAsState()
     Box(
         modifier = Modifier
-            .kbSurface(glassSpec, useHazeGlass, 24, KbElevated.copy(alpha = 0.92f))
+            .kbSurface(glassSpec, useHazeGlass, 24, Color(0xFF1D2636))
             .background(
                 when {
-                    primary -> KbCyan.copy(alpha = if (focused) 0.38f else 0.24f)
-                    focused -> Color.White.copy(alpha = 0.14f)
-                    hovered -> Color.White.copy(alpha = 0.08f)
+                    focused -> KbCyan.copy(alpha = 0.92f)
+                    primary -> KbCyan.copy(alpha = 0.18f)
+                    hovered -> Color.White.copy(alpha = 0.12f)
                     else -> Color.Transparent
                 },
                 RoundedCornerShape(50)
             )
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) KbCyan else Color.White.copy(alpha = 0.18f),
+                width = if (focused) 2.5.dp else 1.dp,
+                color = when {
+                    focused -> KbCyan
+                    primary -> KbCyan.copy(alpha = 0.45f)
+                    else -> Color.White.copy(alpha = 0.18f)
+                },
                 shape = RoundedCornerShape(50)
             )
             .focusRequester(focusRequester)
@@ -1584,13 +1619,17 @@ private fun KbPillButton(
             .hoverable(interaction)
             .kbActivationKeys(onActivate = onClick)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 11.dp),
+            .padding(horizontal = 18.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            color = if (primary) KbCyan else KbTextPrimary,
-            fontSize = 16.sp,
+            color = when {
+                focused -> Color(0xFF06222B)
+                primary -> KbCyan
+                else -> KbTextPrimary
+            },
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1
         )

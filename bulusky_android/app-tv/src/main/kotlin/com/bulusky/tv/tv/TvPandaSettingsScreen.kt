@@ -1,6 +1,10 @@
 package com.bulusky.tv.tv
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.os.Looper
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -26,6 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -98,7 +103,7 @@ private val SetTextMain = Color(BuluskyDesignTokens.TEXT_PRIMARY)
 private val SetTextSub = Color(BuluskyDesignTokens.TEXT_SECONDARY)
 private val SetTextMuted = Color(BuluskyDesignTokens.TEXT_MUTED)
 private val SetDanger = Color(0xFFF28B82)
-private val SetSurfaceSolid = Color(BuluskyDesignTokens.BG_SURFACE_ELEVATED).copy(alpha = 0.86f)
+private val SetSurfaceSolid = Color(BuluskyDesignTokens.BG_SURFACE_ELEVATED).copy(alpha = 0.94f)
 
 /** 设置分类（横排定版顺序）。 */
 private enum class SettingsCategory(val label: String) {
@@ -131,7 +136,7 @@ data class PandaSourceEntry(
 )
 
 /**
- * 已连接挂载的展示条目（只承载名称/类型/状态/上次扫描，禁止地址与账号）。
+ * 已保存挂载的展示条目（只承载名称/类型/状态/上次扫描，禁止地址与账号）。
  * typeKey 取值：webdav/emby/fnos/local/jellyfin/ugreen/zspace/smb。
  */
 data class PandaMountEntry(
@@ -141,7 +146,9 @@ data class PandaMountEntry(
     val typeLabel: String,
     val statusText: String = "",
     val lastScanText: String = "",
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    // 详情页地址全掩码（••••••/本地目录），完整地址禁止进本条目。
+    val maskedAddress: String = ""
 )
 
 /**
@@ -200,7 +207,7 @@ data class PandaSettingsState(
     val aiModel: String = "",
     val aiHasKey: Boolean = false,
     val mountCount: Int = 0,
-    // v17 追加（带默认值）：播放缓冲档位（低延迟/均衡/流畅）、已连接挂载、
+    // v17 追加（带默认值）：播放缓冲档位（低延迟/均衡/流畅）、已保存挂载、
     // 当前订阅源的频道管理数据。协调者未填充时对应区域显示空状态，不造假数据。
     val playbackBufferMode: String = "均衡",
     val mountEntries: List<PandaMountEntry> = emptyList(),
@@ -231,6 +238,7 @@ private enum class PandaUpdatePhase {
     UP_TO_DATE,
     FOUND,
     DOWNLOADING,
+    NO_RELEASE,
     ERROR
 }
 
@@ -239,7 +247,7 @@ private enum class PandaUpdatePhase {
 // ---------------------------------------------------------------------------
 
 /** 脱敏：只保留 scheme://host[:port]，路径、查询、账号信息全部遮蔽。 */
-private fun maskUrlForDisplay(raw: String): String {
+internal fun maskUrlForDisplay(raw: String): String {
     val value = raw.trim()
     if (value.isBlank()) return ""
     val schemeEnd = value.indexOf("://")
@@ -297,10 +305,10 @@ private fun Modifier.setSurface(focused: Boolean, hovered: Boolean, radiusDp: In
     val shape = RoundedCornerShape(radiusDp.dp)
     return when {
         focused -> this.clip(shape)
-            .background(Color.White.copy(alpha = 0.14f))
+            .background(SetCyan.copy(alpha = 0.18f))
             .border(2.5.dp, SetCyan, shape)
         hovered -> this.tvGlassSurface(spec, radiusDp, SetSurfaceSolid)
-            .border(1.dp, Color.White.copy(alpha = 0.35f), shape)
+            .border(1.dp, Color.White.copy(alpha = 0.30f), shape)
         else -> this.tvGlassSurface(spec, radiusDp, SetSurfaceSolid)
     }
 }
@@ -314,7 +322,11 @@ fun PandaPillButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     // v17 追加（带默认值）：长按回调，订阅胶囊长按菜单等场景使用。
-    onLongClick: (() -> Unit)? = null
+    onLongClick: (() -> Unit)? = null,
+    // v18 追加（带默认值）：分类行/返回等紧凑胶囊尺寸，默认保持原尺寸。
+    fontSizeSp: Int = 14,
+    horizontalPaddingDp: Int = 16,
+    verticalPaddingDp: Int = 7
 ) {
     var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
@@ -327,7 +339,7 @@ fun PandaPillButton(
                 when {
                     focused && highlighted -> SetCyan.copy(alpha = 0.92f)
                     focused -> Color.White.copy(alpha = 0.16f)
-                    highlighted -> SetCyan.copy(alpha = 0.20f)
+                    highlighted -> SetCyan.copy(alpha = 0.12f)
                     hovered -> Color.White.copy(alpha = 0.12f)
                     else -> Color.White.copy(alpha = 0.07f)
                 }
@@ -337,7 +349,7 @@ fun PandaPillButton(
                 color = when {
                     focused && isDanger -> SetDanger
                     focused -> SetCyan
-                    highlighted -> SetCyan.copy(alpha = 0.55f)
+                    highlighted -> SetCyan.copy(alpha = 0.40f)
                     hovered -> Color.White.copy(alpha = 0.35f)
                     else -> Color.White.copy(alpha = 0.16f)
                 },
@@ -351,7 +363,10 @@ fun PandaPillButton(
                 onClick = onClick,
                 onLongClick = onLongClick
             )
-            .padding(horizontal = 20.dp, vertical = 9.dp),
+            .padding(
+                horizontal = horizontalPaddingDp.dp,
+                vertical = verticalPaddingDp.dp
+            ),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -361,9 +376,11 @@ fun PandaPillButton(
                 isDanger -> SetDanger
                 else -> SetTextMain
             },
-            fontSize = 15.sp,
+            fontSize = fontSizeSp.sp,
             fontWeight = FontWeight.SemiBold,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -385,7 +402,7 @@ private fun SetSelectChip(
             .clip(shape)
             .background(
                 when {
-                    selected -> SetCyan.copy(alpha = if (focused) 0.92f else 0.22f)
+                    selected -> SetCyan.copy(alpha = if (focused) 0.92f else 0.14f)
                     focused -> Color.White.copy(alpha = 0.16f)
                     hovered -> Color.White.copy(alpha = 0.12f)
                     else -> Color.White.copy(alpha = 0.06f)
@@ -395,7 +412,7 @@ private fun SetSelectChip(
                 width = if (focused) 2.5.dp else 1.dp,
                 color = when {
                     focused -> SetCyan
-                    selected -> SetCyan.copy(alpha = 0.55f)
+                    selected -> SetCyan.copy(alpha = 0.40f)
                     hovered -> Color.White.copy(alpha = 0.35f)
                     else -> Color.White.copy(alpha = 0.14f)
                 },
@@ -404,15 +421,17 @@ private fun SetSelectChip(
             .onFocusChanged { focused = it.isFocused }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
             color = if (selected && focused) Color(0xFF06222B) else SetTextMain,
-            fontSize = 16.sp,
+            fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -421,8 +440,8 @@ private fun SetSelectChip(
 private fun SetToggleSwitch(checked: Boolean) {
     Box(
         modifier = Modifier
-            .width(54.dp)
-            .height(30.dp)
+            .width(46.dp)
+            .height(26.dp)
             .clip(RoundedCornerShape(50))
             .background(if (checked) SetCyan else Color.White.copy(alpha = 0.22f))
             .padding(3.dp),
@@ -430,7 +449,7 @@ private fun SetToggleSwitch(checked: Boolean) {
     ) {
         Box(
             modifier = Modifier
-                .size(24.dp)
+                .size(20.dp)
                 .clip(CircleShape)
                 .background(if (checked) Color(0xFF06222B) else Color(0xFFE5EAF2))
         )
@@ -451,19 +470,19 @@ private fun SetToggleRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(60.dp)
+            .height(48.dp)
             .setSurface(focused, hovered)
             .onFocusChanged { focused = it.isFocused }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onToggle)
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 18.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = title,
             color = SetTextMain,
-            fontSize = 18.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -492,7 +511,7 @@ private fun SetActionRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(60.dp)
+            .height(48.dp)
             .setSurface(focused, hovered)
             .onFocusChanged { focused = it.isFocused }
             .onPreviewKeyEvent { ev ->
@@ -506,14 +525,14 @@ private fun SetActionRow(
             }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 18.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = title,
             color = SetTextMain,
-            fontSize = 18.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -527,7 +546,7 @@ private fun SetActionRow(
                 rightHighlight -> SetCyan
                 else -> SetTextSub
             },
-            fontSize = 16.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -535,7 +554,11 @@ private fun SetActionRow(
     }
 }
 
-/** 左标签 + 右单选胶囊组行（标签不聚焦，胶囊逐个聚焦，左右直行）。 */
+/**
+ * 左标签 + 右单选胶囊组行（标签不聚焦，胶囊逐个聚焦，左右直行）。
+ * fillChips=true 时胶囊等宽填满剩余宽度（v18 播放与画质定版行）：
+ * 整行左右边缘与下方开关行对齐成组，末项（如 4K HDR）不孤悬、不换行。
+ */
 @Composable
 private fun SetChipRow(
     title: String,
@@ -543,25 +566,35 @@ private fun SetChipRow(
     selectedIndex: Int,
     modifier: Modifier = Modifier,
     chipModifier: (Int) -> Modifier = { Modifier },
+    fillChips: Boolean = false,
     onSelect: (Int) -> Unit
 ) {
     Row(
-        modifier = modifier.fillMaxWidth().height(60.dp),
+        modifier = modifier.fillMaxWidth().height(48.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = title,
             color = SetTextMain,
-            fontSize = 18.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.Medium,
-            modifier = Modifier.width(170.dp)
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(118.dp)
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = if (fillChips) Modifier.weight(1f) else Modifier,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             options.forEachIndexed { index, label ->
                 SetSelectChip(
                     label = label,
                     selected = index == selectedIndex,
-                    modifier = chipModifier(index),
+                    modifier = (if (fillChips) {
+                        Modifier.weight(1f)
+                    } else {
+                        Modifier
+                    }).then(chipModifier(index)),
                     onClick = { onSelect(index) }
                 )
             }
@@ -574,9 +607,9 @@ private fun SetSectionLabel(title: String) {
     Text(
         text = title,
         color = SetCyan,
-        fontSize = 15.sp,
+        fontSize = 14.sp,
         fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 14.dp, bottom = 4.dp, start = 4.dp)
+        modifier = Modifier.padding(top = 10.dp, bottom = 3.dp, start = 4.dp)
     )
 }
 
@@ -596,10 +629,10 @@ private fun SetConfirmDialog(
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = Color(0xFF1A2130),
-            modifier = Modifier.width(480.dp)
+            modifier = Modifier.width(440.dp)
         ) {
-            Column(modifier = Modifier.padding(28.dp)) {
-                Text(text = title, color = SetTextMain, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            Column(modifier = Modifier.padding(22.dp)) {
+                Text(text = title, color = SetTextMain, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(text = message, color = SetTextSub, fontSize = 15.sp, lineHeight = 22.sp)
                 Spacer(modifier = Modifier.height(24.dp))
@@ -767,27 +800,27 @@ private fun SubscriptionContent(
 
     Row(
         modifier = Modifier.fillMaxSize(),
-        horizontalArrangement = Arrangement.spacedBy(36.dp)
+        horizontalArrangement = Arrangement.spacedBy(28.dp)
     ) {
         // ---- 左：扫码添加 + 配对码 + 手动输入 ----
         Column(
-            modifier = Modifier.width(300.dp).fillMaxHeight(),
+            modifier = Modifier.width(264.dp).fillMaxHeight(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = "扫码添加",
                 color = SetTextMain,
-                fontSize = 20.sp,
+                fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             var qrFocused by remember { mutableStateOf(false) }
             val qrInteraction = remember { MutableInteractionSource() }
             val qrHovered by qrInteraction.collectIsHoveredAsState()
             Box(
                 modifier = Modifier
-                    .size(248.dp)
+                    .size(216.dp)
                     .then(
                         if (qrBitmap != null) {
                             Modifier.clip(RoundedCornerShape(16.dp)).background(Color.White)
@@ -821,7 +854,7 @@ private fun SubscriptionContent(
                     Image(
                         bitmap = qrBitmap.asImageBitmap(),
                         contentDescription = "扫码添加订阅二维码，确认键放大",
-                        modifier = Modifier.fillMaxSize().padding(14.dp)
+                        modifier = Modifier.fillMaxSize().padding(12.dp)
                     )
                 } else {
                     Column(
@@ -855,13 +888,13 @@ private fun SubscriptionContent(
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             if (qrBitmap != null && pairingState.first.isNotBlank()) {
                 val formatted = pairingState.first.chunked(3).joinToString(" ")
                 Text(
                     text = "配对码 $formatted",
                     color = SetCyan,
-                    fontSize = 21.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center
                 )
@@ -881,7 +914,7 @@ private fun SubscriptionContent(
                     textAlign = TextAlign.Center
                 )
             }
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             PandaPillButton(
                 label = "手动输入订阅源",
                 highlighted = true,
@@ -905,8 +938,8 @@ private fun SubscriptionContent(
 
         // ---- 右：订阅资料（标签在框前，EPG 框紧贴 M3U 框下方对齐） ----
         Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            val labelWidth = 118.dp
-            val trailingWidth = 248.dp
+            val labelWidth = 104.dp
+            val trailingWidth = 238.dp
             // M3U 行：订阅名标签 + 脱敏地址框 + 自动更新开关与可填小时数
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -919,7 +952,7 @@ private fun SubscriptionContent(
                 Box(
                     modifier = Modifier
                         .width(labelWidth)
-                        .height(54.dp)
+                        .height(46.dp)
                         .setSurface(nameFocused, nameHovered, 12)
                         .focusRequester(nameLabelFocus)
                         .upToCategoryChip(categoryChipRequester)
@@ -957,7 +990,7 @@ private fun SubscriptionContent(
                     Text(
                         text = selected?.name?.ifBlank { "未命名订阅" } ?: "订阅名称",
                         color = SetTextMain,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1032,24 +1065,25 @@ private fun SubscriptionContent(
                                     onToggleGlobalAutoUpdate()
                                 }
                             }
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(text = "自动更新", color = SetTextSub, fontSize = 15.sp, maxLines = 1)
+                        Text(text = "自动更新", color = SetTextSub, fontSize = 14.sp, maxLines = 1)
                         SetToggleSwitch(checked = autoChecked)
                     }
                     val hoursValue = selected?.intervalHours ?: globalIntervalHours
                     var hoursText by remember(selected?.id, hoursValue) {
                         mutableStateOf(hoursValue.toString())
                     }
+                    Text(text = "每", color = SetTextSub, fontSize = 14.sp, maxLines = 1)
                     TvTextInputField(
                         value = hoursText,
                         onValueChange = { input ->
                             hoursText = input.filter { it.isDigit() }.take(3)
                         },
                         label = "间隔",
-                        modifier = Modifier.width(76.dp)
+                        modifier = Modifier.width(60.dp)
                             .upToCategoryChip(categoryChipRequester),
                         placeholder = "6",
                         kind = TvKeyboardKind.NUMBER,
@@ -1072,10 +1106,10 @@ private fun SubscriptionContent(
                             }
                         }
                     )
-                    Text(text = "小时", color = SetTextSub, fontSize = 15.sp, maxLines = 1)
+                    Text(text = "小时", color = SetTextSub, fontSize = 14.sp, maxLines = 1)
                 }
             }
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             // EPG 行：标签在框前，框与 M3U 框左边缘对齐、宽度一致
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1083,13 +1117,13 @@ private fun SubscriptionContent(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Box(
-                    modifier = Modifier.width(labelWidth).height(54.dp).padding(horizontal = 12.dp),
+                    modifier = Modifier.width(labelWidth).height(46.dp).padding(horizontal = 12.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
                     Text(
                         text = "节目单 EPG",
                         color = SetTextSub,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
@@ -1137,7 +1171,7 @@ private fun SubscriptionContent(
                     modifier = Modifier.padding(start = labelWidth + 12.dp)
                 )
             }
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(14.dp))
             // 订阅名胶囊行：最后固定“＋ 添加订阅源”，源多时横向滚动
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1179,7 +1213,7 @@ private fun SubscriptionContent(
                     fontSize = 13.sp
                 )
             }
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             // 动作行：立即更新 / 查看内容 / 编辑 / 停用
             if (selected != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1405,7 +1439,7 @@ private fun SubscriptionContent(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Box(
-                    modifier = Modifier.size(460.dp)
+                    modifier = Modifier.size(420.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.White)
                 ) {
@@ -1461,18 +1495,18 @@ private fun MaskedUrlBox(
     val hovered by interaction.collectIsHoveredAsState()
     Box(
         modifier = modifier
-            .height(54.dp)
+            .height(46.dp)
             .setSurface(focused, hovered, 12)
             .onFocusChanged { focused = it.isFocused }
             .hoverable(interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 14.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         Text(
             text = maskedText.ifBlank { placeholder },
             color = if (maskedText.isBlank()) SetTextMuted else SetTextMain,
-            fontSize = 16.sp,
+            fontSize = 14.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -1550,13 +1584,13 @@ private fun SourceFormDialog(
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = Color(0xFF1A2130),
-            modifier = Modifier.width(660.dp)
+            modifier = Modifier.width(620.dp)
         ) {
             Column(
                 modifier = Modifier.padding(28.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Text(text = title, color = SetTextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text(text = title, color = SetTextMain, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 if (isEdit && lastUpdateText.isNotBlank()) {
                     Text(
                         text = "上次更新 $lastUpdateText",
@@ -1846,10 +1880,12 @@ private fun DuplicateSourceDialog(
 }
 
 // ---------------------------------------------------------------------------
-// 影视库与网盘（挂载管理定版布局）
-// 第一行居中大号扫码添加（默认焦点）；第二行 WebDAV/Emby/飞牛影视/本地影片；
-// 第三行 Jellyfin/绿联云/极空间影视/SMB。八图标同尺寸四列严格对齐、每种一次。
-// 点类型图标永远是添加该类型新挂载；已有挂载在下方列表管理，二者不互相吞。
+// 影视库与网盘（挂载管理，v18 修正信息架构）
+// 先列已有挂载（状态/上次扫描在行内，焦点行操作对齐其正下方，OK 进详情：
+// 状态/上次扫描/打码地址 + 重新扫描/编辑/停用，删除单独危险操作+确认）；
+// 「新增挂载」才进类型选择网格（扫码居中突出 + 八类型四列对齐定版布局）。
+// 类型卡片上的已保存计数只是辅助信息，绝不是已有挂载的唯一入口。
+// 无已有挂载时直接显示新增网格（扫码默认焦点）。
 // ---------------------------------------------------------------------------
 
 private data class MountTypeTile(val key: String, val label: String, val glyph: String)
@@ -1879,6 +1915,8 @@ private fun MountsContent(
     onEditMount: (String) -> Unit,
     onToggleMount: (String) -> Unit,
     onDeleteMount: (String) -> Unit,
+    onMountsChanged: () -> Unit = {},
+    onDiagnoseMount: (String) -> Unit = {},
     initialFocusRequester: FocusRequester,
     backTick: Int,
     onDialogOpenChanged: (Boolean) -> Unit,
@@ -1886,227 +1924,632 @@ private fun MountsContent(
     categoryChipRequester: FocusRequester? = null
 ) {
     var selectedMountId by remember { mutableStateOf<String?>(null) }
+    var detailMountId by remember { mutableStateOf<String?>(null) }
+    var showAddGrid by remember { mutableStateOf(mountEntries.isEmpty()) }
     var deleteConfirmMount by remember { mutableStateOf<PandaMountEntry?>(null) }
-    LaunchedEffect(deleteConfirmMount != null) {
-        onDialogOpenChanged(deleteConfirmMount != null)
+    val mountsContext = androidx.compose.ui.platform.LocalContext.current
+    var localReselectId by remember { mutableStateOf<String?>(null) }
+    var localRenameEntry by remember { mutableStateOf<PandaMountEntry?>(null) }
+    var localActionError by remember { mutableStateOf("") }
+    // 本地挂载重新选择目录（设置页硬拦截表单编辑，防毁 SAF URI）。
+    val localDirLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        val targetId = localReselectId
+        localReselectId = null
+        if (uri != null && targetId != null) {
+            val granted = runCatching {
+                mountsContext.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+                mountsContext.contentResolver.persistedUriPermissions.any {
+                    it.uri == uri && it.isReadPermission
+                }
+            }.getOrDefault(false)
+            val latest = TvMountStore.load(mountsContext)
+            val duplicate = latest.firstOrNull {
+                it.type == TvMountType.LOCAL &&
+                    it.serverUrl == uri.toString() && it.id != targetId
+            }
+            when {
+                !granted ->
+                    localActionError = "目录授权未生效，未保存；请重新选择目录"
+                duplicate != null ->
+                    localActionError = "该本地目录已挂载，未重复添加"
+                else -> {
+                    val next = latest.map {
+                        if (it.id == targetId) {
+                            it.copy(serverUrl = uri.toString(), path = "")
+                        } else it
+                    }
+                    if (TvMountStore.save(mountsContext, next)) {
+                        localActionError = ""
+                        onMountsChanged()
+                        onRescanMount(targetId)
+                    } else {
+                        localActionError = TvMountStore.lastSaveError
+                            ?: "挂载保存失败，旧记录已保留"
+                    }
+                }
+            }
+        }
     }
-    val initialBackTick = remember { backTick }
-    LaunchedEffect(backTick) {
-        if (backTick > initialBackTick) deleteConfirmMount = null
+    fun openDiagnostics(entry: PandaMountEntry) {
+        // 诊断页由主屏整屏展示（独立内容块），本页只发挂载 id。
+        onDiagnoseMount(entry.id)
+    }
+    val scanFocus = remember { FocusRequester() }
+    val addButtonFocus = remember { FocusRequester() }
+    val detailBackFocus = remember { FocusRequester() }
+    val detailEntry = mountEntries.firstOrNull { it.id == detailMountId }
+    var hadMounts by remember { mutableStateOf(mountEntries.isNotEmpty()) }
+    LaunchedEffect(mountEntries.isEmpty()) {
+        if (mountEntries.isNotEmpty()) {
+            hadMounts = true
+        } else if (hadMounts) {
+            detailMountId = null
+            showAddGrid = true
+        }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // 第一行：居中大号扫码添加，默认焦点
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center
-        ) {
-            var scanFocused by remember { mutableStateOf(false) }
-            val scanInteraction = remember { MutableInteractionSource() }
-            val scanHovered by scanInteraction.collectIsHoveredAsState()
-            Column(
-                modifier = Modifier
-                    .width(440.dp)
-                    .height(96.dp)
-                    .setSurface(scanFocused, scanHovered, 18)
-                    .focusRequester(initialFocusRequester)
-                    .upToCategoryChip(categoryChipRequester)
-                    .onFocusChanged {
-                        scanFocused = it.isFocused
-                        if (it.isFocused) onRecordFocus(initialFocusRequester)
-                    }
-                    .hoverable(scanInteraction)
-                    .clickable(interactionSource = scanInteraction, indication = null) {
-                        onOpenMountScan()
-                        onOpenMountManagerFallback()
+    // 子层打开时主屏 Back 先关子层（删除确认 > 详情 > 新增网格），不退页。
+    val subLayerOpen = deleteConfirmMount != null || detailEntry != null ||
+        localRenameEntry != null ||
+        (showAddGrid && mountEntries.isNotEmpty())
+    LaunchedEffect(subLayerOpen) { onDialogOpenChanged(subLayerOpen) }
+    val initialBackTick = remember { backTick }
+    LaunchedEffect(backTick) {
+        if (backTick > initialBackTick) {
+            when {
+                localRenameEntry != null -> localRenameEntry = null
+                deleteConfirmMount != null -> deleteConfirmMount = null
+                detailMountId != null -> detailMountId = null
+                showAddGrid && mountEntries.isNotEmpty() -> showAddGrid = false
+            }
+        }
+    }
+    // 进详情/新增网格时焦点落该层首控件；回列表落「新增挂载」。
+    var wasAddGrid by remember { mutableStateOf(showAddGrid) }
+    LaunchedEffect(showAddGrid, detailMountId) {
+        when {
+            detailMountId != null -> {
+                delay(60L)
+                runCatching { detailBackFocus.requestFocus() }
+            }
+            showAddGrid && mountEntries.isNotEmpty() -> {
+                delay(60L)
+                runCatching { scanFocus.requestFocus() }
+            }
+            !showAddGrid && wasAddGrid && mountEntries.isNotEmpty() -> {
+                delay(60L)
+                runCatching { addButtonFocus.requestFocus() }
+            }
+        }
+        wasAddGrid = showAddGrid
+    }
+
+    when {
+        detailEntry != null -> {
+            // ---- 已有挂载详情 ----
+            Column(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PandaPillButton(
+                        label = "← 返回",
+                        highlighted = false,
+                        modifier = Modifier.focusRequester(detailBackFocus)
+                            .upToCategoryChip(categoryChipRequester),
+                        onClick = { detailMountId = null }
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text(
+                        text = detailEntry.name.ifBlank { detailEntry.typeLabel },
+                        color = SetTextMain,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                val detailRows = listOf(
+                    "类型" to detailEntry.typeLabel,
+                    "连接状态" to when {
+                        detailEntry.typeKey == "smb" -> "未接通：仅协议探测"
+                        detailEntry.enabled ->
+                            detailEntry.statusText.ifBlank { "已保存挂载" }
+                        else -> "已停用"
                     },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
+                    (if (detailEntry.typeKey == "smb") {
+                        "上次探测"
+                    } else "上次扫描") to detailEntry.lastScanText
+                        .ifBlank {
+                            if (detailEntry.typeKey == "smb") {
+                                "尚未探测"
+                            } else "尚未扫描"
+                        },
+                    "地址" to detailEntry.maskedAddress
+                        .ifBlank { "••••••" }
+                )
+                detailRows.forEach { (label, value) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = label,
+                            color = SetTextMuted,
+                            fontSize = 14.sp,
+                            modifier = Modifier.width(110.dp)
+                        )
+                        Text(
+                            text = value,
+                            color = SetTextMain,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                if (localActionError.isNotBlank()) {
+                    Text(
+                        text = localActionError,
+                        color = Color(0xFFFCA5A5), fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PandaPillButton(
+                        label = if (detailEntry.typeKey == "smb") {
+                            "重新探测"
+                        } else "重新扫描",
+                        highlighted = true,
+                        onClick = { onRescanMount(detailEntry.id) }
+                    )
+                    if (detailEntry.typeKey == "local") {
+                        PandaPillButton(
+                            label = "重新选择目录",
+                            highlighted = false,
+                            onClick = {
+                                localReselectId = detailEntry.id
+                                localDirLauncher.launch(null)
+                            }
+                        )
+                        PandaPillButton(
+                            label = "改名",
+                            highlighted = false,
+                            onClick = { localRenameEntry = detailEntry }
+                        )
+                    } else {
+                        PandaPillButton(
+                            label = "编辑",
+                            highlighted = false,
+                            onClick = { onEditMount(detailEntry.id) }
+                        )
+                    }
+                    PandaPillButton(
+                        label = "运行诊断",
+                        highlighted = false,
+                        onClick = { openDiagnostics(detailEntry) }
+                    )
+                    PandaPillButton(
+                        label = if (detailEntry.enabled) "停用" else "启用",
+                        highlighted = false,
+                        onClick = { onToggleMount(detailEntry.id) }
+                    )
+                }
+                if (detailEntry.typeKey == "smb") {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "SMB 文件读取未接通：当前仅协议探测，不会扫描出影片。",
+                        color = Color(0xFFFBBF24), fontSize = 13.sp
+                    )
+                }
+                Spacer(modifier = Modifier.height(22.dp))
+                PandaPillButton(
+                    label = "删除挂载",
+                    highlighted = false,
+                    isDanger = true,
+                    onClick = { deleteConfirmMount = detailEntry }
+                )
+            }
+        }
+        showAddGrid -> {
+            // ---- 新增挂载：扫码居中 + 八类型四列对齐 ----
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (mountEntries.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PandaPillButton(
+                            label = "← 返回",
+                            highlighted = false,
+                            modifier = Modifier.upToCategoryChip(categoryChipRequester),
+                            onClick = { showAddGrid = false }
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Text(
+                            text = "新增挂载",
+                            color = SetTextMain,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                }
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            var scanFocused by remember { mutableStateOf(false) }
+                            val scanInteraction = remember { MutableInteractionSource() }
+                            val scanHovered by scanInteraction.collectIsHoveredAsState()
+                            val scanShape = RoundedCornerShape(16.dp)
+                            Column(
+                                modifier = Modifier
+                                    .width(380.dp)
+                                    .height(76.dp)
+                                    .clip(scanShape)
+                                    .background(
+                                        when {
+                                            scanFocused -> SetCyan.copy(alpha = 0.92f)
+                                            scanHovered -> Color.White.copy(alpha = 0.08f)
+                                            else -> SetCyan.copy(alpha = 0.10f)
+                                        }
+                                    )
+                                    .border(
+                                        width = if (scanFocused) 2.5.dp else 1.dp,
+                                        color = if (scanFocused) SetCyan
+                                        else SetCyan.copy(alpha = 0.45f),
+                                        shape = scanShape
+                                    )
+                                    .focusRequester(
+                                        if (mountEntries.isEmpty()) {
+                                            initialFocusRequester
+                                        } else scanFocus
+                                    )
+                                    .upToCategoryChip(categoryChipRequester)
+                                    .onFocusChanged {
+                                        scanFocused = it.isFocused
+                                        if (it.isFocused) {
+                                            onRecordFocus(initialFocusRequester)
+                                        }
+                                    }
+                                    .hoverable(scanInteraction)
+                                    .clickable(
+                                        interactionSource = scanInteraction,
+                                        indication = null
+                                    ) {
+                                        onOpenMountScan()
+                                        onOpenMountManagerFallback()
+                                    },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = "扫码添加",
+                                    color = if (scanFocused) Color(0xFF06222B)
+                                    else SetTextMain,
+                                    fontSize = 21.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "手机填写，电视自动接收",
+                                    color = if (scanFocused) Color(0xFF06222B)
+                                    else SetTextSub,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                        MountTypeRows.forEachIndexed { rowIndex, rowTiles ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                rowTiles.forEach { tile ->
+                                    val sameType = mountEntries.filter {
+                                        it.typeKey == tile.key
+                                    }
+                                    var tileFocused by remember(tile.key) {
+                                        mutableStateOf(false)
+                                    }
+                                    val tileInteraction = remember(tile.key) {
+                                        MutableInteractionSource()
+                                    }
+                                    val tileHovered by tileInteraction
+                                        .collectIsHoveredAsState()
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(92.dp)
+                                            .setSurface(tileFocused, tileHovered, 16)
+                                            .then(
+                                                if (rowIndex == 0) {
+                                                    Modifier.upToCategoryChip(
+                                                        categoryChipRequester
+                                                    )
+                                                } else Modifier
+                                            )
+                                            .onFocusChanged {
+                                                tileFocused = it.isFocused
+                                            }
+                                            .hoverable(tileInteraction)
+                                            .clickable(
+                                                interactionSource = tileInteraction,
+                                                indication = null
+                                            ) {
+                                                onOpenMountType(tile.key)
+                                                onOpenMountManagerFallback()
+                                            },
+                                        horizontalAlignment =
+                                            Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (tileFocused) {
+                                                        SetCyan.copy(alpha = 0.92f)
+                                                    } else {
+                                                        Color.White.copy(alpha = 0.08f)
+                                                    }
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = tile.glyph,
+                                                color = if (tileFocused) {
+                                                    Color(0xFF06222B)
+                                                } else SetCyan,
+                                                fontSize = 18.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(5.dp))
+                                        Text(
+                                            text = tile.label,
+                                            color = SetTextMain,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                        if (tile.key == "smb") {
+                                            Text(
+                                                text = "未接通：仅探测",
+                                                color = Color(0xFFFBBF24),
+                                                fontSize = 11.sp,
+                                                maxLines = 1
+                                            )
+                                        } else if (sameType.isNotEmpty()) {
+                                            Text(
+                                                text = "已保存 ${sameType.size} 个",
+                                                color = SetTextMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (mountEntries.isEmpty()) {
+                            Text(
+                                text = "还没有挂载：扫码添加，或点上方类型在电视上填写。" +
+                                    "同一类型可以添加多个。SMB 当前未接通，仅协议探测。",
+                                color = SetTextMuted,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        else -> {
+            // ---- 已有挂载列表（默认页） ----
+            Column(modifier = Modifier.fillMaxSize()) {
+                SetSectionLabel("已保存挂载（${mountEntries.size}）")
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 12.dp)
+                ) {
+                    items(mountEntries, key = { it.id }) { entry ->
+                        val isSelected = entry.id == selectedMountId
+                        Column {
+                            var rowFocused by remember(entry.id) {
+                                mutableStateOf(false)
+                            }
+                            val rowInteraction = remember(entry.id) {
+                                MutableInteractionSource()
+                            }
+                            val rowHovered by rowInteraction
+                                .collectIsHoveredAsState()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .setSurface(rowFocused, rowHovered, 14)
+                                    .then(
+                                        if (entry.id == mountEntries.first().id) {
+                                            Modifier
+                                                .focusRequester(initialFocusRequester)
+                                                .upToCategoryChip(
+                                                    categoryChipRequester
+                                                )
+                                        } else Modifier
+                                    )
+                                    .onFocusChanged {
+                                        rowFocused = it.isFocused
+                                        if (it.isFocused) {
+                                            selectedMountId = entry.id
+                                            onRecordFocus(initialFocusRequester)
+                                        }
+                                    }
+                                    .hoverable(rowInteraction)
+                                    .clickable(
+                                        interactionSource = rowInteraction,
+                                        indication = null
+                                    ) {
+                                        selectedMountId = entry.id
+                                        detailMountId = entry.id
+                                    }
+                                    .padding(horizontal = 18.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = entry.name.ifBlank { entry.typeLabel },
+                                    color = if (entry.enabled) SetTextMain
+                                    else SetTextMuted,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = listOf(
+                                        entry.typeLabel,
+                                        if (entry.enabled) {
+                                            entry.statusText
+                                        } else "已停用",
+                                        entry.lastScanText
+                                    ).filter { it.isNotBlank() }
+                                        .joinToString(" · "),
+                                    color = SetTextSub,
+                                    fontSize = 13.sp,
+                                    maxLines = 1
+                                )
+                            }
+                            if (isSelected) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.padding(start = 18.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    PandaPillButton(
+                                        label = if (entry.typeKey == "smb") {
+                                            "重新探测"
+                                        } else "重新扫描",
+                                        highlighted = true,
+                                        onClick = { onRescanMount(entry.id) }
+                                    )
+                                    if (entry.typeKey == "local") {
+                                        PandaPillButton(
+                                            label = "重新选择目录",
+                                            highlighted = false,
+                                            onClick = {
+                                                localReselectId = entry.id
+                                                localDirLauncher.launch(null)
+                                            }
+                                        )
+                                        PandaPillButton(
+                                            label = "改名",
+                                            highlighted = false,
+                                            onClick = {
+                                                localRenameEntry = entry
+                                            }
+                                        )
+                                    } else {
+                                        PandaPillButton(
+                                            label = "编辑",
+                                            highlighted = false,
+                                            onClick = { onEditMount(entry.id) }
+                                        )
+                                    }
+                                    PandaPillButton(
+                                        label = "运行诊断",
+                                        highlighted = false,
+                                        onClick = { openDiagnostics(entry) }
+                                    )
+                                    PandaPillButton(
+                                        label = if (entry.enabled) "停用" else "启用",
+                                        highlighted = false,
+                                        onClick = { onToggleMount(entry.id) }
+                                    )
+                                    PandaPillButton(
+                                        label = "删除",
+                                        highlighted = false,
+                                        isDanger = true,
+                                        onClick = { deleteConfirmMount = entry }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                PandaPillButton(
+                    label = "＋ 新增挂载",
+                    highlighted = true,
+                    modifier = Modifier.focusRequester(addButtonFocus),
+                    onClick = { showAddGrid = true }
+                )
+            }
+        }
+    }
+
+    localRenameEntry?.let { entry ->
+        var renameText by remember(entry.id) { mutableStateOf(entry.name) }
+        Box(
+            modifier = Modifier.fillMaxSize()
+                .background(Color(0xCC000000)),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF1A2130))
+                    .padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "扫码添加",
-                    color = SetTextMain,
-                    fontSize = 24.sp,
+                    text = "本地挂载改名",
+                    color = SetTextMain, fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "手机填写，电视自动接收",
-                    color = SetTextSub,
-                    fontSize = 14.sp
+                TvTextInputField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = "名称",
+                    placeholder = "本地影片",
+                    kind = TvKeyboardKind.TEXT,
+                    modifier = Modifier.fillMaxWidth()
                 )
-            }
-        }
-        Spacer(modifier = Modifier.height(22.dp))
-        // 第二、三行：四列同尺寸严格对齐
-        MountTypeRows.forEachIndexed { rowIndex, rowTiles ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(18.dp)
-            ) {
-                rowTiles.forEach { tile ->
-                    val sameType = mountEntries.filter { it.typeKey == tile.key }
-                    var tileFocused by remember(tile.key) { mutableStateOf(false) }
-                    val tileInteraction = remember(tile.key) { MutableInteractionSource() }
-                    val tileHovered by tileInteraction.collectIsHoveredAsState()
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(132.dp)
-                            .setSurface(tileFocused, tileHovered, 18)
-                            .then(
-                                if (rowIndex == 0) {
-                                    Modifier.upToCategoryChip(categoryChipRequester)
-                                } else Modifier
-                            )
-                            .onFocusChanged { tileFocused = it.isFocused }
-                            .hoverable(tileInteraction)
-                            .clickable(interactionSource = tileInteraction, indication = null) {
-                                onOpenMountType(tile.key)
-                                onOpenMountManagerFallback()
-                            },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (tileFocused) SetCyan.copy(alpha = 0.90f)
-                                    else Color.White.copy(alpha = 0.10f)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = tile.glyph,
-                                color = if (tileFocused) Color(0xFF06222B) else SetCyan,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = tile.label,
-                            color = SetTextMain,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
-                        val statusLine = when {
-                            sameType.isEmpty() -> ""
-                            sameType.size == 1 -> sameType.first().let {
-                                listOf(it.statusText, it.lastScanText)
-                                    .filter { part -> part.isNotBlank() }
-                                    .joinToString(" · ")
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PandaPillButton(
+                        label = "取消", highlighted = false,
+                        onClick = { localRenameEntry = null }
+                    )
+                    PandaPillButton(
+                        label = "保存名称", highlighted = true,
+                        onClick = {
+                            val latest = TvMountStore.load(mountsContext)
+                            val next = latest.map {
+                                if (it.id == entry.id) {
+                                    it.copy(name = renameText.trim())
+                                } else it
                             }
-                            else -> "已连接 ${sameType.size} 个"
+                            if (TvMountStore.save(mountsContext, next)) {
+                                onMountsChanged()
+                            } else {
+                                localActionError = TvMountStore.lastSaveError
+                                    ?: "改名保存失败，旧记录已保留"
+                            }
+                            localRenameEntry = null
                         }
-                        if (statusLine.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = statusLine,
-                                color = SetTextMuted,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 10.dp)
-                            )
-                        }
-                    }
+                    )
                 }
             }
-            Spacer(modifier = Modifier.height(18.dp))
-        }
-        // 已连接挂载列表：焦点挂载的操作行对齐在其正下方
-        if (mountEntries.isNotEmpty()) {
-            SetSectionLabel("已连接")
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 16.dp)
-            ) {
-                items(mountEntries, key = { it.id }) { entry ->
-                    val isSelected = entry.id == selectedMountId
-                    Column {
-                        var rowFocused by remember(entry.id) { mutableStateOf(false) }
-                        val rowInteraction = remember(entry.id) { MutableInteractionSource() }
-                        val rowHovered by rowInteraction.collectIsHoveredAsState()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(56.dp)
-                                .setSurface(rowFocused, rowHovered, 14)
-                                .onFocusChanged {
-                                    rowFocused = it.isFocused
-                                    if (it.isFocused) selectedMountId = entry.id
-                                }
-                                .hoverable(rowInteraction)
-                                .clickable(interactionSource = rowInteraction, indication = null) {
-                                    selectedMountId = entry.id
-                                }
-                                .padding(horizontal = 22.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = entry.name.ifBlank { entry.typeLabel },
-                                color = if (entry.enabled) SetTextMain else SetTextMuted,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = listOf(
-                                    entry.typeLabel,
-                                    if (entry.enabled) entry.statusText else "已停用",
-                                    entry.lastScanText
-                                ).filter { it.isNotBlank() }.joinToString(" · "),
-                                color = SetTextSub,
-                                fontSize = 14.sp,
-                                maxLines = 1
-                            )
-                        }
-                        if (isSelected) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.padding(start = 22.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                PandaPillButton(
-                                    label = "重新扫描",
-                                    highlighted = true,
-                                    onClick = { onRescanMount(entry.id) }
-                                )
-                                PandaPillButton(
-                                    label = "编辑",
-                                    highlighted = false,
-                                    onClick = { onEditMount(entry.id) }
-                                )
-                                PandaPillButton(
-                                    label = if (entry.enabled) "停用" else "启用",
-                                    highlighted = false,
-                                    onClick = { onToggleMount(entry.id) }
-                                )
-                                PandaPillButton(
-                                    label = "删除",
-                                    highlighted = false,
-                                    isDanger = true,
-                                    onClick = { deleteConfirmMount = entry }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            Text(
-                text = "还没有挂载：扫码添加，或点上方类型在电视上填写。同一类型可以添加多个。",
-                color = SetTextMuted,
-                fontSize = 14.sp,
-                modifier = Modifier.padding(top = 4.dp)
-            )
         }
     }
 
@@ -2119,6 +2562,7 @@ private fun MountsContent(
             onCancel = { deleteConfirmMount = null },
             onConfirm = {
                 deleteConfirmMount = null
+                if (detailMountId == entry.id) detailMountId = null
                 onDeleteMount(entry.id)
             }
         )
@@ -2182,10 +2626,19 @@ private fun ChannelManagerScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            PandaPillButton(
+                label = "← 返回",
+                highlighted = false,
+                modifier = Modifier.focusRequester(backFocus),
+                onClick = onBack,
+                fontSizeSp = 13,
+                horizontalPaddingDp = 12,
+                verticalPaddingDp = 6
+            )
             Text(
                 text = "频道管理",
                 color = SetTextMain,
-                fontSize = 26.sp,
+                fontSize = 22.sp,
                 fontWeight = FontWeight.Bold
             )
             TvTextInputField(
@@ -2195,12 +2648,6 @@ private fun ChannelManagerScreen(
                 modifier = Modifier.weight(1f),
                 placeholder = "频道名或分组",
                 kind = TvKeyboardKind.TEXT
-            )
-            PandaPillButton(
-                label = "← 返回",
-                highlighted = false,
-                modifier = Modifier.focusRequester(backFocus),
-                onClick = onBack
             )
         }
         if (mergeSourceId != null) {
@@ -2497,20 +2944,23 @@ private fun TvPandaLongTextScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = title,
-                color = SetTextMain,
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Bold
-            )
             PandaPillButton(
                 label = "← 返回",
                 highlighted = false,
                 modifier = Modifier.focusRequester(backFocus),
-                onClick = onBack
+                onClick = onBack,
+                fontSizeSp = 13,
+                horizontalPaddingDp = 12,
+                verticalPaddingDp = 6
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Text(
+                text = title,
+                color = SetTextMain,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
             )
         }
         Spacer(modifier = Modifier.height(18.dp))
@@ -2562,20 +3012,23 @@ private fun TvProtectedGroupsScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "自定义受保护分组",
-                color = SetTextMain,
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Bold
-            )
             PandaPillButton(
                 label = "← 返回",
                 highlighted = false,
                 modifier = Modifier.focusRequester(backFocus),
-                onClick = onBack
+                onClick = onBack,
+                fontSizeSp = 13,
+                horizontalPaddingDp = 12,
+                verticalPaddingDp = 6
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Text(
+                text = "自定义受保护分组",
+                color = SetTextMain,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
             )
         }
         Spacer(modifier = Modifier.height(16.dp))
@@ -2609,6 +3062,8 @@ private fun TvProtectedGroupsScreen(
 private fun PandaUpdateConfirmDialog(
     latestVersion: String,
     releaseNotes: String,
+    assetSizeBytes: Long = 0L,
+    assetMissing: Boolean = false,
     onCancel: () -> Unit,
     onDownload: () -> Unit
 ) {
@@ -2626,6 +3081,19 @@ private fun PandaUpdateConfirmDialog(
                     color = SetTextMain,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = when {
+                        assetMissing -> "该版本未附带适用于本机的安装包，无法在此更新"
+                        assetSizeBytes > 0L -> String.format(
+                            Locale.US, "安装包大小 %.1f MB · 覆盖安装保留订阅、挂载与记录",
+                            assetSizeBytes / (1024.0 * 1024.0)
+                        )
+                        else -> "覆盖安装保留订阅、挂载与记录"
+                    },
+                    color = SetTextSub,
+                    fontSize = 14.sp
                 )
                 if (releaseNotes.isNotBlank()) {
                     Spacer(modifier = Modifier.height(10.dp))
@@ -2650,11 +3118,13 @@ private fun PandaUpdateConfirmDialog(
                         onClick = onCancel
                     )
                     Spacer(modifier = Modifier.width(12.dp))
-                    PandaPillButton(
-                        label = "下载更新",
-                        highlighted = true,
-                        onClick = onDownload
-                    )
+                    if (!assetMissing) {
+                        PandaPillButton(
+                            label = "下载更新",
+                            highlighted = true,
+                            onClick = onDownload
+                        )
+                    }
                 }
             }
         }
@@ -2819,6 +3289,8 @@ fun TvPandaSettingsScreen(
     onEditMount: (mountId: String) -> Unit = {},
     onToggleMount: (mountId: String) -> Unit = {},
     onDeleteMount: (mountId: String) -> Unit = {},
+    onMountsChanged: () -> Unit = {},
+    onDiagnoseMount: (mountId: String) -> Unit = {},
     // 扫码服务就绪标志：只有为 true 且 qrAccessUrl 非空才显示二维码与配对码；
     // 协调者须在本地服务真正监听并健康检查通过后置 true，失败时给 qrServerError。
     qrServerReady: Boolean = false,
@@ -2867,6 +3339,9 @@ fun TvPandaSettingsScreen(
     var updatePhase by remember { mutableStateOf(PandaUpdatePhase.IDLE) }
     var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
     var downloadProgress by remember { mutableIntStateOf(0) }
+    var downloadBytes by remember { mutableStateOf(0L) }
+    var downloadTotalBytes by remember { mutableStateOf(0L) }
+    val downloadCancelFlag = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var securityUnlocked by remember { mutableStateOf(false) }
     var clearConfirm by remember { mutableStateOf<String?>(null) }
@@ -2992,15 +3467,26 @@ fun TvPandaSettingsScreen(
                 repo = "BuluskyTV",
                 currentVersion = state.appVersion,
                 preferredAbi = TvOtaInstaller.getPreferredAbi(),
-                preferTvApk = true
+                preferTvApk = true,
+                supportedAbis = android.os.Build.SUPPORTED_ABIS.toList()
             )
             mainHandler.post {
                 updateResult = res
                 when {
+                    res.noRelease -> {
+                        updatePhase = PandaUpdatePhase.NO_RELEASE
+                        Toast.makeText(
+                            context,
+                            res.errorMessage ?: "暂无正式版发布",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                     !res.errorMessage.isNullOrBlank() -> {
                         updatePhase = PandaUpdatePhase.ERROR
                         Toast.makeText(
-                            context, "检查更新失败，请检查网络后重试", Toast.LENGTH_LONG
+                            context,
+                            res.errorMessage ?: "检查更新失败，请检查网络后重试",
+                            Toast.LENGTH_LONG
                         ).show()
                     }
                     res.hasUpdate -> {
@@ -3020,33 +3506,68 @@ fun TvPandaSettingsScreen(
 
     fun triggerDownloadAndInstall(res: UpdateCheckResult) {
         showUpdateDialog = false
-        if (res.downloadUrl.isBlank()) {
-            Toast.makeText(context, "当前版本未附带可下载的 APK 文件", Toast.LENGTH_LONG).show()
+        if (res.assetMissing || res.downloadUrl.isBlank()) {
+            Toast.makeText(
+                context,
+                "新版本未附带适用于本机（电视 ${TvOtaInstaller.getPreferredAbi()}）的安装包，已停止更新",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        if (!TvOtaInstaller.canInstallPackages(context)) {
+            // 先引导授权再下载，避免下完才发现装不了；授权回来再点一次即可继续。
+            TvOtaInstaller.openInstallPermissionSettings(context)
+            Toast.makeText(
+                context,
+                "请先在系统设置中允许 Bulusky 安装未知来源应用，授权后回来再点下载更新",
+                Toast.LENGTH_LONG
+            ).show()
             return
         }
         updatePhase = PandaUpdatePhase.DOWNLOADING
         downloadProgress = 0
+        downloadBytes = 0L
+        downloadTotalBytes = res.assetSizeBytes
+        downloadCancelFlag.set(false)
         Thread({
             val target = TvOtaInstaller.getOtaTargetFile(context, res.latestVersion)
             val result = UpdateChecker.downloadApk(
                 downloadUrl = res.downloadUrl,
                 targetFile = target,
-                useMirror = state.useUpdateMirror,
                 expectedSha256 = res.expectedSha256,
-                onProgress = { pct, _, _ ->
-                    mainHandler.post { downloadProgress = pct }
+                expectedSizeBytes = res.assetSizeBytes,
+                isCancelled = { downloadCancelFlag.get() },
+                onProgress = { pct, downloaded, total ->
+                    mainHandler.post {
+                        downloadProgress = pct
+                        downloadBytes = downloaded
+                        if (total > 0L) downloadTotalBytes = total
+                    }
                 }
             )
             mainHandler.post {
                 result.onSuccess { file ->
                     updatePhase = PandaUpdatePhase.FOUND
                     val installRes = TvOtaInstaller.installApk(context, file)
-                    installRes.onFailure {
-                        Toast.makeText(context, "无法拉起系统安装器", Toast.LENGTH_LONG).show()
+                    installRes.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: "无法拉起系统安装器",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
-                }.onFailure {
-                    updatePhase = PandaUpdatePhase.ERROR
-                    Toast.makeText(context, "下载失败，请检查网络后重试", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    if (err is java.util.concurrent.CancellationException) {
+                        updatePhase = PandaUpdatePhase.FOUND
+                        Toast.makeText(context, "已取消下载", Toast.LENGTH_SHORT).show()
+                    } else {
+                        updatePhase = PandaUpdatePhase.ERROR
+                        Toast.makeText(
+                            context,
+                            (err.message ?: "下载失败") + "，可点击重试",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
         }, "BuluskyDownloadApk").start()
@@ -3055,12 +3576,14 @@ fun TvPandaSettingsScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            // 半透明连续渐变叠在主屏整屏背景上，无分块分割。
+            // 不透明连续渐变（与整屏背景同色系）：底层文字不可读、无鬼影，
+            // 仍是整屏一块、无分块分割。
             .background(
                 Brush.verticalGradient(
                     listOf(
-                        Color(0xFF0B0E14).copy(alpha = 0.55f),
-                        Color(0xFF0D111C).copy(alpha = 0.72f)
+                        Color(0xFF0B0E14),
+                        Color(0xFF101828),
+                        Color(0xFF0D111C)
                     )
                 )
             )
@@ -3178,46 +3701,63 @@ fun TvPandaSettingsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 48.dp, vertical = 24.dp)
+                        .padding(horizontal = 32.dp, vertical = 14.dp)
                 ) {
+                    // 页眉成组：返回 + 标题同在左边缘，与分类行/内容区左对齐，
+                    // 返回不再孤悬右端（与挂载详情/新增页同一形态）。
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "设置",
-                            color = SetTextMain,
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.Bold
-                        )
                         PandaPillButton(
                             label = "← 返回",
                             highlighted = false,
-                            onClick = onBack
+                            onClick = onBack,
+                            fontSizeSp = 13,
+                            horizontalPaddingDp = 12,
+                            verticalPaddingDp = 6
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Text(
+                            text = "设置",
+                            color = SetTextMain,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                     // 分类横排：焦点落到分类即切换内容，下键进该分类记忆控件。
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(end = 8.dp)
+                    // v18 防残边：不用 LazyRow 横滚（旧版自然宽 874dp 对可用
+                    // 880dp 只余 6dp，字号放大即溢出、右侧露半个胶囊）。
+                    // 改非滚动 Row 按标签字数加权填满整行：960dp 逻辑屏
+                    // 可用 896dp，间距 6×7=42，权重和 51，单位 16.7dp；
+                    // 6 字胶囊 125.6dp（13sp 文字 78+内边距 16=94），
+                    // 5 字 108.8dp（65+16=81），主题 58.6dp（26+16=42），
+                    // 字体放大 1.3 倍仍全部容纳，且物理上不可能露残边。
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        items(SettingsCategory.entries, key = { it.name }) { cat ->
+                        SettingsCategory.entries.forEach { cat ->
                             PandaPillButton(
                                 label = cat.label,
                                 highlighted = cat == category,
                                 modifier = Modifier
+                                    .weight(cat.label.length + 1.5f)
                                     .focusRequester(categoryChipRequesters.getValue(cat))
                                     .focusProperties { down = downTarget(cat) }
                                     .onFocusChanged {
                                         if (it.isFocused) category = cat
                                     },
-                                onClick = { category = cat }
+                                onClick = { category = cat },
+                                fontSizeSp = 13,
+                                horizontalPaddingDp = 8,
+                                verticalPaddingDp = 6
                             )
                         }
                     }
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -3227,9 +3767,15 @@ fun TvPandaSettingsScreen(
                         when (category) {
                             SettingsCategory.PLAYBACK -> {
                                 // 定版：左侧单列四行，其余播放项不在本页出现。
+                                // v18 成组：列宽 660dp，左边缘与页眉/分类行
+                                // 同为页边距 32dp；胶囊等宽填满（标签 118 +
+                                // 胶囊区 542），四行右边缘齐平，4K HDR 为
+                                // 画质行末项同行成组，不再孤悬左下。
                                 Column(
-                                    modifier = Modifier.width(880.dp),
-                                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                                    modifier = Modifier
+                                        .widthIn(max = 660.dp)
+                                        .fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     SetChipRow(
                                         title = "画质",
@@ -3245,6 +3791,7 @@ fun TvPandaSettingsScreen(
                                                 )
                                             )
                                         },
+                                        fillChips = true,
                                         onSelect = { index ->
                                             val targetOldIndex = listOf(2, 3, 3, 4)[index]
                                             val currentOldIndex = when (state.defaultResolution) {
@@ -3275,6 +3822,7 @@ fun TvPandaSettingsScreen(
                                                 decodeChipRequesters[index]
                                             )
                                         },
+                                        fillChips = true,
                                         onSelect = { index ->
                                             val delta = index - decodeSelectedIndex
                                             if (delta != 0) onCycleDecodeMode(delta)
@@ -3294,6 +3842,7 @@ fun TvPandaSettingsScreen(
                                                 bufferChipRequesters[index]
                                             )
                                         },
+                                        fillChips = true,
                                         onSelect = { index ->
                                             onSelectBufferMode(bufferOptions[index])
                                         }
@@ -3366,6 +3915,8 @@ fun TvPandaSettingsScreen(
                                     onEditMount = onEditMount,
                                     onToggleMount = onToggleMount,
                                     onDeleteMount = onDeleteMount,
+                                    onMountsChanged = onMountsChanged,
+                                    onDiagnoseMount = onDiagnoseMount,
                                     initialFocusRequester =
                                         contentInitialRequesters.getValue(
                                             SettingsCategory.MOUNTS
@@ -3383,7 +3934,7 @@ fun TvPandaSettingsScreen(
                             }
                             SettingsCategory.AUDIO_SUBTITLE -> {
                                 Column(
-                                    modifier = Modifier.width(880.dp)
+                                    modifier = Modifier.width(760.dp)
                                         .verticalScroll(rememberScrollState()),
                                     verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
@@ -3453,7 +4004,7 @@ fun TvPandaSettingsScreen(
                             }
                             SettingsCategory.THEME -> {
                                 Column(
-                                    modifier = Modifier.width(880.dp),
+                                    modifier = Modifier.width(760.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
                                     SetChipRow(
@@ -3519,7 +4070,7 @@ fun TvPandaSettingsScreen(
                             }
                             SettingsCategory.NETWORK -> {
                                 Column(
-                                    modifier = Modifier.width(880.dp)
+                                    modifier = Modifier.width(760.dp)
                                         .verticalScroll(rememberScrollState()),
                                     verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
@@ -3568,7 +4119,7 @@ fun TvPandaSettingsScreen(
                             }
                             SettingsCategory.ABOUT -> {
                                 LazyColumn(
-                                    modifier = Modifier.width(880.dp).fillMaxHeight(),
+                                    modifier = Modifier.width(760.dp).fillMaxHeight(),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                     contentPadding = PaddingValues(bottom = 20.dp)
                                 ) {
@@ -3582,7 +4133,7 @@ fun TvPandaSettingsScreen(
                                                 }
                                             ),
                                             contentDescription = "Bulusky",
-                                            modifier = Modifier.height(64.dp)
+                                            modifier = Modifier.height(48.dp)
                                         )
                                     }
                                     item {
@@ -3592,10 +4143,25 @@ fun TvPandaSettingsScreen(
                                             PandaUpdatePhase.UP_TO_DATE -> "已是最新版本"
                                             PandaUpdatePhase.FOUND ->
                                                 "发现新版本 ${updateResult?.latestVersion.orEmpty()}"
-                                            PandaUpdatePhase.DOWNLOADING ->
-                                                if (downloadProgress > 0) {
-                                                    "正在下载更新… $downloadProgress%"
+                                            PandaUpdatePhase.DOWNLOADING -> {
+                                                val doneMb = downloadBytes / (1024.0 * 1024.0)
+                                                val totalMb =
+                                                    downloadTotalBytes / (1024.0 * 1024.0)
+                                                if (downloadTotalBytes > 0L) {
+                                                    String.format(
+                                                        Locale.US,
+                                                        "正在下载… %d%%（%.1f/%.1f MB）",
+                                                        downloadProgress, doneMb, totalMb
+                                                    )
+                                                } else if (downloadBytes > 0L) {
+                                                    String.format(
+                                                        Locale.US,
+                                                        "正在下载… %.1f MB", doneMb
+                                                    )
                                                 } else "正在下载更新…"
+                                            }
+                                            PandaUpdatePhase.NO_RELEASE ->
+                                                "暂无正式版，点击重新检查"
                                             PandaUpdatePhase.ERROR -> "检查失败，点击重试"
                                         }
                                         SetActionRow(
@@ -3625,11 +4191,31 @@ fun TvPandaSettingsScreen(
                                             }
                                         )
                                     }
+                                    if (updatePhase == PandaUpdatePhase.DOWNLOADING) {
+                                        item {
+                                            SetActionRow(
+                                                title = "取消下载",
+                                                rightText = "停止",
+                                                isDanger = true,
+                                                onClick = { downloadCancelFlag.set(true) }
+                                            )
+                                        }
+                                    }
                                     item {
+                                        // 该开关只控制 GitHub 订阅源拉取镜像；
+                                        // 应用更新下载按安全口径只走 GitHub 官方资产域。
                                         SetToggleRow(
-                                            title = "更新下载镜像加速",
+                                            title = "订阅拉取镜像加速（GitHub 源）",
                                             checked = state.useUpdateMirror,
                                             onToggle = onToggleUpdateMirror
+                                        )
+                                    }
+                                    item {
+                                        Text(
+                                            text = "更新来源：GitHub Releases 官方资产；" +
+                                                "覆盖安装保留订阅、挂载与记录",
+                                            color = SetTextSub,
+                                            fontSize = 13.sp
                                         )
                                     }
                                     item {
@@ -3801,7 +4387,7 @@ fun TvPandaSettingsScreen(
                                             "感谢你的支持"
                                         } else "Thank you for your support",
                                         color = SetTextMain,
-                                        fontSize = 26.sp,
+                                        fontSize = 23.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Spacer(modifier = Modifier.height(12.dp))
@@ -3823,7 +4409,7 @@ fun TvPandaSettingsScreen(
                                     Spacer(modifier = Modifier.height(26.dp))
                                     if (donationBitmap != null) {
                                         Box(
-                                            modifier = Modifier.size(280.dp)
+                                            modifier = Modifier.size(240.dp)
                                                 .recordFocus(
                                                     SettingsCategory.DONATION,
                                                     contentInitialRequesters.getValue(
@@ -3858,7 +4444,7 @@ fun TvPandaSettingsScreen(
                                         }
                                     } else {
                                         Box(
-                                            modifier = Modifier.size(280.dp)
+                                            modifier = Modifier.size(240.dp)
                                                 .recordFocus(
                                                     SettingsCategory.DONATION,
                                                     contentInitialRequesters.getValue(
@@ -3935,6 +4521,8 @@ fun TvPandaSettingsScreen(
         PandaUpdateConfirmDialog(
             latestVersion = res.latestVersion,
             releaseNotes = res.releaseNotes,
+            assetSizeBytes = res.assetSizeBytes,
+            assetMissing = res.assetMissing,
             onCancel = { showUpdateDialog = false },
             onDownload = { triggerDownloadAndInstall(res) }
         )
@@ -4001,22 +4589,29 @@ fun TvPandaSourcesSplitScreen(
                     false
                 }
             }
-            .padding(horizontal = 48.dp, vertical = 28.dp)
+            .padding(horizontal = 32.dp, vertical = 20.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            PandaPillButton(
+                label = "← 返回",
+                highlighted = false,
+                onClick = onBack,
+                fontSizeSp = 13,
+                horizontalPaddingDp = 12,
+                verticalPaddingDp = 6
+            )
+            Spacer(modifier = Modifier.width(14.dp))
             Text(
                 text = "订阅与节目单",
                 color = SetTextMain,
-                fontSize = 28.sp,
+                fontSize = 22.sp,
                 fontWeight = FontWeight.Bold
             )
-            PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
         }
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(14.dp))
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             SubscriptionContent(
                 qrAccessUrl = qrAccessUrl,

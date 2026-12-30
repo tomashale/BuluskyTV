@@ -37,6 +37,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
@@ -276,7 +278,13 @@ enum class TvWebDavErrorKind {
     SERVER,
     REDIRECT,
     TOO_LARGE,
-    CANCELLED
+    CANCELLED,
+    /** 返回网页（登录页/门户页）而非 WebDAV 目录数据。 */
+    NOT_WEBDAV,
+    /** 2xx 但响应体为空。 */
+    EMPTY_RESPONSE,
+    /** SMB 探测失败（与 WebDAV 路径/认证失败区分）。 */
+    SMB
 }
 
 data class TvWebDavDiagnostic(
@@ -295,6 +303,9 @@ data class TvWebDavProgress(
     val foundItems: Int
 )
 
+/** 扫描结构化状态：成功（含真空库）/部分/失败，调用方据此保留或清墙。 */
+enum class TvWebDavScanStatus { SUCCESS, PARTIAL, FAILED }
+
 data class TvWebDavScanResult(
     val items: List<TvMediaItem>,
     val diagnostic: TvWebDavDiagnostic = TvWebDavDiagnostic(),
@@ -303,8 +314,22 @@ data class TvWebDavScanResult(
     val scannedDirs: Int = 0,
     val failedDirs: Int = 0,
     val xmlErrorCount: Int = 0,
-    val truncatedByLimit: Boolean = false
-)
+    val truncatedByLimit: Boolean = false,
+    /** 部分目录失败时的首个失败分类（整体成功但不完整时供上层明示）。 */
+    val firstFailure: TvWebDavDiagnostic? = null
+) {
+    /**
+     * FAILED=无结果且整体失败（不得拿旧缓存冒充本次成功）；
+     * PARTIAL=有结果但部分目录失败/截断；SUCCESS=完整（含真空库）。
+     */
+    val status: TvWebDavScanStatus
+        get() = when {
+            items.isEmpty() && diagnostic.isError -> TvWebDavScanStatus.FAILED
+            firstFailure != null || failedDirs > 0 || truncatedByLimit ->
+                TvWebDavScanStatus.PARTIAL
+            else -> TvWebDavScanStatus.SUCCESS
+        }
+}
 
 data class TvWebDavTestResult(
     val ok: Boolean,
@@ -373,6 +398,50 @@ object TvWebDavScanner {
 
     private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    /** 最近一次 WebDAV 失败（内存）：kind/状态码/分类文案/时刻，不含主机与凭据。 */
+    @Volatile
+    var lastFailure: TvWebDavDiagnostic? = null
+        private set
+
+    @Volatile
+    var lastFailureAtMs: Long = 0L
+        private set
+
+    /** 记录最近失败并持久化（诊断页读取）；成功不清除，靠时刻判断新旧。 */
+    fun recordFailure(context: Context?, diagnostic: TvWebDavDiagnostic) {
+        if (!diagnostic.isError) return
+        lastFailure = diagnostic
+        lastFailureAtMs = System.currentTimeMillis()
+        if (context != null) {
+            runCatching {
+                context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+                    .putString("last_failure_kind", diagnostic.kind.name)
+                    .putString("last_failure_message", diagnostic.message)
+                    .putInt("last_failure_code", diagnostic.httpCode ?: 0)
+                    .putLong("last_failure_ts", lastFailureAtMs)
+                    .apply()
+            }
+        }
+    }
+
+    /** 读取持久化的最近失败（进程重启后诊断页仍可展示）；无记录返回 null。 */
+    fun loadLastFailure(context: Context): Pair<TvWebDavDiagnostic, Long>? {
+        lastFailure?.let { return it to lastFailureAtMs }
+        val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val kindName = sp.getString("last_failure_kind", null) ?: return null
+        val kind = runCatching { TvWebDavErrorKind.valueOf(kindName) }.getOrNull()
+            ?: return null
+        val diagnostic = TvWebDavDiagnostic(
+            kind,
+            sp.getString("last_failure_message", "") ?: "",
+            sp.getInt("last_failure_code", 0).takeIf { it > 0 }
+        )
+        val ts = sp.getLong("last_failure_ts", 0L)
+        lastFailure = diagnostic
+        lastFailureAtMs = ts
+        return diagnostic to ts
     }
 
     private val legacyKeys = listOf(
@@ -475,7 +544,10 @@ object TvWebDavScanner {
      * 成功时回报 [TvWebDavTestResult.resolvedPath] 与可直接保存的
      * [TvWebDavTestResult.resolvedConfig] 供上层自动填路径。
      */
-    suspend fun testConnectionDetailed(cfg: TvWebDavConfig): TvWebDavTestResult =
+    suspend fun testConnectionDetailed(
+        cfg: TvWebDavConfig,
+        context: Context? = null
+    ): TvWebDavTestResult =
         withContext(Dispatchers.IO) {
             val target = cfg.normalizedTarget()
                 ?: return@withContext TvWebDavTestResult(
@@ -489,6 +561,7 @@ object TvWebDavScanner {
             try {
                 val probe = probeRoot(session, target)
                 if (probe.diagnostic.isError) {
+                    recordFailure(context, probe.diagnostic)
                     TvWebDavTestResult(false, probe.diagnostic, target.path)
                 } else {
                     val resolvedPath = probe.resolvedPath
@@ -507,7 +580,9 @@ object TvWebDavScanner {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                TvWebDavTestResult(false, diagnosticFor(e), target.path)
+                val diagnostic = diagnosticFor(e)
+                recordFailure(context, diagnostic)
+                TvWebDavTestResult(false, diagnostic, target.path)
             } finally {
                 session.closeActiveSockets()
             }
@@ -516,8 +591,10 @@ object TvWebDavScanner {
     private data class RootProbe(
         val resolvedPath: String,
         val diagnostic: TvWebDavDiagnostic,
-        /** 根目录 Depth:1 响应体（扫描时复用，避免重复请求）；探测路径时为空。 */
-        val rootListingBody: String? = null
+        /** 根目录 Depth:1 响应（扫描时复用，避免重复请求）；探测路径时为空。 */
+        val rootResponse: DavResponse? = null,
+        /** 重定向后的最终根地址（扫描以它为根，避免每层重复跳转/自引用误判）。 */
+        val resolvedUrl: String? = null
     )
 
     /**
@@ -536,13 +613,18 @@ object TvWebDavScanner {
         }
         if (isDavSuccess(first)) {
             return RootProbe(
-                target.path,
+                pathOfUrl(first.finalUrl) ?: target.path,
                 TvWebDavDiagnostic(),
-                if (fetchListing) first.bodyText() else null
+                if (fetchListing) first else null,
+                first.finalUrl
             )
         }
-        val firstDiagnostic = diagnosticForCode(first.code)
+        val firstDiagnostic = diagnosticForResponse(first)
+        // 路径类失败才探测常见根：404/405/501、返回网页/空响应（地址指到了
+        // 门户页而非 DAV 根）、2xx 非目录数据。认证/证书/超时不探测。
         val pathLikeFailure = first.code in listOf(404, 405, 501) ||
+            firstDiagnostic.kind == TvWebDavErrorKind.NOT_WEBDAV ||
+            firstDiagnostic.kind == TvWebDavErrorKind.EMPTY_RESPONSE ||
             (first.code in 200..299 && !isDavSuccess(first))
         if (!pathLikeFailure || target.path != "/dav/") {
             return RootProbe(target.path, firstDiagnostic)
@@ -555,18 +637,30 @@ object TvWebDavScanner {
                 continue
             }
             if (isDavSuccess(response)) {
-                return RootProbe(candidate, TvWebDavDiagnostic())
+                return RootProbe(
+                    pathOfUrl(response.finalUrl) ?: candidate,
+                    TvWebDavDiagnostic(),
+                    null,
+                    response.finalUrl
+                )
             }
             if (response.code == 401 || response.code == 403) {
-                return RootProbe(candidate, diagnosticForCode(response.code))
+                return RootProbe(candidate, diagnosticForResponse(response))
             }
         }
         return RootProbe(target.path, TvWebDavDiagnostic(
             TvWebDavErrorKind.PATH_NOT_FOUND,
-            "未找到 WebDAV 目录，请检查路径（常见为 /dav）",
+            "未找到 WebDAV 目录，请检查路径（常见为 /dav）；" +
+                "原地址返回：${firstDiagnostic.message}",
             first.code
         ))
     }
+
+    /** 最终地址的路径（保留百分号编码，补尾斜杠）；解析失败返回 null。 */
+    private fun pathOfUrl(url: String): String? = runCatching {
+        val raw = URI(url).rawPath.orEmpty().ifEmpty { "/" }
+        if (raw.endsWith("/")) raw else "$raw/"
+    }.getOrNull()
 
     private fun candidateRootPaths(username: String): List<String> {
         val candidates = mutableListOf("/", "/webdav/")
@@ -579,12 +673,94 @@ object TvWebDavScanner {
         return candidates
     }
 
+    /**
+     * 目录响应判定：状态码 207/2xx 且正文真是 multistatus 才算成功。
+     * 旧逻辑 207 无条件成功、2xx 带 DAV 头即成功，服务器返回网页登录页/
+     * gzip 乱码/空体时测试报成功、扫描才报「无法解析」，与真机现象一致。
+     */
     private fun isDavSuccess(response: DavResponse): Boolean {
-        if (response.code == 207) return true
         if (response.code !in 200..299) return false
-        val davHeader = response.header("dav")
-        if (!davHeader.isNullOrBlank()) return true
-        return response.bodyText().contains("multistatus", ignoreCase = true)
+        // 须真有 multistatus 标签（正文偶然含该词的网页不算目录数据）；
+        // 根元素校验在 parseDavXml 再严查一遍。
+        return Regex(
+            "<(?:[A-Za-z0-9_-]+:)?multistatus(?:\\s[^>]*)?>",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(response.bodyText())
+    }
+
+    /** 正文分类：网页 / 空 / 目录数据 / 其他。只看类型，不回显正文。 */
+    private enum class DavBodyKind { MULTISTATUS, HTML, EMPTY, OTHER }
+
+    private fun classifyBody(response: DavResponse): DavBodyKind {
+        val text = response.bodyText()
+        val head = text.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        return when {
+            head.isEmpty() -> DavBodyKind.EMPTY
+            head.contains("multistatus", ignoreCase = true) -> DavBodyKind.MULTISTATUS
+            response.contentType().contains("text/html", true) ||
+                head.startsWith("<!doctype html", true) ||
+                head.startsWith("<html", true) -> DavBodyKind.HTML
+            else -> DavBodyKind.OTHER
+        }
+    }
+
+    /** 响应 -> 可诊断分类文案：带状态码与响应类型，不含主机/账号/正文。 */
+    private fun diagnosticForResponse(response: DavResponse): TvWebDavDiagnostic {
+        val code = response.code
+        val bodyKind = classifyBody(response)
+        return when {
+            code == 401 && bodyKind == DavBodyKind.HTML -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.AUTH,
+                "服务器返回网页登录页（HTTP 401），该地址可能不是 WebDAV 服务，" +
+                    "或需要先在网页登录", code
+            )
+            code == 401 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.AUTH, "鉴权失败（HTTP 401），请检查账号密码", code
+            )
+            code == 403 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.AUTH,
+                "服务器拒绝了目录请求（HTTP 403），请检查账号权限与路径", code
+            )
+            bodyKind == DavBodyKind.HTML -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.NOT_WEBDAV,
+                "服务器返回的是网页（HTTP $code，可能是登录页），" +
+                    "不是 WebDAV 目录数据，请确认地址与路径", code
+            )
+            bodyKind == DavBodyKind.EMPTY && code in 200..299 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.EMPTY_RESPONSE,
+                "服务器返回空响应（HTTP $code），未给出目录数据，请确认该地址是 WebDAV 服务",
+                code
+            )
+            code in listOf(404) -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.PATH_NOT_FOUND,
+                "未找到 WebDAV 目录（HTTP 404），请检查路径（常见为 /dav）", code
+            )
+            code in listOf(405, 501) -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.PATH_NOT_FOUND,
+                "该地址不支持 WebDAV 目录请求（HTTP $code），请确认地址与路径", code
+            )
+            code == 400 || code == 415 || code == 422 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.SERVER,
+                "服务器拒绝了目录请求（HTTP $code），请确认路径支持 WebDAV", code
+            )
+            code in 300..399 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.REDIRECT,
+                "服务器返回跳转（HTTP $code）但未给出可用目录，请检查地址", code
+            )
+            code in 500..599 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.SERVER, "服务器内部错误（HTTP $code），请稍后重试", code
+            )
+            code in 200..299 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.XML_PARSE,
+                "服务器返回的数据不是目录列表（HTTP $code，" +
+                    "响应类型 ${response.contentTypeLabel()}），请确认该地址是 WebDAV 服务",
+                code
+            )
+            else -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.SERVER,
+                "服务器响应异常（HTTP $code），请检查地址与路径", code
+            )
+        }
     }
 
     /**
@@ -615,6 +791,7 @@ object TvWebDavScanner {
         concurrency: Int = 6,
         maxDirs: Int = 100_000,
         cache: TvWebDavScanCache? = null,
+        context: Context? = null,
         onBatch: ((List<TvMediaItem>, TvWebDavProgress) -> Unit)? = null
     ): TvWebDavScanResult {
         val target = cfg.normalizedTarget()
@@ -629,12 +806,17 @@ object TvWebDavScanner {
         val job = currentCoroutineContext()[kotlinx.coroutines.Job]
         val cancelHandle = job?.invokeOnCompletion { cause -> if (cause is CancellationException) session.cancel() }
         try {
-            return withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 scanIncrementalBlocking(
                     cfg, target, session, maxDepth, maxVideos,
                     concurrency.coerceIn(1, 8), maxDirs, cache, onBatch
                 )
             }
+            // 整体失败或部分目录失败都留最近失败分类（诊断页/挂载状态可查）。
+            val failure = result.diagnostic.takeIf { it.isError }
+                ?: result.firstFailure
+            if (failure != null) recordFailure(context, failure)
+            return result
         } finally {
             cancelHandle?.dispose()
             session.closeActiveSockets()
@@ -659,7 +841,8 @@ object TvWebDavScanner {
             )
         }
         val resolvedTarget = target.copy(path = probe.resolvedPath)
-        val rootUrl = resolvedTarget.rootUrl
+        // 重定向后的最终地址为根（补斜杠/https 升级/路径迁移都已落定）。
+        val rootUrl = probe.resolvedUrl ?: resolvedTarget.rootUrl
 
         val visited = ConcurrentHashMap.newKeySet<String>()
         val scannedDirs = AtomicInteger(0)
@@ -678,9 +861,9 @@ object TvWebDavScanner {
         )
 
         var frontier = listOf(rootUrl to 0)
-        visited.add(rootUrl.lowercase())
+        visited.add(dedupKey(rootUrl))
         var queuedDirs = 1
-        var rootListingBody = probe.rootListingBody
+        var rootResponse = probe.rootResponse
 
         while (frontier.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
@@ -702,15 +885,17 @@ object TvWebDavScanner {
                         truncated.set(true)
                         return@async
                     }
-                    val cacheKey = cache?.let { cacheKeyFor(rootUrl, dirUrl, target.username) }
+                    val cacheKey = cache?.let {
+                        cacheKeyFor(rootUrl, dirUrl, target.username, target.password)
+                    }
                     val cached = cacheKey?.let { cache.get(it) }
-                    var listingBody: String? = null
+                    var listingResponse: DavResponse? = null
                     var selfEtag: String? = null
                     var selfModified = 0L
 
-                    if (depth == 0 && rootListingBody != null) {
-                        listingBody = rootListingBody
-                        rootListingBody = null
+                    if (depth == 0 && rootResponse != null) {
+                        listingResponse = rootResponse
+                        rootResponse = null
                     } else if (cached != null && (cached.etag != null || cached.lastModifiedMs > 0)) {
                         // 缓存校验：Depth:0 比对 ETag/修改时间，命中跳过全量拉取。
                         val head = semaphore.withPermit {
@@ -740,7 +925,7 @@ object TvWebDavScanner {
                                 }
                                 if (depth < maxDepth) {
                                     for (child in cached.childDirUrls) {
-                                        if (visited.add(child.lowercase())) {
+                                        if (visited.add(dedupKey(child))) {
                                             nextFrontier.add(child to depth + 1)
                                         }
                                     }
@@ -750,7 +935,7 @@ object TvWebDavScanner {
                         }
                     }
 
-                    if (listingBody == null) {
+                    if (listingResponse == null) {
                         val response = try {
                             semaphore.withPermit { propfind(session, dirUrl, "1") }
                         } catch (e: CancellationException) {
@@ -763,24 +948,40 @@ object TvWebDavScanner {
                         if (!isDavSuccess(response)) {
                             failedDirs.incrementAndGet()
                             firstFailure.compareAndSet(
-                                null, diagnosticForCode(response.code)
+                                null, diagnosticForResponse(response)
                             )
                             return@async
                         }
-                        listingBody = response.bodyText()
+                        listingResponse = response
                     }
 
-                    val parsed = parseDavXml(dirUrl, listingBody)
+                    val listing = listingResponse!!
+                    // 解析以重定向后的最终目录地址为基准（相对 href/自引用判定）。
+                    val parsed = parseDavXml(listing.finalUrl, listing.bodyText())
                     selfEtag = parsed.selfEtag
                     selfModified = parsed.selfLastModifiedMs
                     if (parsed.error) {
                         xmlErrors.incrementAndGet()
                         failedDirs.incrementAndGet()
-                        firstFailure.compareAndSet(null, TvWebDavDiagnostic(
-                            TvWebDavErrorKind.XML_PARSE,
-                            "服务器返回的目录数据无法解析，请确认该地址是 WebDAV 服务"
-                        ))
+                        // 明确分类呈现，绝不吞成空库假成功；旧缓存由调用方保留。
+                        // 根 response 非 2xx 时用其状态分类（207 内嵌错误）。
+                        firstFailure.compareAndSet(
+                            null, parsed.rootError ?: diagnosticForResponse(listing)
+                        )
                         return@async
+                    }
+                    if (parsed.failedEntryCount > 0) {
+                        // 部分条目 response 非 2xx 被跳过：结果不完整，明示。
+                        firstFailure.compareAndSet(
+                            null,
+                            TvWebDavDiagnostic(
+                                TvWebDavErrorKind.SERVER,
+                                "部分目录条目被服务器拒绝" +
+                                    "（HTTP ${parsed.firstFailedEntryCode ?: 0}），" +
+                                    "结果可能不完整",
+                                parsed.firstFailedEntryCode
+                            )
+                        )
                     }
                     scannedDirs.incrementAndGet()
 
@@ -800,7 +1001,7 @@ object TvWebDavScanner {
                                     "${entry.fullUrl}/"
                                 }
                                 childDirs.add(nextUrl)
-                                if (depth < maxDepth && visited.add(nextUrl.lowercase())) {
+                                if (depth < maxDepth && visited.add(dedupKey(nextUrl))) {
                                     if (scannedDirs.get() + nextFrontier.size < maxDirs) {
                                         nextFrontier.add(nextUrl to depth + 1)
                                     } else {
@@ -872,10 +1073,6 @@ object TvWebDavScanner {
         }
         val diagnostic = when {
             sorted.isNotEmpty() -> TvWebDavDiagnostic()
-            xmlErrors.get() > 0 && scannedDirs.get() == 0 -> TvWebDavDiagnostic(
-                TvWebDavErrorKind.XML_PARSE,
-                "服务器返回的目录数据无法解析，请确认该地址是 WebDAV 服务"
-            )
             firstFailure.get() != null -> firstFailure.get()!!
             else -> TvWebDavDiagnostic()
         }
@@ -886,7 +1083,8 @@ object TvWebDavScanner {
             scannedDirs = scannedDirs.get(),
             failedDirs = failedDirs.get(),
             xmlErrorCount = xmlErrors.get(),
-            truncatedByLimit = truncated.get()
+            truncatedByLimit = truncated.get(),
+            firstFailure = firstFailure.get()
         )
     }
 
@@ -905,8 +1103,32 @@ object TvWebDavScanner {
         }
     }
 
-    private fun cacheKeyFor(rootUrl: String, dirUrl: String, username: String): String =
-        sha256Hex(rootUrl + "|" + dirUrl + "|" + sha256Hex(username))
+    /**
+     * 目录缓存键：含凭据指纹哈希（用户名+密码），换账号/改密码后
+     * 旧缓存自动失效，不串用他人目录结果；键本身不含明文凭据。
+     */
+    private fun cacheKeyFor(
+        rootUrl: String,
+        dirUrl: String,
+        username: String,
+        password: String
+    ): String = sha256Hex(
+        rootUrl + "|" + dirUrl + "|" + sha256Hex(username + "\u0000" + password)
+    )
+
+    /**
+     * 去重键：仅 scheme/host 小写，路径/查询保留大小写
+     * （大小写敏感的服务器上 /Movies 与 /movies 是两个目录）。
+     */
+    private fun dedupKey(url: String): String {
+        val schemeEnd = url.indexOf("://")
+        if (schemeEnd < 0) return url
+        val rest = url.substring(schemeEnd + 3)
+        val authority = rest.substringBefore("/")
+        val pathPart = rest.substring(authority.length)
+        return url.substring(0, schemeEnd).lowercase() + "://" +
+            authority.lowercase() + pathPart
+    }
 
     private fun sha256Hex(value: String): String =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
@@ -921,10 +1143,86 @@ object TvWebDavScanner {
         val code: Int,
         val headers: Map<String, List<String>>,
         val body: ByteArray,
-        val finalUrl: String
+        val finalUrl: String,
+        private val maxBodyBytes: Int = MAX_PROPFIND_BYTES
     ) {
         fun header(name: String): String? = headers[name.lowercase()]?.firstOrNull()
-        fun bodyText(): String = String(body, Charsets.UTF_8)
+
+        fun contentType(): String = header("content-type").orEmpty()
+
+        /** 响应类型标签（白名单形态，防服务器把任意文本塞进文案）。 */
+        fun contentTypeLabel(): String {
+            val raw = contentType().substringBefore(';').trim().lowercase()
+            return if (raw.matches(Regex("[a-z0-9.+-]+/[a-z0-9.+-]+"))) raw else "未知"
+        }
+
+        /**
+         * 解压后正文：服务器无视 Accept-Encoding 仍回 gzip/deflate 时真解压
+         * （旧逻辑直接按 UTF-8 读压缩字节，XML 必解析失败）。解压设上限防膨胀。
+         */
+        val decodedBody: ByteArray by lazy {
+            val encoding = header("content-encoding").orEmpty().lowercase()
+            val stream = when {
+                encoding.contains("gzip") -> runCatching {
+                    GZIPInputStream(ByteArrayInputStream(body))
+                }.getOrNull()
+                encoding.contains("deflate") ->
+                    InflaterInputStream(ByteArrayInputStream(body))
+                else -> null
+            } ?: return@lazy body
+            runCatching {
+                stream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        if (out.size() > maxBodyBytes) {
+                            throw DavException(TvWebDavDiagnostic(
+                                TvWebDavErrorKind.TOO_LARGE,
+                                "服务器返回数据过大，已中止"
+                            ))
+                        }
+                    }
+                    out.toByteArray()
+                }
+            }.getOrElse { e ->
+                if (e is DavException) throw e
+                body
+            }
+        }
+
+        /**
+         * 正文文本：charset 按 Content-Type > XML 声明 > BOM > UTF-8，
+         * GBK 等非 UTF-8 目录数据不再整表乱码/解析失败。
+         */
+        fun bodyText(): String {
+            val bytes = decodedBody
+            if (bytes.size >= 2 &&
+                ((bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+                    (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()))
+            ) {
+                return String(bytes, Charsets.UTF_16).trimStart('\uFEFF')
+            }
+            val declared = contentType()
+                .substringAfter("charset=", "")
+                .substringBefore(';').trim().trim('"')
+                .takeIf { it.isNotEmpty() }
+                ?.let { runCatching { charset(it) }.getOrNull() }
+            if (declared != null) {
+                return String(bytes, declared).trimStart('\uFEFF')
+            }
+            val head = String(
+                bytes.copyOf(minOf(bytes.size, 256)), Charsets.ISO_8859_1
+            )
+            val xmlCharset = Regex(
+                "encoding\\s*=\\s*[\"']([A-Za-z0-9._-]+)[\"']",
+                RegexOption.IGNORE_CASE
+            ).find(head)?.groupValues?.get(1)
+                ?.let { runCatching { charset(it) }.getOrNull() }
+            return String(bytes, xmlCharset ?: Charsets.UTF_8).trimStart('\uFEFF')
+        }
     }
 
     /**
@@ -942,11 +1240,21 @@ object TvWebDavScanner {
         } ?: -1
         val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
         @Volatile var digestChallenge: DigestChallenge? = null
+        /** 已验证可用的 PROPFIND 请求体形态（降级重试后记住，后续目录直用）。 */
+        @Volatile var propVariant: Int = 0
+        /** 全形态降级仍失败过：本会话不再逐目录重复降级扫射。 */
+        @Volatile var propSweepFailed: Boolean = false
         @Volatile var cancelled: Boolean = false
             private set
-        private val ncCounter = AtomicInteger(0)
+        // nc 按 nonce 分别计数（RFC 7616）：换 nonce 从 1 重新计，
+        // 全局计数会让新 nonce 的首请求 nc 不为 1，部分服务器拒绝。
+        private val ncByNonce = ConcurrentHashMap<String, AtomicInteger>()
 
-        fun nextNc(): Int = ncCounter.incrementAndGet()
+        fun nextNc(nonce: String): Int {
+            val fresh = AtomicInteger(0)
+            val counter = ncByNonce.putIfAbsent(nonce, fresh) ?: fresh
+            return counter.incrementAndGet()
+        }
 
         /**
          * 凭据放行校验：scheme+host+有效端口全一致才带凭据；
@@ -954,12 +1262,15 @@ object TvWebDavScanner {
          */
         fun isCredentialOrigin(uri: URI): Boolean {
             val scheme = uri.scheme.orEmpty().lowercase()
-            if (credentialScheme == "https" && scheme == "http") return false
-            if (scheme != credentialScheme) return false
             val host = uri.host.orEmpty().removeSurrounding("[", "]")
             if (!host.equals(credentialHost, true) || credentialHost.isEmpty()) {
                 return false
             }
+            // http->https 同主机升级（NAS 强制 HTTPS 跳转）保留凭据：
+            // 旧逻辑 scheme 必须全等，升级跳转后凭据被剥离 -> 401/登录页。
+            // https->http 降级、跨主机一律剥离，防凭据泄漏。
+            if (credentialScheme == "http" && scheme == "https") return true
+            if (scheme != credentialScheme) return false
             val port = if (uri.port > 0) uri.port
             else if (scheme == "https") 443 else 80
             return port == credentialPort
@@ -1000,27 +1311,10 @@ object TvWebDavScanner {
         val nonce: String,
         val qop: String?,
         val algorithm: String,
-        val opaque: String?
+        val opaque: String?,
+        val stale: Boolean = false,
+        val userHash: Boolean = false
     )
-
-    private fun diagnosticForCode(code: Int): TvWebDavDiagnostic = when (code) {
-        401 -> TvWebDavDiagnostic(
-            TvWebDavErrorKind.AUTH, "鉴权失败，请检查账号密码", code
-        )
-        403 -> TvWebDavDiagnostic(
-            TvWebDavErrorKind.AUTH, "账号无权访问该目录，请检查账号权限与路径", code
-        )
-        404, 405, 501 -> TvWebDavDiagnostic(
-            TvWebDavErrorKind.PATH_NOT_FOUND,
-            "未找到 WebDAV 目录，请检查路径（常见为 /dav）", code
-        )
-        in 500..599 -> TvWebDavDiagnostic(
-            TvWebDavErrorKind.SERVER, "服务器内部错误，请稍后重试", code
-        )
-        else -> TvWebDavDiagnostic(
-            TvWebDavErrorKind.SERVER, "服务器响应异常，请检查地址与路径", code
-        )
-    }
 
     private fun diagnosticFor(e: Exception): TvWebDavDiagnostic = when (e) {
         is DavException -> e.diagnostic
@@ -1042,19 +1336,71 @@ object TvWebDavScanner {
         )
     }
 
+    /**
+     * PROPFIND 请求体形态降级：完整 prop -> 简化 prop -> allprop -> 空体 ->
+     * text/xml 完整 prop。部分 NAS/AList/绿联/飞牛实现拒绝不认识的 prop
+     * 或 application/xml（400/403/415/422），旧逻辑单形态失败即整库为空。
+     * 成功形态记入会话，后续目录直用；全形态失败只扫射一次。
+     */
     private fun propfind(session: DavSession, url: String, depth: String): DavResponse {
-        val propBody = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
-            "<propfind xmlns=\"DAV:\"><prop><displayname/><resourcetype/>" +
-            "<getlastmodified/><getetag/><getcontentlength/></prop></propfind>"
-        return rawRequest(
-            session, "PROPFIND", url,
-            extraHeaders = mapOf(
-                "Depth" to depth,
-                "Content-Type" to "application/xml; charset=utf-8"
-            ),
-            body = propBody.toByteArray(Charsets.UTF_8),
-            maxBodyBytes = MAX_PROPFIND_BYTES
+        val variants: List<Pair<String?, String?>> = listOf(
+            // (请求体, Content-Type)；null 体 = 不带请求体
+            ("<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<propfind xmlns=\"DAV:\"><prop><displayname/><resourcetype/>" +
+                "<getlastmodified/><getetag/><getcontentlength/></prop></propfind>") to
+                "application/xml; charset=utf-8",
+            ("<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<propfind xmlns=\"DAV:\"><prop><displayname/>" +
+                "<resourcetype/></prop></propfind>") to
+                "application/xml; charset=utf-8",
+            ("<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<propfind xmlns=\"DAV:\"><allprop/></propfind>") to
+                "application/xml; charset=utf-8",
+            null to null,
+            ("<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<propfind xmlns=\"DAV:\"><prop><displayname/><resourcetype/>" +
+                "<getlastmodified/><getetag/><getcontentlength/></prop></propfind>") to
+                "text/xml; charset=utf-8"
         )
+        fun attempt(variant: Int): DavResponse {
+            val (bodyText, contentType) = variants[variant]
+            val headers = mutableMapOf("Depth" to depth)
+            if (contentType != null) headers["Content-Type"] = contentType
+            return rawRequest(
+                session, "PROPFIND", url,
+                extraHeaders = headers,
+                body = bodyText?.toByteArray(Charsets.UTF_8),
+                maxBodyBytes = MAX_PROPFIND_BYTES
+            )
+        }
+        val startVariant = session.propVariant.coerceIn(0, variants.lastIndex)
+        val first = attempt(startVariant)
+        if (isDavSuccess(first) || session.propSweepFailed) return first
+        val retryable = first.code in listOf(400, 403, 415, 422, 501) ||
+            (first.code == 405) ||
+            (first.code in 200..299 && classifyBody(first) == DavBodyKind.HTML)
+        if (!retryable) return first
+        // 405 多为路径不支持 DAV，只试空体形态；其余依次降级。
+        val order = if (first.code == 405) {
+            listOf(3)
+        } else {
+            (0..variants.lastIndex).filter { it != startVariant }
+        }
+        var last = first
+        for (variant in order) {
+            if (session.cancelled) throw CancellationException("cancelled")
+            val response = attempt(variant)
+            if (isDavSuccess(response)) {
+                session.propVariant = variant
+                return response
+            }
+            last = response
+            // 鉴权失败换形态无意义，立即停（避免触发账号锁定计数）。
+            if (response.code == 401) break
+        }
+        session.propSweepFailed = true
+        // 返回首个响应（分类以原始形态为准，不被降级形态的怪响应误导）。
+        return if (last.code == 401) last else first
     }
 
     private fun fetchBytes(
@@ -1074,7 +1420,25 @@ object TvWebDavScanner {
             return null
         }
         if (session.cancelled) throw CancellationException("cancelled")
-        return if (response.code in 200..299) response.body else null
+        return if (response.code in 200..299) response.decodedBody else null
+    }
+
+    /** 文本拉取（NFO/strm）：按响应 charset 解码，不再写死 UTF-8。 */
+    private fun fetchText(
+        session: DavSession,
+        url: String,
+        maxBodyBytes: Int
+    ): String? {
+        if (session.cancelled) throw CancellationException("cancelled")
+        val response = try {
+            rawRequest(session, "GET", url, emptyMap(), null, maxBodyBytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            if (session.cancelled) throw CancellationException("cancelled")
+            return null
+        }
+        return if (response.code in 200..299) response.bodyText() else null
     }
 
     /**
@@ -1092,7 +1456,9 @@ object TvWebDavScanner {
     ): DavResponse {
         var url = startUrl
         var redirects = 0
-        var digestRetried = false
+        var digestAttempts = 0
+        var rateLimitRetried = false
+        val visitedUrls = mutableSetOf<String>()
         while (true) {
             if (session.cancelled) throw CancellationException("cancelled")
             if (!PlaybackUrlSafety.isHttpUrl(url)) {
@@ -1111,29 +1477,68 @@ object TvWebDavScanner {
                 if (session.cancelled) throw CancellationException("cancelled")
                 throw DavException(diagnosticFor(e))
             }
-            if (response.code in listOf(301, 302, 307, 308) ||
-                (response.code == 303 && method == "GET")
-            ) {
+            // 301/302/307/308 及 303（DAV 规范化跳转保持原方法）手动跟随，
+            // 逐跳在 rawRequestOnce 内复检凭据放行（跨主机/降级剥离）。
+            if (response.code in listOf(301, 302, 303, 307, 308)) {
                 val location = response.header("location")?.trim().orEmpty()
-                if (location.isEmpty() || redirects >= MAX_REDIRECTS) {
+                if (location.isEmpty()) {
                     throw DavException(TvWebDavDiagnostic(
-                        TvWebDavErrorKind.REDIRECT, "服务器重定向次数过多，已中止",
+                        TvWebDavErrorKind.REDIRECT,
+                        "服务器返回跳转（HTTP ${response.code}）但未给出目标地址，已中止",
                         response.code
                     ))
                 }
-                url = resolveRedirect(url, location)
+                if (redirects >= MAX_REDIRECTS) {
+                    throw DavException(TvWebDavDiagnostic(
+                        TvWebDavErrorKind.REDIRECT,
+                        "服务器重定向次数过多（HTTP ${response.code}），已中止",
+                        response.code
+                    ))
+                }
+                val next = resolveRedirect(url, location)
+                if (!visitedUrls.add(dedupKey(next))) {
+                    throw DavException(TvWebDavDiagnostic(
+                        TvWebDavErrorKind.REDIRECT,
+                        "服务器重定向形成循环，已中止", response.code
+                    ))
+                }
+                url = next
                 redirects++
                 continue
             }
-            if (response.code == 401 && !digestRetried &&
+            // 429 退避重试一次（Retry-After 封顶 5 秒，取消可中断）。
+            if (response.code == 429 && !rateLimitRetried) {
+                rateLimitRetried = true
+                val retryAfterSec = response.header("retry-after")
+                    ?.trim()?.toLongOrNull()
+                var remainingMs = if (retryAfterSec != null && retryAfterSec > 0) {
+                    minOf(retryAfterSec, 5L) * 1000L
+                } else {
+                    1000L
+                }
+                while (remainingMs > 0) {
+                    if (session.cancelled) throw CancellationException("cancelled")
+                    val slice = minOf(remainingMs, 100L)
+                    Thread.sleep(slice)
+                    remainingMs -= slice
+                }
+                continue
+            }
+            if (response.code == 401 && digestAttempts < 2 &&
                 session.target.username.isNotBlank()
             ) {
                 val challenge = parseDigestChallenge(
                     response.headers["www-authenticate"].orEmpty()
                 )
-                if (challenge != null) {
+                // 首次挑战直接应答；再次 401 仅当 stale=true 或 nonce 已更换
+                // 才重试（旧逻辑只重试一次，nonce 过期即误报鉴权失败）。
+                val previous = session.digestChallenge
+                val retryable = challenge != null &&
+                    (digestAttempts == 0 || challenge.stale ||
+                        challenge.nonce != previous?.nonce)
+                if (retryable) {
                     session.digestChallenge = challenge
-                    digestRetried = true
+                    digestAttempts++
                     continue
                 }
             }
@@ -1142,7 +1547,8 @@ object TvWebDavScanner {
     }
 
     private fun resolveRedirect(currentUrl: String, location: String): String {
-        val encoded = location.replace(" ", "%20")
+        // Location 可含中文/空格未编码字符；片段不发给服务器。
+        val encoded = encodeHrefUnsafe(location.substringBefore('#'))
         val resolved = runCatching {
             URI(currentUrl).resolve(encoded).toASCIIString()
         }.getOrNull() ?: throw DavException(TvWebDavDiagnostic(
@@ -1212,6 +1618,16 @@ object TvWebDavScanner {
                 .append(method).append(' ').append(rawPath).append(" HTTP/1.1\r\n")
                 .append("Host: ").append(hostHeader).append("\r\n")
                 .append("User-Agent: BuluskyTV-AndroidTV/1.0\r\n")
+                // 明确声明要 XML 目录数据与可解压编码，避免服务器内容协商
+                // 回网页版目录页；gzip/deflate 在 DavResponse 真解压。
+                .append(
+                    if (method == "PROPFIND") {
+                        "Accept: application/xml, text/xml;q=0.9, */*;q=0.1\r\n"
+                    } else {
+                        "Accept: */*\r\n"
+                    }
+                )
+                .append("Accept-Encoding: gzip, deflate\r\n")
                 .append("Connection: close\r\n")
             // 凭据放行：scheme/host/端口全一致才带；跨主机/跨端口/https→http
             // 降级重定向逐跳剥离 caller Authorization 与会话凭据。
@@ -1227,9 +1643,9 @@ object TvWebDavScanner {
                     callerAuth.startsWith("Digest ", true))
             val authHeader = when {
                 !credentialOrigin -> null
-                digestPreferred -> authorizationHeader(session, method, rawPath)
+                digestPreferred -> authorizationHeader(session, method, rawPath, body)
                 callerAuth != null -> callerAuth
-                else -> authorizationHeader(session, method, rawPath)
+                else -> authorizationHeader(session, method, rawPath, body)
             }
             if (!authHeader.isNullOrBlank() &&
                 PlaybackUrlSafety.isSafeHeaderValue(authHeader)
@@ -1238,9 +1654,10 @@ object TvWebDavScanner {
             }
             for ((name, value) in extraHeaders) {
                 if (name.equals("Authorization", true)) continue
-                // 其他凭据型头同样受 origin 校验，跨源剥离。
-                if (!credentialOrigin && (name.equals("X-Emby-Authorization", true) ||
-                        name.equals("Cookie", true))
+                // 其他凭据型头同样受 origin 校验，跨源剥离
+                // （Authorization/X-Emby-Token/Cookie 等共享敏感头集合）。
+                if (!credentialOrigin &&
+                    PlaybackUrlSafety.isSensitiveHeader(name)
                 ) continue
                 if (!PlaybackUrlSafety.isSafeHeaderName(name) ||
                     !PlaybackUrlSafety.isSafeHeaderValue(value)
@@ -1258,31 +1675,49 @@ object TvWebDavScanner {
             out.flush()
 
             val input = BufferedInputStream(socket.getInputStream())
-            val statusLine = readAsciiLine(input)
-                ?: throw DavException(TvWebDavDiagnostic(
-                    TvWebDavErrorKind.NETWORK, "服务器未返回响应，请检查地址与端口"
-                ))
-            val code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
-            val headers = mutableMapOf<String, MutableList<String>>()
-            var headerBytes = 0
+            var code: Int
+            var headers: MutableMap<String, MutableList<String>>
+            // 跳过 100-199 中间响应（如 100 Continue/103 Early Hints），
+            // 旧逻辑把中间响应当最终响应，正文为空误报无法解析。
             while (true) {
-                val line = readAsciiLine(input) ?: break
-                if (line.isEmpty()) break
-                headerBytes += line.length
-                if (headerBytes > 64 * 1024) {
-                    throw DavException(TvWebDavDiagnostic(
-                        TvWebDavErrorKind.TOO_LARGE, "服务器响应头过大，已中止"
+                val statusLine = readAsciiLine(input)
+                    ?: throw DavException(TvWebDavDiagnostic(
+                        TvWebDavErrorKind.NETWORK, "服务器未返回响应，请检查地址与端口"
                     ))
+                code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
+                headers = mutableMapOf()
+                var headerBytes = 0
+                var lastHeaderName: String? = null
+                while (true) {
+                    val line = readAsciiLine(input) ?: break
+                    if (line.isEmpty()) break
+                    headerBytes += line.length
+                    if (headerBytes > 64 * 1024) {
+                        throw DavException(TvWebDavDiagnostic(
+                            TvWebDavErrorKind.TOO_LARGE, "服务器响应头过大，已中止"
+                        ))
+                    }
+                    // 折行（以空白开头的续行）并入上一头值。
+                    if ((line[0] == ' ' || line[0] == '\t') && lastHeaderName != null) {
+                        val values = headers[lastHeaderName]
+                        if (!values.isNullOrEmpty()) {
+                            values[values.lastIndex] =
+                                values[values.lastIndex] + " " + line.trim()
+                        }
+                        continue
+                    }
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        val name = line.substring(0, idx).trim().lowercase()
+                        headers.getOrPut(name) { mutableListOf() }
+                            .add(line.substring(idx + 1).trim())
+                        lastHeaderName = name
+                    }
                 }
-                val idx = line.indexOf(':')
-                if (idx > 0) {
-                    headers.getOrPut(line.substring(0, idx).trim().lowercase()) {
-                        mutableListOf()
-                    }.add(line.substring(idx + 1).trim())
-                }
+                if (code !in 100..199 || code == 101) break
             }
             val responseBody = readResponseBody(input, code, headers, maxBodyBytes)
-            return DavResponse(code, headers, responseBody, url)
+            return DavResponse(code, headers, responseBody, url, maxBodyBytes)
         } finally {
             session.activeSockets.remove(socket)
             runCatching { socket.close() }
@@ -1388,13 +1823,14 @@ object TvWebDavScanner {
     private fun authorizationHeader(
         session: DavSession,
         method: String,
-        rawPath: String
+        rawPath: String,
+        body: ByteArray? = null
     ): String? {
         val user = session.target.username
         if (user.isBlank()) return null
         val challenge = session.digestChallenge
         if (challenge != null) {
-            return digestAuthorization(session, challenge, method, rawPath)
+            return digestAuthorization(session, challenge, method, rawPath, body)
         }
         val token = Base64.encodeToString(
             "$user:${session.target.password}".toByteArray(Charsets.UTF_8),
@@ -1405,11 +1841,13 @@ object TvWebDavScanner {
 
     private fun parseDigestChallenge(headerValues: List<String>): DigestChallenge? {
         for (value in headerValues) {
-            val trimmed = value.trim()
-            if (!trimmed.startsWith("Digest", ignoreCase = true)) continue
+            // 代理可能把 Basic 与 Digest 合并进同一头值：定位 Digest 段再解析，
+            // 旧逻辑要求整值以 Digest 开头，合并形态直接放弃鉴权。
+            val digestIdx = Regex("(?i)(^|,)\\s*Digest\\s+").find(value)
+                ?.range?.last ?: continue
             val params = mutableMapOf<String, String>()
             val regex = Regex("""(\w+)\s*=\s*(?:"([^"]*)"|([^,]+))""")
-            for (match in regex.findAll(trimmed.substring(6))) {
+            for (match in regex.findAll(value.substring(digestIdx))) {
                 params[match.groupValues[1].lowercase()] =
                     (match.groupValues[2].ifEmpty { match.groupValues[3] }).trim()
             }
@@ -1417,16 +1855,27 @@ object TvWebDavScanner {
             val nonce = params["nonce"].orEmpty()
             if (nonce.isEmpty()) continue
             val qopRaw = params["qop"]?.lowercase()
+            val qopOptions = qopRaw?.split(',')?.map { it.trim() }.orEmpty()
             val qop = when {
                 qopRaw == null -> null
-                qopRaw.split(',').map { it.trim() }.contains("auth") -> "auth"
-                else -> continue // 只支持 qop=auth，其他形态不猜测
+                qopOptions.contains("auth") -> "auth"
+                qopOptions.contains("auth-int") -> "auth-int"
+                else -> continue
             }
-            val algorithm = params["algorithm"]?.trim().orEmpty().ifEmpty { "MD5" }
-            if (algorithm.lowercase() !in listOf("md5", "md5-sess", "sha-256", "sha-256-sess")) {
+            val algorithm = params["algorithm"]?.trim()?.trim('"')
+                .orEmpty().ifEmpty { "MD5" }
+            if (algorithm.lowercase() !in listOf(
+                    "md5", "md5-sess", "sha-256", "sha-256-sess",
+                    "sha-512-256", "sha-512-256-sess"
+                )
+            ) {
                 continue
             }
-            return DigestChallenge(realm, nonce, qop, algorithm, params["opaque"])
+            return DigestChallenge(
+                realm, nonce, qop, algorithm, params["opaque"],
+                stale = params["stale"]?.equals("true", true) == true,
+                userHash = params["userhash"]?.equals("true", true) == true
+            )
         }
         return null
     }
@@ -1435,31 +1884,49 @@ object TvWebDavScanner {
         session: DavSession,
         challenge: DigestChallenge,
         method: String,
-        rawPath: String
+        rawPath: String,
+        body: ByteArray? = null
     ): String {
         val user = session.target.username
         val password = session.target.password
         val algorithm = challenge.algorithm
         val isSess = algorithm.lowercase().endsWith("-sess")
-        val hashName = if (algorithm.lowercase().startsWith("sha-256")) "SHA-256" else "MD5"
+        val hashName = when {
+            algorithm.lowercase().startsWith("sha-512-256") -> "SHA-512/256"
+            algorithm.lowercase().startsWith("sha-256") -> "SHA-256"
+            else -> "MD5"
+        }
         fun hash(value: String): String =
             MessageDigest.getInstance(hashName)
                 .digest(value.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it) }
-        val cnonce = sha256Hex(
-            System.nanoTime().toString() + "|" + user + "|" + challenge.nonce
-        ).take(16)
+        fun hashBytes(bytes: ByteArray): String =
+            MessageDigest.getInstance(hashName).digest(bytes)
+                .joinToString("") { "%02x".format(it) }
+        val cnonceBytes = ByteArray(8)
+        SecureRandom().nextBytes(cnonceBytes)
+        val cnonce = cnonceBytes.joinToString("") { "%02x".format(it) }
         var ha1 = hash("$user:${challenge.realm}:$password")
         if (isSess) ha1 = hash("$ha1:${challenge.nonce}:$cnonce")
-        val ha2 = hash("$method:$rawPath")
-        val nc = "%08x".format(session.nextNc())
+        val ha2 = if (challenge.qop == "auth-int") {
+            hash("$method:$rawPath:${hashBytes(body ?: ByteArray(0))}")
+        } else {
+            hash("$method:$rawPath")
+        }
+        val nc = "%08x".format(session.nextNc(challenge.nonce))
         val response = if (challenge.qop != null) {
             hash("$ha1:${challenge.nonce}:$nc:$cnonce:${challenge.qop}:$ha2")
         } else {
             hash("$ha1:${challenge.nonce}:$ha2")
         }
+        val usernameValue = if (challenge.userHash) {
+            hash("$user:${challenge.realm}")
+        } else {
+            user
+        }
         return buildString {
-            append("Digest username=\"").append(escapeDigestValue(user)).append('"')
+            append("Digest username=\"").append(escapeDigestValue(usernameValue)).append('"')
+            if (challenge.userHash) append(", userhash=true")
             append(", realm=\"").append(escapeDigestValue(challenge.realm)).append('"')
             append(", nonce=\"").append(escapeDigestValue(challenge.nonce)).append('"')
             append(", uri=\"").append(escapeDigestValue(rawPath)).append('"')
@@ -1493,75 +1960,371 @@ object TvWebDavScanner {
         val entries: List<RawDavFile>,
         val selfEtag: String?,
         val selfLastModifiedMs: Long,
-        val error: Boolean
+        val error: Boolean,
+        /** 根 response 内嵌非 2xx 状态的分类（207 里藏错误时）。 */
+        val rootError: TvWebDavDiagnostic? = null,
+        /** 被跳过的非 2xx 条目数与首个状态码（结果不完整明示）。 */
+        val failedEntryCount: Int = 0,
+        val firstFailedEntryCode: Int? = null
     )
 
     /**
-     * 解析 multistatus。解析失败明确标记 error 计入诊断，不再静默变空目录。
-     * 工厂关闭 DOCTYPE/外部实体防 XXE。
+     * 解析 multistatus：按 local-name 大小写不敏感匹配（无前缀/任意前缀/
+     * 大写标签/CDATA 均可），忽略未知元素。DOM 解析失败（DOCTYPE、裸 &、
+     * 前置警告文本等服务器怪形态）时走容错文本兜底提取，仍无条目才判
+     * error 计入诊断，绝不静默变空目录。外部实体保持关闭防 XXE。
      */
     private fun parseDavXml(dirUrl: String, xml: String): DavParseResult {
+        val domResult = runCatching { parseDavXmlDom(dirUrl, xml) }.getOrNull()
+        if (domResult != null && !domResult.error) return domResult
+        val fallback = parseDavXmlTolerant(dirUrl, xml)
+        if (!fallback.error) return fallback
+        return domResult ?: fallback
+    }
+
+    private fun localNameOf(element: Element): String =
+        (element.localName ?: element.tagName.substringAfter(':')).lowercase()
+
+    /** 元素子树内按 local-name 找全部后代（不含自身）。 */
+    private fun descendantsByLocalName(root: Element, name: String): List<Element> {
+        val out = mutableListOf<Element>()
+        fun walk(node: org.w3c.dom.Node) {
+            val children = node.childNodes
+            for (i in 0 until children.length) {
+                val child = children.item(i)
+                if (child is Element) {
+                    if (localNameOf(child) == name) out.add(child)
+                    walk(child)
+                }
+            }
+        }
+        walk(root)
+        return out
+    }
+
+    private fun firstTextByLocalName(root: Element, name: String): String =
+        descendantsByLocalName(root, name)
+            .firstNotNullOfOrNull { it.textContent?.trim()?.takeIf { t -> t.isNotEmpty() } }
+            .orEmpty()
+
+    private data class DavEntryRaw(
+        val href: String,
+        val displayName: String,
+        val isCollection: Boolean,
+        val etag: String?,
+        val modifiedMs: Long,
+        /** response 内嵌状态码（null=无状态/成功）；非 2xx 条目跳过。 */
+        val statusCode: Int? = null
+    )
+
+    /** "HTTP/1.1 404 Not Found" -> 404；不可解析返回 null。 */
+    private fun statusCodeOf(statusText: String): Int? =
+        Regex("HTTP/\\d+(?:\\.\\d+)?\\s+(\\d{3})")
+            .find(statusText)?.groupValues?.get(1)?.toIntOrNull()
+
+    /** 内嵌状态码 -> 分类诊断（根 response 非 2xx 时用）。 */
+    private fun diagnosticForEmbeddedStatus(code: Int): TvWebDavDiagnostic =
+        when {
+            code == 401 || code == 403 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.AUTH,
+                "鉴权失败（HTTP $code），请检查账号密码与权限", code
+            )
+            code == 404 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.PATH_NOT_FOUND,
+                "未找到 WebDAV 目录（HTTP 404），请检查路径（常见为 /dav）", code
+            )
+            code == 429 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.SERVER,
+                "请求过于频繁（HTTP 429），请稍后重试", code
+            )
+            code in 500..599 -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.SERVER,
+                "服务器内部错误（HTTP $code），请稍后重试", code
+            )
+            else -> TvWebDavDiagnostic(
+                TvWebDavErrorKind.SERVER,
+                "服务器拒绝了目录请求（HTTP $code），请检查路径与权限", code
+            )
+        }
+
+    private fun parseDavXmlDom(dirUrl: String, xml: String): DavParseResult {
+        // 服务器在 XML 前塞警告/BOM/空白时裁到第一个 '<'。
+        val startIdx = xml.indexOf('<')
+        if (startIdx < 0) return DavParseResult(emptyList(), null, 0L, error = true)
+        val cleaned = xml.substring(startIdx)
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            isXIncludeAware = false
+            isExpandEntityReferences = false
+            // 允许 DOCTYPE 声明本身（部分服务器带），但外部实体/DTD 一律不加载。
+            runCatching {
+                setFeature(
+                    "http://xml.org/sax/features/external-general-entities", false
+                )
+            }
+            runCatching {
+                setFeature(
+                    "http://xml.org/sax/features/external-parameter-entities", false
+                )
+            }
+            runCatching {
+                setFeature(
+                    "http://apache.org/xml/features/nonvalidating/load-external-dtd",
+                    false
+                )
+            }
+        }
+        val doc = factory.newDocumentBuilder()
+            .parse(ByteArrayInputStream(cleaned.toByteArray(Charsets.UTF_8)))
+        val root = doc.documentElement
+            ?: return DavParseResult(emptyList(), null, 0L, error = true)
+        // 根元素必须是 multistatus（RFC 4918）；网页/错误文档冒充目录
+        // 数据时判解析失败，绝不吞成空目录。
+        if (localNameOf(root) != "multistatus") {
+            return DavParseResult(emptyList(), null, 0L, error = true)
+        }
+        val responses = descendantsByLocalName(root, "response")
+        if (responses.isEmpty()) {
+            return DavParseResult(emptyList(), null, 0L, error = true)
+        }
+        val raws = responses.map { el ->
+            // 逐 response 读 status：直接子 status 优先；否则看 propstat
+            // 状态，全部非 2xx 才判该条目失败（部分 prop 404 正常）。
+            val directStatus = (0 until el.childNodes.length)
+                .mapNotNull { el.childNodes.item(it) as? Element }
+                .firstOrNull { localNameOf(it) == "status" }
+                ?.textContent?.let { statusCodeOf(it) }
+            val propstatCodes = descendantsByLocalName(el, "status")
+                .mapNotNull { statusCodeOf(it.textContent.orEmpty()) }
+            val statusCode = directStatus ?: when {
+                propstatCodes.isEmpty() -> null
+                propstatCodes.any { it in 200..299 } -> null
+                else -> propstatCodes.first()
+            }
+            DavEntryRaw(
+                href = firstTextByLocalName(el, "href"),
+                displayName = firstTextByLocalName(el, "displayname"),
+                isCollection = descendantsByLocalName(el, "collection").isNotEmpty() ||
+                    firstTextByLocalName(el, "getcontenttype")
+                        .contains("httpd/unix-directory", true),
+                etag = firstTextByLocalName(el, "getetag").takeIf { it.isNotEmpty() },
+                modifiedMs = parseDavModified(
+                    firstTextByLocalName(el, "getlastmodified")
+                ) ?: 0L,
+                statusCode = statusCode
+            )
+        }
+        return buildDavParseResult(dirUrl, raws)
+    }
+
+    /**
+     * 容错兜底：DOM 拒绝的怪 XML（裸 &、未闭合实体、前置文本）按
+     * response 块正则提取 href/displayname/resourcetype/etag/时间，
+     * CDATA 与实体真解码。提取不到任何 response 才判 error。
+     */
+    private fun parseDavXmlTolerant(dirUrl: String, xml: String): DavParseResult {
+        // 容错兜底同样要求 multistatus 根标签存在，不认网页冒充。
+        if (!Regex(
+                "<(?:[A-Za-z0-9_-]+:)?multistatus(?:\\s[^>]*)?>",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(xml)
+        ) {
+            return DavParseResult(emptyList(), null, 0L, error = true)
+        }
+        val responseRegex = Regex(
+            "<(?:[A-Za-z0-9_-]+:)?response(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?response\\s*>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        fun tagText(block: String, name: String): String {
+            val match = Regex(
+                "<(?:[A-Za-z0-9_-]+:)?$name(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?$name\\s*>",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+            ).find(block) ?: return ""
+            return decodeXmlText(match.groupValues[1]).trim()
+        }
+        val raws = responseRegex.findAll(xml).map { match ->
+            val block = match.groupValues[1]
+            val statusCodes = Regex(
+                "<(?:[A-Za-z0-9_-]+:)?status(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?status\\s*>",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+            ).findAll(block)
+                .mapNotNull { statusCodeOf(decodeXmlText(it.groupValues[1])) }
+                .toList()
+            DavEntryRaw(
+                href = tagText(block, "href"),
+                displayName = tagText(block, "displayname"),
+                isCollection = Regex(
+                    "<(?:[A-Za-z0-9_-]+:)?collection(?:\\s[^>]*)?/?>",
+                    RegexOption.IGNORE_CASE
+                ).containsMatchIn(block),
+                etag = tagText(block, "getetag").takeIf { it.isNotEmpty() },
+                modifiedMs = parseDavModified(tagText(block, "getlastmodified")) ?: 0L,
+                statusCode = when {
+                    statusCodes.isEmpty() -> null
+                    statusCodes.any { it in 200..299 } -> null
+                    else -> statusCodes.first()
+                }
+            )
+        }.toList()
+        if (raws.isEmpty()) return DavParseResult(emptyList(), null, 0L, error = true)
+        return buildDavParseResult(dirUrl, raws)
+    }
+
+    private fun decodeXmlText(raw: String): String {
+        var text = raw.trim()
+        if (text.startsWith("<![CDATA[") && text.endsWith("]]>")) {
+            return text.substring(9, text.length - 3)
+        }
+        text = text.replace(Regex("&#x([0-9A-Fa-f]+);")) { m ->
+            m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
+        }
+        text = text.replace(Regex("&#(\\d+);")) { m ->
+            m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+        }
+        return text
+            .replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+
+    /** href 列表 -> 条目：编码一致性、反代 origin 重写、自引用与去重。 */
+    private fun buildDavParseResult(
+        dirUrl: String,
+        raws: List<DavEntryRaw>
+    ): DavParseResult {
         val list = mutableListOf<RawDavFile>()
         var selfEtag: String? = null
         var selfModified = 0L
-        try {
-            val factory = DocumentBuilderFactory.newInstance().apply {
-                isNamespaceAware = true
-                isXIncludeAware = false
-                isExpandEntityReferences = false
-                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-            }
-            val doc = factory.newDocumentBuilder()
-                .parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
-            val baseUri = URI(if (dirUrl.endsWith("/")) dirUrl else "$dirUrl/")
-            var responses = doc.getElementsByTagNameNS("*", "response")
-            if (responses.length == 0) {
-                responses = doc.getElementsByTagName("response")
-            }
-            if (responses.length == 0) {
-                return DavParseResult(emptyList(), null, 0L, error = true)
-            }
-
-            for (i in 0 until responses.length) {
-                val el = responses.item(i) as? Element ?: continue
-                val href = el.getElementsByTagNameNS("*", "href").item(0)
-                    ?.textContent?.trim()
-                    ?: el.getElementsByTagName("href").item(0)?.textContent?.trim()
-                    ?: continue
-                if (href.isBlank()) continue
-                val fullUri = runCatching {
-                    baseUri.resolve(href.replace(" ", "%20"))
-                }.getOrNull() ?: continue
-                val etag = el.getElementsByTagNameNS("*", "getetag").item(0)
-                    ?.textContent?.trim()?.takeIf { it.isNotEmpty() }
-                val modifiedText = el.getElementsByTagNameNS("*", "getlastmodified")
-                    .item(0)?.textContent?.trim().orEmpty()
-                val modifiedMs = parseDavModified(modifiedText) ?: 0L
-
-                if (fullUri.path.trimEnd('/') == baseUri.path.trimEnd('/')) {
-                    selfEtag = etag
-                    selfModified = modifiedMs
-                    continue
+        val baseUri = runCatching {
+            URI(if (dirUrl.endsWith("/")) dirUrl else "$dirUrl/")
+        }.getOrNull() ?: return DavParseResult(emptyList(), null, 0L, error = true)
+        val seenUrls = mutableSetOf<String>()
+        var sawAnyHref = false
+        var failedEntryCount = 0
+        var firstFailedEntryCode: Int? = null
+        for (raw in raws) {
+            val href = raw.href.trim()
+            if (href.isBlank()) continue
+            sawAnyHref = true
+            val resolved = runCatching {
+                baseUri.resolve(encodeHrefUnsafe(href))
+            }.getOrNull() ?: continue
+            val fullUri = rewriteHrefOrigin(baseUri, resolved)
+            val decodedPath = TvWebDavConfig.percentDecode(
+                fullUri.rawPath.orEmpty()
+            ).trimEnd('/')
+            val basePath = TvWebDavConfig.percentDecode(
+                baseUri.rawPath.orEmpty()
+            ).trimEnd('/')
+            if (decodedPath == basePath) {
+                // 根 response 内嵌非 2xx（207 里藏 401/404）：整目录失败
+                // 分类报错，绝不报空目录成功。
+                val rootCode = raw.statusCode
+                if (rootCode != null && rootCode !in 200..299) {
+                    return DavParseResult(
+                        emptyList(), null, 0L, error = true,
+                        rootError = diagnosticForEmbeddedStatus(rootCode)
+                    )
                 }
-
-                val isDir = el.getElementsByTagNameNS("*", "collection").length > 0 ||
-                    href.endsWith("/")
-                val rawName = fullUri.rawPath.trimEnd('/').substringAfterLast('/')
-                val name = TvWebDavConfig.percentDecode(rawName)
-                if (name.isBlank() || name.startsWith(".")) continue
-
-                list.add(RawDavFile(
-                    name, fullUri.toASCIIString(), isDir,
-                    if (modifiedMs > 0) modifiedMs else System.currentTimeMillis(),
-                    etag
-                ))
+                selfEtag = raw.etag
+                selfModified = raw.modifiedMs
+                continue
             }
-        } catch (_: Exception) {
-            return DavParseResult(emptyList(), null, 0L, error = true)
+            // 条目 response 非 2xx：跳过并计数，结果不完整由上层明示。
+            val entryCode = raw.statusCode
+            if (entryCode != null && entryCode !in 200..299) {
+                failedEntryCount++
+                if (firstFailedEntryCode == null) firstFailedEntryCode = entryCode
+                continue
+            }
+            val isDir = raw.isCollection || href.endsWith("/")
+            val rawName = fullUri.rawPath.orEmpty().trimEnd('/')
+                .substringAfterLast('/')
+            val name = TvWebDavConfig.percentDecode(rawName)
+                .ifBlank { raw.displayName.trim() }
+            if (name.isBlank() || name.startsWith(".")) continue
+            val fullUrl = fullUri.toASCIIString()
+            if (!seenUrls.add(dedupKey(fullUrl))) continue
+            list.add(RawDavFile(
+                name, fullUrl, isDir,
+                if (raw.modifiedMs > 0) raw.modifiedMs
+                else System.currentTimeMillis(),
+                raw.etag
+            ))
         }
-        return DavParseResult(list, selfEtag, selfModified, error = false)
+        // 有 response 但 href 全不可用属解析失败；只有自引用（空目录）是真成功。
+        if (!sawAnyHref) return DavParseResult(emptyList(), null, 0L, error = true)
+        return DavParseResult(
+            list, selfEtag, selfModified, error = false,
+            failedEntryCount = failedEntryCount,
+            firstFailedEntryCode = firstFailedEntryCode
+        )
+    }
+
+    /**
+     * 反向代理后服务器 href 常带内网主机/端口：路径落在请求目录之下时
+     * 把 origin 重写为请求 origin（凭据随之可达），路径无关的跨主机
+     * href 原样保留（凭据由 origin 校验剥离）。
+     */
+    private fun rewriteHrefOrigin(baseUri: URI, resolved: URI): URI {
+        val scheme = resolved.scheme.orEmpty().lowercase()
+        if (scheme != "http" && scheme != "https") return resolved
+        val sameOrigin = scheme == baseUri.scheme.orEmpty().lowercase() &&
+            resolved.host.orEmpty().equals(baseUri.host.orEmpty(), true) &&
+            effectivePort(resolved) == effectivePort(baseUri)
+        if (sameOrigin) return resolved
+        val basePath = baseUri.rawPath.orEmpty()
+        val path = resolved.rawPath.orEmpty()
+        if (!path.startsWith(basePath) && path.trimEnd('/') != basePath.trimEnd('/')) {
+            return resolved
+        }
+        return runCatching {
+            URI(
+                baseUri.scheme, null, baseUri.host, baseUri.port,
+                resolved.path, resolved.query, null
+            )
+        }.getOrDefault(resolved)
+    }
+
+    private fun effectivePort(uri: URI): Int =
+        if (uri.port > 0) uri.port
+        else if (uri.scheme.equals("https", true)) 443 else 80
+
+    /**
+     * href/Location 未编码字符（中文/空格/括号等）百分号编码，已有 %XX
+     * 保留；绝对地址的 authority 段不动（IPv6 方括号不编码）。
+     */
+    private fun encodeHrefUnsafe(href: String): String {
+        val schemeIdx = href.indexOf("://")
+        val pathStart = if (schemeIdx >= 0) {
+            href.indexOf('/', schemeIdx + 3).takeIf { it >= 0 } ?: href.length
+        } else {
+            0
+        }
+        val out = StringBuilder(href.length)
+        out.append(href.substring(0, pathStart))
+        var i = pathStart
+        while (i < href.length) {
+            val c = href[i]
+            when {
+                c == '%' && i + 2 < href.length &&
+                    href.substring(i + 1, i + 3).toIntOrNull(16) != null -> {
+                    out.append(href.substring(i, i + 3))
+                    i += 3
+                }
+                c.code > 0x7F || c == ' ' || c in "<>\"{ }|^`\\" -> {
+                    for (b in c.toString().toByteArray(Charsets.UTF_8)) {
+                        out.append('%').append("%02X".format(b.toInt() and 0xFF))
+                    }
+                    i++
+                }
+                else -> {
+                    out.append(c)
+                    i++
+                }
+            }
+        }
+        return out.toString()
     }
 
     /** getlastmodified 解析：RFC 1123（WebDAV 标准）优先，兼容 ISO-8601 变体。 */
@@ -1723,12 +2486,12 @@ object TvWebDavScanner {
 
     private data class TvNfoInfo(
         val title: String = "", val year: String = "", val rating: String = "",
-        val thumb: String = "", val mediaType: String = ""
+        val thumb: String = "", val mediaType: String = "",
+        val genre: String = "", val region: String = ""
     )
 
     private fun fetchNfo(session: DavSession, url: String): TvNfoInfo {
-        val bytes = fetchBytes(session, url, MAX_NFO_BYTES) ?: return TvNfoInfo()
-        val text = String(bytes, Charsets.UTF_8)
+        val text = fetchText(session, url, MAX_NFO_BYTES) ?: return TvNfoInfo()
         if (text.isBlank()) return TvNfoInfo()
         fun tag(name: String): String {
             val inner = Regex(
@@ -1745,6 +2508,8 @@ object TvWebDavScanner {
             year = tag("year").ifBlank { tag("premiered").take(4) },
             rating = rating,
             thumb = tag("thumb"),
+            genre = tag("genre"),
+            region = tag("country"),
             mediaType = when {
                 text.contains("<tvshow", true) -> "电视剧"
                 text.contains("<movie", true) -> "电影"
@@ -1755,8 +2520,7 @@ object TvWebDavScanner {
 
     /** .strm 内容解析：取第一条非注释播放地址（校验后），失败回退文件本身。 */
     private fun resolveStrmUrl(session: DavSession, strmUrl: String): String {
-        val bytes = fetchBytes(session, strmUrl, MAX_STRM_BYTES) ?: return strmUrl
-        val text = String(bytes, Charsets.UTF_8)
+        val text = fetchText(session, strmUrl, MAX_STRM_BYTES) ?: return strmUrl
         for (line in text.lineSequence()) {
             val candidate = line.trim()
             if (candidate.isEmpty() || candidate.startsWith("#")) continue
@@ -1816,7 +2580,6 @@ object TvWebDavScanner {
             .trim('/').split('/').filter { it.isNotBlank() }
             .map { TvWebDavConfig.percentDecode(it) }
         val folderTitle = segs.lastOrNull() ?: "影视资源"
-        val pathText = segs.joinToString("/")
 
         // 本目录需要的 NFO 并行拉取，但纳入全扫描共享并发门（与 PROPFIND
         // 同一信号量），多目录叠加也不超限；取消周期检查，不吞取消。
@@ -1884,9 +2647,11 @@ object TvWebDavScanner {
                 TvMediaItem(
                     id = dirUrl,
                     title = nfo.title.ifBlank { cleanTitle(folderTitle) },
-                    category = nfo.mediaType.ifBlank { inferCategory(pathText, true) },
-                    genre = inferGenre(pathText),
-                    region = inferRegion(pathText),
+                    // 分类/类型/地区只填 NFO 真实字段；按路径名推断的
+                    // 动漫/综艺/地区不进筛选维度，无 NFO 留空。
+                    category = nfo.mediaType,
+                    genre = nfo.genre,
+                    region = nfo.region,
                     year = year,
                     rating = nfo.rating,
                     subText = "共 ${videos.size} 集",
@@ -1911,11 +2676,9 @@ object TvWebDavScanner {
             resultItems.add(TvMediaItem(
                 id = v.fullUrl,
                 title = nfo.title.ifBlank { titleOrFolder(baseName, folderTitle, segs) },
-                category = nfo.mediaType.ifBlank {
-                    inferCategory("$pathText/$baseName", seasonEpRegex.containsMatchIn(baseName))
-                },
-                genre = inferGenre("$pathText/$baseName"),
-                region = inferRegion("$pathText/$baseName"),
+                category = nfo.mediaType,
+                genre = nfo.genre,
+                region = nfo.region,
                 year = year,
                 rating = nfo.rating,
                 subText = listOf(year, quality).filter { it.isNotBlank() }.joinToString(" · "),
@@ -1954,41 +2717,12 @@ object TvWebDavScanner {
 
     private fun extractYear(t: String): String? = yearRegex.find(t)?.groupValues?.getOrNull(1)
 
+    /** 画质只认文件名真实标记，无标记留空（不填"未知"冒充元数据）。 */
     private fun inferQuality(name: String): String = when {
         Regex("2160p|4K|UHD", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "4K"
         Regex("1080p|REMUX|BluRay", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "1080P"
-        else -> "未知"
-    }
-
-    private fun inferCategory(t: String, isSeries: Boolean): String = when {
-        Regex("动漫|动画|番剧|Anime", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "动漫"
-        Regex("综艺|真人秀", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "综艺"
-        Regex("纪录片|BBC|探索", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "纪录片"
-        Regex("演唱会|音乐会|Live", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "演唱会"
-        isSeries || Regex("剧集|电视剧|连续剧|国剧|美剧|韩剧|日剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "电视剧"
-        // 单文件非剧集默认电影（与手机 fallback 一致）；旧逻辑落"未知"而筛选行无此项，
-        // 点"电影"漏掉绝大多数 WebDAV 影片。
-        else -> "电影"
-    }
-
-    private fun inferGenre(t: String): String = when {
-        Regex("科幻|Sci-Fi", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "科幻"
-        Regex("喜剧|搞笑|哈哈", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "喜剧"
-        Regex("动作|武侠|功夫", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "动作"
-        Regex("悬疑|犯罪|推理", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "悬疑"
-        Regex("爱情|浪漫", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "爱情"
-        Regex("动画|动漫|番剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "动画"
-        Regex("战争", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "战争"
-        else -> "未知"
-    }
-
-    private fun inferRegion(t: String): String = when {
-        Regex("香港|港剧|TVB", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "中国香港"
-        Regex("台湾|台剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "中国台湾"
-        Regex("日本|日剧|日漫", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "日本"
-        Regex("韩国|韩剧", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "韩国"
-        Regex("美国|欧美|美剧|好莱坞", RegexOption.IGNORE_CASE).containsMatchIn(t) -> "欧美"
-        else -> "未知"
+        Regex("720p", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "720P"
+        else -> ""
     }
 
     private fun sha256Short(s: String): String {

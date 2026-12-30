@@ -32,13 +32,24 @@ import com.bulusky.tv.core.PlaybackErrorInfo
 import com.bulusky.tv.core.PlaybackErrorKind
 import com.bulusky.tv.core.PlaybackUrlSafety
 import com.bulusky.tv.core.VideoCapability
+import okhttp3.Authenticator
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Credentials
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.Route
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLContext
+import javax.net.ssl.X509TrustManager
 
 /**
  * 流探测结果：只含状态与分类，不含地址/请求头。
@@ -74,6 +85,118 @@ private class InMemoryCookieJar : CookieJar {
             list.removeAll { it.expiresAt <= now }
             return list.filter { it.matches(url) }
         }
+    }
+}
+
+/**
+ * Digest 挑战应答（RFC 7616，MD5/SHA-256/SHA-512-256，qop=auth）：
+ * 静态 Basic 头过不了 Digest-only 服务器（WebDAV 播放），由 OkHttp
+ * Authenticator 在 401 时真应答。凭据只发原始 origin
+ * （scheme+host+有效端口全等），nc 按 nonce 分别计数，重试有上限。
+ * qop=auth-int 需请求体哈希（流式 GET 无体可算）时放弃不假装。
+ */
+private class DigestAuthenticator(
+    private val originScheme: String,
+    private val originHost: String,
+    private val originPort: Int,
+    private val username: String,
+    private val password: String
+) : Authenticator {
+    private val ncByNonce = ConcurrentHashMap<String, AtomicInteger>()
+
+    override fun authenticate(route: Route?, response: Response): Request? {
+        if (username.isBlank()) return null
+        var priorCount = 0
+        var prior = response.priorResponse
+        while (prior != null) {
+            priorCount++
+            prior = prior.priorResponse
+        }
+        if (priorCount >= 2) return null
+        val url = response.request.url
+        if (url.scheme != originScheme ||
+            !url.host.equals(originHost, ignoreCase = true) ||
+            url.port != originPort
+        ) {
+            return null
+        }
+        val challenges = response.challenges()
+        val digest = challenges.firstOrNull { it.scheme.equals("Digest", true) }
+        if (digest == null) {
+            // Basic 挑战且尚未带 Authorization：用凭据应答一次。
+            val basic = challenges.any { it.scheme.equals("Basic", true) }
+            if (basic && response.request.header("Authorization") == null) {
+                return response.request.newBuilder()
+                    .header("Authorization", Credentials.basic(username, password))
+                    .build()
+            }
+            return null
+        }
+        val params = digest.authParams
+        val realm = params["realm"].orEmpty()
+        val nonce = params["nonce"].orEmpty()
+        if (nonce.isEmpty()) return null
+        val qopOptions = params["qop"]?.lowercase()
+            ?.split(',')?.map { it.trim() }.orEmpty()
+        val qop = when {
+            params["qop"] == null -> null
+            qopOptions.contains("auth") -> "auth"
+            else -> return null
+        }
+        val algorithm = params["algorithm"]?.trim().orEmpty().ifEmpty { "MD5" }
+        val hashName = when {
+            algorithm.lowercase().startsWith("sha-512-256") -> "SHA-512/256"
+            algorithm.lowercase().startsWith("sha-256") -> "SHA-256"
+            algorithm.lowercase().startsWith("md5") -> "MD5"
+            else -> return null
+        }
+        fun hash(value: String): String =
+            MessageDigest.getInstance(hashName)
+                .digest(value.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        val cnonceBytes = ByteArray(8)
+        SecureRandom().nextBytes(cnonceBytes)
+        val cnonce = cnonceBytes.joinToString("") { "%02x".format(it) }
+        var ha1 = hash("$username:$realm:$password")
+        if (algorithm.lowercase().endsWith("-sess")) {
+            ha1 = hash("$ha1:$nonce:$cnonce")
+        }
+        val uri = url.encodedPath +
+            (url.encodedQuery?.let { "?$it" } ?: "")
+        val ha2 = hash("${response.request.method}:$uri")
+        val freshCounter = AtomicInteger(0)
+        val ncCounter = ncByNonce.putIfAbsent(nonce, freshCounter) ?: freshCounter
+        val nc = "%08x".format(ncCounter.incrementAndGet())
+        val digestResponse = if (qop != null) {
+            hash("$ha1:$nonce:$nc:$cnonce:$qop:$ha2")
+        } else {
+            hash("$ha1:$nonce:$ha2")
+        }
+        val userHash = params["userhash"]?.equals("true", true) == true
+        val usernameValue = if (userHash) hash("$username:$realm") else username
+        fun esc(value: String): String =
+            value.replace("\\", "\\\\").replace("\"", "\\\"")
+        val headerValue = buildString {
+            append("Digest username=\"").append(esc(usernameValue)).append('"')
+            if (userHash) append(", userhash=true")
+            append(", realm=\"").append(esc(realm)).append('"')
+            append(", nonce=\"").append(esc(nonce)).append('"')
+            append(", uri=\"").append(esc(uri)).append('"')
+            append(", algorithm=").append(algorithm)
+            append(", response=\"").append(digestResponse).append('"')
+            if (qop != null) {
+                append(", qop=").append(qop)
+                append(", nc=").append(nc)
+                append(", cnonce=\"").append(cnonce).append('"')
+            }
+            val opaque = params["opaque"]
+            if (!opaque.isNullOrEmpty()) {
+                append(", opaque=\"").append(esc(opaque)).append('"')
+            }
+        }
+        return response.request.newBuilder()
+            .header("Authorization", headerValue)
+            .build()
     }
 }
 
@@ -175,6 +298,9 @@ class Media3PlayerAdapter(
             "authorization",
             "proxy-authorization",
             "cookie",
+            "x-emby-authorization",
+            "x-emby-token",
+            "x-mediabrowser-token",
             "x-auth",
             "x-token"
         )
@@ -222,6 +348,11 @@ class Media3PlayerAdapter(
     // 当前播放实际使用的 UA 覆盖（403 换 UA 重试后为浏览器 UA），缓冲改档
     // 重建播放器恢复播放时原样带回，不退回默认 UA 再次被拒。
     private var lastUaOverride: String? = null
+    // 当前播放的证书校验开关与 Digest 凭据（挂载贯通）：缓冲改档/软解/
+    // 换 UA 重建恢复播放时原样带回，不退回默认校验/无凭据。
+    private var lastVerifyCert: Boolean = true
+    private var lastDigestUsername: String = ""
+    private var lastDigestPassword: String = 
     // 黑屏有声分类去重键（代次+地址）：HLS onTracksChanged 高频触发，
     // 同一次播放只上报一次；视频轨恢复选中或切台后复位。
     private var lastVideoUnsupportedKey: String? = null
@@ -291,7 +422,10 @@ class Media3PlayerAdapter(
             old.duration == C.TIME_UNSET
         rebuildPlayer(softwareMode)
         if (wasAdapterPlayback && resumeChannel != null) {
-            playChannelInternal(resumeChannel, lastUaOverride)
+            playChannelInternal(
+                resumeChannel, lastUaOverride,
+                lastVerifyCert, lastDigestUsername, lastDigestPassword
+            )
             exoPlayer?.let { player ->
                 if (!resumeIsLive && resumePositionMs > 0L) {
                     player.seekTo(resumePositionMs)
@@ -361,7 +495,11 @@ class Media3PlayerAdapter(
                                 if (playGeneration == generationAtError &&
                                     currentChannel?.streamUrl == ch.streamUrl
                                 ) {
-                                    playChannelInternal(ch, BROWSER_USER_AGENT)
+                                    playChannelInternal(
+                                        ch, BROWSER_USER_AGENT,
+                                        lastVerifyCert, lastDigestUsername,
+                                        lastDigestPassword
+                                    )
                                 }
                             }
                             return
@@ -378,7 +516,11 @@ class Media3PlayerAdapter(
                                     currentChannel?.streamUrl == ch.streamUrl
                                 ) {
                                     rebuildPlayer(softPreferred = true)
-                                    playChannel(ch)
+                                    playChannelInternal(
+                                        ch, lastUaOverride,
+                                        lastVerifyCert, lastDigestUsername,
+                                        lastDigestPassword
+                                    )
                                 }
                             }
                             return
@@ -547,39 +689,87 @@ class Media3PlayerAdapter(
         player.trackSelectionParameters = builder.build()
     }
 
-    private fun buildChannelHttpClient(streamUrl: String, headers: Map<String, String>): OkHttpClient {
-        val originHost = streamUrl.toHttpUrlOrNull()?.host?.lowercase()
+    /**
+     * 频道级 HTTP 客户端：敏感头只发原始 origin（scheme+host+有效
+     * 端口全等，跨 origin 重定向逐跳剥离，Range 等非敏感头保留）；
+     * [verifyCert]=false 时仅本客户端装 trust-all + 主机名放行
+     * （挂载自签证书场景，不影响其他播放）；Digest 凭据非空时装
+     * [DigestAuthenticator] 真应答 401 挑战。
+     */
+    private fun buildChannelHttpClient(
+        streamUrl: String,
+        headers: Map<String, String>,
+        verifyCert: Boolean = true,
+        digestUsername: String = "",
+        digestPassword: String = ""
+    ): OkHttpClient {
+        val origin = streamUrl.toHttpUrlOrNull()
         val sensitive = headers.filterKeys { it.lowercase() in SENSITIVE_HEADERS }
-        if (sensitive.isEmpty() || originHost == null) {
+        if (origin == null ||
+            (sensitive.isEmpty() && verifyCert && digestUsername.isBlank())
+        ) {
             return baseOkHttpClient
         }
-        return baseOkHttpClient.newBuilder()
-            // 网络拦截器对每一跳（含重定向）都执行：应用拦截器看不到重定向请求，
-            // 敏感头会在跨主机跳转时被原样带走。每一跳校验 scheme 只允许
-            // http/https，敏感头只发给原始主机，跨主机主动剥离。
-            .addNetworkInterceptor { chain ->
+        val builder = baseOkHttpClient.newBuilder()
+        if (!verifyCert) {
+            val trustManager = object : X509TrustManager {
+                override fun checkClientTrusted(
+                    chain: Array<out X509Certificate>?, authType: String?
+                ) = Unit
+
+                override fun checkServerTrusted(
+                    chain: Array<out X509Certificate>?, authType: String?
+                ) = Unit
+
+                override fun getAcceptedIssuers() =
+                    emptyArray<X509Certificate>()
+            }
+            val sslContext = SSLContext.getInstance("TLS")
+            sslContext.init(null, arrayOf(trustManager), SecureRandom())
+            builder.sslSocketFactory(sslContext.socketFactory, trustManager)
+            builder.hostnameVerifier { _, _ -> true }
+        }
+        if (digestUsername.isNotBlank()) {
+            builder.authenticator(
+                DigestAuthenticator(
+                    origin.scheme, origin.host, origin.port,
+                    digestUsername, digestPassword
+                )
+            )
+        }
+        if (sensitive.isNotEmpty()) {
+            // 网络拦截器对每一跳（含重定向）都执行：应用拦截器看不到
+            // 重定向请求，敏感头会在跨 origin 跳转时被原样带走。
+            // 每一跳校验 scheme 只允许 http/https，敏感头只发给与
+            // 原始地址 scheme+host+有效端口全等的 origin，其余剥离；
+            // Range/User-Agent/Referer 不动（断点续播保留）。
+            builder.addNetworkInterceptor { chain ->
                 val request = chain.request()
                 val scheme = request.url.scheme.lowercase()
                 if (scheme != "http" && scheme != "https") {
                     throw java.io.IOException("redirect to non-http scheme blocked")
                 }
-                val builder = request.newBuilder()
-                if (request.url.host.lowercase() == originHost) {
+                val requestBuilder = request.newBuilder()
+                val sameOrigin = scheme == origin.scheme &&
+                    request.url.host.equals(origin.host, ignoreCase = true) &&
+                    request.url.port == origin.port
+                if (sameOrigin) {
                     for ((k, v) in sensitive) {
                         if (request.header(k) == null &&
                             PlaybackUrlSafety.isSafeHeaderValue(v)
                         ) {
-                            builder.header(k, v)
+                            requestBuilder.header(k, v)
                         }
                     }
                 } else {
                     for (name in SENSITIVE_HEADERS) {
-                        builder.removeHeader(name)
+                        requestBuilder.removeHeader(name)
                     }
                 }
-                chain.proceed(builder.build())
+                chain.proceed(requestBuilder.build())
             }
-            .build()
+        }
+        return builder.build()
     }
 
     /** 解码模式：smart=硬解优先失败自动软解并记忆；hardware=只硬解；software=只软解。设置页写入同一 prefs。 */
@@ -608,11 +798,31 @@ class Media3PlayerAdapter(
         return channel.copy(streamUrl = cleanUrl, httpHeaders = headers)
     }
 
-    fun playChannel(rawChannel: Channel) {
-        playChannelInternal(rawChannel, uaOverride = null)
+    /**
+     * 播放频道。[verifyCert]=false 时仅本次播放跳过证书校验（挂载
+     * 自签场景，UI 批按挂载设置传入）；[digestUsername]/[digestPassword]
+     * 非空时装 Digest 应答（WebDAV Digest-only 服务器）。
+     * 默认值保持旧调用兼容。
+     */
+    fun playChannel(
+        rawChannel: Channel,
+        verifyCert: Boolean = true,
+        digestUsername: String = "",
+        digestPassword: String = ""
+    ) {
+        playChannelInternal(
+            rawChannel, uaOverride = null,
+            verifyCert, digestUsername, digestPassword
+        )
     }
 
-    private fun playChannelInternal(rawChannel: Channel, uaOverride: String?) {
+    private fun playChannelInternal(
+        rawChannel: Channel,
+        uaOverride: String?,
+        verifyCert: Boolean = true,
+        digestUsername: String = "",
+        digestPassword: String = ""
+    ) {
         // URL 注入拒绝（第十四节第 6 项）：file:// 等非播放 scheme、控制字符
         // 一律不交给播放引擎；content:// 本地 SAF 挂载放行。
         val safety = PlaybackUrlSafety.validateStreamUrl(
@@ -627,10 +837,29 @@ class Media3PlayerAdapter(
             onPlaybackError(info.message)
             return
         }
+        // 未显式传 Digest 凭据时，URL 内嵌 userinfo 拆作凭据兜底
+        // （stripUserInfo 同时把它转 Basic 头，Digest 挑战时应答器接管）。
+        val userInfoCreds = if (digestUsername.isBlank()) {
+            runCatching { java.net.URI(rawChannel.streamUrl).userInfo }
+                .getOrNull()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        val effectiveDigestUser = digestUsername.ifBlank {
+            userInfoCreds?.substringBefore(':').orEmpty()
+        }
+        val effectiveDigestPass = if (digestUsername.isNotBlank()) {
+            digestPassword
+        } else {
+            userInfoCreds?.substringAfter(':', "").orEmpty()
+        }
         val channel = stripUserInfo(rawChannel)
         playGeneration++
         currentChannel = channel
         lastUaOverride = uaOverride
+        lastVerifyCert = verifyCert
+        lastDigestUsername = effectiveDigestUser
+        lastDigestPassword = effectiveDigestPass
         lastVideoUnsupportedKey = null
         val wantSoft = when (decodeMode()) {
             "software" -> true
@@ -653,7 +882,10 @@ class Media3PlayerAdapter(
                 PlaybackUrlSafety.isSafeHeaderValue(value)
         }
 
-        val client = buildChannelHttpClient(channel.streamUrl, channel.httpHeaders)
+        val client = buildChannelHttpClient(
+            channel.streamUrl, channel.httpHeaders,
+            verifyCert, effectiveDigestUser, effectiveDigestPass
+        )
         val httpFactory = OkHttpDataSource.Factory(client)
             .setUserAgent(userAgent)
             .apply {
@@ -681,7 +913,12 @@ class Media3PlayerAdapter(
      * 自定义 User-Agent/Referer 真带进探测请求，敏感头只发原始主机，
      * 重定向逐跳校验。先 HEAD，服务器不支持时 GET Range 0-0 兜底。
      */
-    fun probeStreamBlocking(rawChannel: Channel): StreamProbeResult {
+    fun probeStreamBlocking(
+        rawChannel: Channel,
+        verifyCert: Boolean = true,
+        digestUsername: String = "",
+        digestPassword: String = ""
+    ): StreamProbeResult {
         val channel = stripUserInfo(rawChannel)
         if (!PlaybackUrlSafety.isHttpUrl(channel.streamUrl)) {
             return StreamProbeResult(
@@ -689,7 +926,10 @@ class Media3PlayerAdapter(
                 "播放地址不合法，已拒绝探测"
             )
         }
-        val client = buildChannelHttpClient(channel.streamUrl, channel.httpHeaders)
+        val client = buildChannelHttpClient(
+            channel.streamUrl, channel.httpHeaders,
+            verifyCert, digestUsername, digestPassword
+        )
         val userAgent = channel.httpHeaders.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value

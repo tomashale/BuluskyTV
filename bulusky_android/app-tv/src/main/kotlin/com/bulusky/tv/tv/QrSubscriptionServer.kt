@@ -23,6 +23,8 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -123,7 +125,7 @@ data class CrossScreenSessionInfo(
  * 一律不应用、不假报成功。/api/pair 仍以明文 HTTP 返回配对 token（浏览器流程
  * 无共享秘密可用），但仅凭嗅探到的 token 已不能静默推送——电视确认是硬门槛。
  *
- * 回调：校验与解密全部通过后在客户端线程调用 [onSyncPayload]（调用方自行切主线程）。
+ * 回调：校验与解密全部通过后在客户端线程调用同步 apply 回调（调用方自行切主线程）。
  * 为兼容 TvMainActivity.applySyncPayload 现有「v1 信封再解密」入口，服务端在进程内
  * 把明文重新封装为 v1 信封（一次性内部 token/pairing + payloadEnc）再回调；
  * 该信封永不离开本进程、永不上网。待 applySyncPayload 改为直接接受明文字段后，
@@ -144,22 +146,64 @@ data class SyncConfirmationRequest(
     val summary: String
 )
 
-class QrSubscriptionServer(
+/**
+ * 进程内单例：构造器私有，统一经 [acquire]/[release] 获取与释放。
+ * Activity 重建/叠加时多个入口（主页 QR、订阅页、跨屏输入、挂载扫码、
+ * 重启按钮）共用同一实例、同一监听 socket，绝不出现两个实例抢同一
+ * 端口、后启动者 BindException 全灭。回调随最新 owner 重绑，避免单例
+ * 持有已销毁 Activity 的回调。
+ */
+class QrSubscriptionServer private constructor(
+    // 首选端口（非固定端口）：被占时自动顺延候选端口，最终用系统随机
+    // 端口兜底；二维码/配对 URL/健康检查一律用实际绑定端口 [activePort]。
     private val port: Int = 8899,
     private val pairingManager: PairingManager = PairingManager(),
     // apply 回调必须等真正落盘完成才返回 true；未注册/失败返回 false，
     // 服务端据此回错误且不记可信，绝不假报同步成功。
-    private val onSyncPayload: (String) -> Boolean = { false },
+    onSyncPayload: (String) -> Boolean = { false },
     initialTrustedDevicesFile: File? = null,
     // 未可信设备同步的电视端确认：阻塞等待遥控确认，超时/拒绝返回 false。
-    private val onSyncConfirmationRequest: ((SyncConfirmationRequest) -> Boolean)? = null,
-    private val onSubscriptionReceived: (name: String, url: String, replaceAll: Boolean) -> Unit
+    onSyncConfirmationRequest: ((SyncConfirmationRequest) -> Boolean)? = null,
+    onSubscriptionReceived: (name: String, url: String, replaceAll: Boolean) -> Unit
 ) {
+    // 回调可重绑（单例跨 Activity 重建存活，见类注释）；客户端线程读取，
+    // 故 @Volatile。重绑只换回调，不动 socket/token/会话状态。
+    @Volatile
+    private var syncPayloadHandler: (String) -> Boolean = onSyncPayload
+    @Volatile
+    private var syncConfirmationHandler: ((SyncConfirmationRequest) -> Boolean)? =
+        onSyncConfirmationRequest
+    @Volatile
+    private var subscriptionReceivedHandler:
+        (name: String, url: String, replaceAll: Boolean) -> Unit = onSubscriptionReceived
+
+    private fun rebindCallbacks(
+        onSyncPayload: (String) -> Boolean,
+        onSyncConfirmationRequest: ((SyncConfirmationRequest) -> Boolean)?,
+        onSubscriptionReceived: (name: String, url: String, replaceAll: Boolean) -> Unit
+    ) {
+        syncPayloadHandler = onSyncPayload
+        syncConfirmationHandler = onSyncConfirmationRequest
+        subscriptionReceivedHandler = onSubscriptionReceived
+    }
+
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
     private var clientExecutor: ExecutorService? = null
+    @Volatile
+    private var acceptThread: Thread? = null
+    // 实际绑定端口（首选端口被占顺延/随机兜底后与 port 不同）；未监听为 0。
+    @Volatile
+    private var boundPort: Int = 0
     private val running = AtomicBoolean(false)
+
+    /** 当前实际监听端口，未监听返回 0。手动输入/诊断展示以此为准。 */
+    fun activePort(): Int = boundPort
+
+    /** URL/健康检查用端口：已绑定用实际端口，未绑定回退首选端口。 */
+    private fun effectivePort(): Int = if (boundPort > 0) boundPort else port
+
     private var everStarted = false
     // 健康检查（本机回环请求 /health）通过才算就绪；启动失败原因安全文案。
     @Volatile
@@ -315,18 +359,23 @@ class QrSubscriptionServer(
     }
 
     /**
-     * 启动服务：绑定端口成功后做本机回环健康检查（GET /health），通过且
-     * 拿到局域网地址才报告就绪并返回二维码 URL；任一步失败返回 null，
-     * 原因见 [lastStartError]/[status]，主屏此时不得显示二维码。
-     * 本函数含网络自检，调用方应在后台线程调用。
+     * 启动服务（幂等）：已监听且健康检查通过时直接返回已就绪 URL，不重复
+     * bind——主页 QR、订阅页、跨屏输入、挂载扫码等多入口重复调用共用
+     * 同一监听。绑定按候选端口序列尝试：首选端口起连续
+     * [PORT_CANDIDATE_COUNT] 个，被占（BindException）或其它绑定失败自动
+     * 换下一个，最后用系统分配随机端口（bind 0）兜底；二维码/配对 URL/
+     * 健康检查全部用实际绑定端口。绝不因固定端口被占要求用户关应用；
+     * 全部候选都失败才报错，文案与健康检查（自检）失败区分。
+     * 绑定成功后做本机回环健康检查（GET /health），通过才报告就绪；
+     * 自检失败释放该 socket 换下一个候选（封顶 [MAX_HEALTH_CHECK_CANDIDATES]
+     * 个，避免逐个耗满自检超时）。含网络自检，调用方应在后台线程调用。
      */
     @Synchronized
     fun start(): String? {
-        if (running.get() && serverSocket?.isClosed == false && healthCheckPassed) {
-            return readyUrl()
-        }
-        if (running.get() && serverSocket?.isClosed == false && !healthCheckPassed) {
-            // 已绑定但健康检查未过：重试自检，不重复绑定。
+        val existing = serverSocket
+        if (running.get() && existing != null && !existing.isClosed) {
+            if (healthCheckPassed) return readyUrl()
+            // 已绑定但健康检查未过：先重试自检，不重复绑定。
             if (runLoopbackHealthCheck()) {
                 healthCheckPassed = true
                 lastStartErrorText = null
@@ -334,80 +383,149 @@ class QrSubscriptionServer(
                 notifyReadyStateChanged()
                 return readyUrl()
             }
-            lastStartErrorText = "扫码服务自检未通过，请重启应用后重试"
-            notifyReadyStateChanged()
-            return null
+            // 自检仍不过：彻底释放旧 socket/线程池后走完整换端口流程，
+            // 不再卡死在同一个坏 socket 上反复自检、永不恢复。
+            teardownSocketAndExecutor()
         }
-        return try {
-            // 首次启动沿用构造时的 token/pairing，使启动前取到的 currentUrl() 仍有效；
-            // 重启则轮换，旧二维码随之失效（可信设备自动同步不受影响，见类注释）。
-            if (everStarted) rotateSyncCredentials()
+        // 首次启动沿用构造时的 token/pairing，使启动前取到的 currentUrl() 仍有效；
+        // 重启（stop 后再 start）则轮换，旧二维码随之失效（可信设备自动
+        // 同步不受影响，见类注释）。候选重试期间只轮换这一次。
+        if (everStarted) rotateSyncCredentials()
+        var bindFailures = 0
+        var healthFailures = 0
+        var lastFailureWasHealthCheck = false
+        for (candidate in candidatePorts()) {
+            val socket = tryBind(candidate)
+            if (socket == null) {
+                bindFailures++
+                lastFailureWasHealthCheck = false
+                continue
+            }
             val exec = Executors.newCachedThreadPool { runnable ->
                 Thread(runnable, "BuluskyQrClient").apply { isDaemon = true }
             }
             clientExecutor = exec
-            val socket = ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress("0.0.0.0", port), 32)
-            }
             serverSocket = socket
+            boundPort = socket.localPort
             running.set(true)
             everStarted = true
-            thread(name = "BuluskyQrHttpServer", isDaemon = true) {
-                while (running.get() && !socket.isClosed) {
-                    try {
-                        val client = socket.accept()
-                        // 读超时 30 秒：慢速手机提交大表单不被误杀；电视确认
-                        // 等待期间不读 socket，不受此超时影响。
-                        client.soTimeout = 30_000
-                        val activeExec = clientExecutor
-                        if (activeExec != null && !activeExec.isShutdown) {
-                            activeExec.execute { handleClient(client) }
-                        } else {
-                            runCatching { client.close() }
-                        }
-                    } catch (_: Exception) {
-                        if (!running.get() || socket.isClosed) break
-                    }
+            acceptThread = thread(name = "BuluskyQrHttpServer", isDaemon = true) {
+                acceptLoop(socket)
+            }
+            if (runLoopbackHealthCheck()) {
+                healthCheckPassed = true
+                lastStartErrorText = null
+                credentialsDisplaySuppressed = false
+                if (boundPort != port) {
+                    // 只记端口号（非凭据），便于真机日志确认已自动换端口。
+                    Log.w("BuluskyQr", "qr server on fallback port $boundPort")
                 }
-            }
-            if (!runLoopbackHealthCheck()) {
-                healthCheckPassed = false
-                lastStartErrorText = "扫码服务自检未通过，请重启应用后重试"
                 notifyReadyStateChanged()
-                return null
+                return readyUrl()
             }
-            healthCheckPassed = true
-            lastStartErrorText = null
-            credentialsDisplaySuppressed = false
-            notifyReadyStateChanged()
-            readyUrl()
-        } catch (e: java.net.BindException) {
-            // 端口被占用时绝不能继续展示二维码：手机会连到占用端口的其他服务。
-            healthCheckPassed = false
-            lastStartErrorText = "扫码服务端口被占用，请关闭占用该端口的应用后重试"
-            Log.w("BuluskyQr", "qr server bind failed: port in use")
-            notifyReadyStateChanged()
-            null
+            healthFailures++
+            lastFailureWasHealthCheck = true
+            teardownSocketAndExecutor()
+            if (healthFailures >= MAX_HEALTH_CHECK_CANDIDATES) break
+        }
+        healthCheckPassed = false
+        lastStartErrorText = if (lastFailureWasHealthCheck) {
+            "扫码服务自检未通过（已自动尝试多个端口），请重启应用后重试，可先使用手动输入"
+        } else {
+            "扫码服务启动失败：已自动尝试多个端口仍无法监听，请重启应用后重试，可先使用手动输入"
+        }
+        Log.w(
+            "BuluskyQr",
+            "qr server start failed: bindFailures=$bindFailures healthFailures=$healthFailures"
+        )
+        notifyReadyStateChanged()
+        return null
+    }
+
+    /** 候选端口：首选端口起连续若干个 + 系统随机端口（0）兜底，去重。 */
+    private fun candidatePorts(): List<Int> {
+        val ports = LinkedHashSet<Int>()
+        if (port in 1..65535) {
+            for (offset in 0 until PORT_CANDIDATE_COUNT) {
+                val candidate = port + offset
+                if (candidate in 1..65535) ports.add(candidate)
+            }
+        }
+        ports.add(0)
+        return ports.toList()
+    }
+
+    /**
+     * 尝试绑定单个候选端口；被占或其它绑定失败返回 null（调用方换下一个），
+     * 半成品 socket 立即关闭不泄漏。只记端口与异常类型，不记地址/凭据。
+     */
+    private fun tryBind(candidate: Int): ServerSocket? {
+        val socket = ServerSocket()
+        return try {
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress("0.0.0.0", candidate), 32)
+            socket
         } catch (e: Exception) {
-            healthCheckPassed = false
-            lastStartErrorText = "扫码服务启动失败，请检查电视网络后重试"
-            Log.w("BuluskyQr", "qr server start failed: " + e.javaClass.simpleName)
-            notifyReadyStateChanged()
+            Log.w(
+                "BuluskyQr",
+                "qr bind candidate $candidate failed: " + e.javaClass.simpleName
+            )
+            runCatching { socket.close() }
             null
         }
     }
 
-    @Synchronized
-    fun stop() {
+    /** accept 循环：socket 被 stop/换端口关闭后退出，旧循环不误收新连接。 */
+    private fun acceptLoop(socket: ServerSocket) {
+        while (running.get() && !socket.isClosed && serverSocket === socket) {
+            try {
+                val client = socket.accept()
+                // 读超时 30 秒：慢速手机提交大表单不被误杀；电视确认
+                // 等待期间不读 socket，不受此超时影响。
+                client.soTimeout = 30_000
+                val activeExec = clientExecutor
+                if (activeExec != null && !activeExec.isShutdown) {
+                    activeExec.execute { handleClient(client) }
+                } else {
+                    runCatching { client.close() }
+                }
+            } catch (_: Exception) {
+                if (!running.get() || socket.isClosed) break
+            }
+        }
+    }
+
+    /**
+     * 彻底释放监听 socket、accept 线程与客户端线程池（stop/换端口共用）：
+     * 先摘字段再关闭，accept 线程 join 封顶等待，旧端口立即释放可复用。
+     */
+    private fun teardownSocketAndExecutor() {
         running.set(false)
         healthCheckPassed = false
+        val socket = serverSocket
+        serverSocket = null
+        boundPort = 0
+        runCatching { socket?.close() }
+        val exec = clientExecutor
+        clientExecutor = null
+        runCatching { exec?.shutdownNow() }
+        val threadRef = acceptThread
+        acceptThread = null
+        if (threadRef != null && threadRef !== Thread.currentThread()) {
+            runCatching { threadRef.join(300L) }
+        }
+    }
+
+    /**
+     * 停止服务：释放 socket/线程池并取消跨屏会话；下一次 start 轮换
+     * token/pairing，旧二维码失效（既有语义不变）。显式重启走
+     * stop()+start()；Activity 销毁走 [release] 按 owner 计数决定是否真停。
+     */
+    @Synchronized
+    fun stop() {
         cancelCrossScreenSession()
         webImportExpiresAtMs = 0L
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        runCatching { clientExecutor?.shutdownNow() }
-        clientExecutor = null
+        teardownSocketAndExecutor()
         notifyReadyStateChanged()
     }
 
@@ -416,7 +534,7 @@ class QrSubscriptionServer(
         repeat(3) { attempt ->
             val ok = runCatching {
                 Socket().use { probe ->
-                    probe.connect(InetSocketAddress("127.0.0.1", port), 800)
+                    probe.connect(InetSocketAddress("127.0.0.1", effectivePort()), 800)
                     probe.soTimeout = 800
                     val out = probe.getOutputStream()
                     out.write(
@@ -427,7 +545,8 @@ class QrSubscriptionServer(
                     val response = probe.getInputStream().readBytes()
                         .toString(Charsets.UTF_8)
                     response.startsWith("HTTP/1.1 200") &&
-                        response.contains("\"service\":\"BuluskyTV-LAN-Push\"")
+                        response.contains("\"service\":\"BuluskyTV-LAN-Push\"") &&
+                        response.contains("\"port\":" + effectivePort())
                 }
             }.getOrDefault(false)
             if (ok) return true
@@ -557,7 +676,7 @@ class QrSubscriptionServer(
             crossScreenSession = CrossScreenSession(token, label, isPassword, expiresAt, onText)
         }
         return CrossScreenSessionInfo(
-            qrContent = "http://$ip:$port/input?t=" + URLEncoder.encode(token, "UTF-8"),
+            qrContent = "http://$ip:${effectivePort()}/input?t=" + URLEncoder.encode(token, "UTF-8"),
             expiresAtMs = expiresAt,
             ready = true,
             errorText = null,
@@ -589,7 +708,7 @@ class QrSubscriptionServer(
         val ip = getLocalIpAddress() ?: "127.0.0.1"
         val token = URLEncoder.encode(syncToken, "UTF-8")
         val pairing = URLEncoder.encode(syncPairingCode, "UTF-8")
-        return "http://$ip:$port/?token=$token&pairing=$pairing&pairingCode=$pairing"
+        return "http://$ip:${effectivePort()}/?token=$token&pairing=$pairing&pairingCode=$pairing"
     }
 
     /** 当前二维码 token 是否已过期（供调用方决定是否刷新二维码）。 */
@@ -739,7 +858,7 @@ class QrSubscriptionServer(
                         conn, 200, "OK", "application/json; charset=utf-8",
                         ByteArray(0),
                         declaredLength = ("{\"ok\":true,\"service\":\"BuluskyTV-LAN-Push\"," +
-                            "\"port\":$port,\"authRequired\":true,\"sync\":true," +
+                            "\"port\":${effectivePort()},\"authRequired\":true,\"sync\":true," +
                             "\"syncPath\":\"/sync\",\"syncVersion\":2}")
                             .toByteArray(Charsets.UTF_8).size
                     )
@@ -763,7 +882,7 @@ class QrSubscriptionServer(
             }
 
             if (method == "GET" && path == "/health") {
-                val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":$port,"authRequired":true,"sync":true,"syncPath":"/sync","syncVersion":2}""".toByteArray(Charsets.UTF_8)
+                val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":${effectivePort()},"authRequired":true,"sync":true,"syncPath":"/sync","syncVersion":2}""".toByteArray(Charsets.UTF_8)
                 sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8", okBytes)
                 return
             }
@@ -843,7 +962,7 @@ class QrSubscriptionServer(
                     return
                 }
                 // 与全量同步同一电视确认门槛：嗅探到的 token 不能静默推送/替换订阅。
-                if (!confirmPushFromTv(name, url, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
+                if (!confirmPushFromTv(name, url, replaceAll) { subscriptionReceivedHandler(name, url, replaceAll) }) {
                     val json = """{"ok":false,"error":"tv_rejected"}""".toByteArray(Charsets.UTF_8)
                     sendRawResponse(conn, 403, "Forbidden", "application/json; charset=utf-8", json)
                     return
@@ -898,7 +1017,7 @@ class QrSubscriptionServer(
                     return
                 }
                 // 与全量同步同一电视确认门槛（初始焦点拒绝、超时拒绝）后才应用。
-                if (!confirmPushFromTv(name, url, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
+                if (!confirmPushFromTv(name, url, replaceAll) { subscriptionReceivedHandler(name, url, replaceAll) }) {
                     val html = indexHtml("电视端已拒绝或确认超时，未推送任何订阅", isError = true)
                     sendRawResponse(conn, 403, "Forbidden", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                     return
@@ -1159,7 +1278,7 @@ class QrSubscriptionServer(
 
         synchronized(syncLock) {
             if (!tokenMatchesTrusted) {
-                val confirmCallback = onSyncConfirmationRequest
+                val confirmCallback = syncConfirmationHandler
                 if (confirmCallback == null) {
                     sendJsonError(conn, 403, "Forbidden", "tv_confirm_unavailable", "电视端确认未就绪，请稍后重试")
                     return
@@ -1206,7 +1325,7 @@ class QrSubscriptionServer(
                 .put("token", bridgeToken)
                 .put("pairing", bridgePairing)
                 .put("pairingCode", bridgePairing)
-            val applied = runCatching { onSyncPayload(forwarded.toString()) }.getOrDefault(false)
+            val applied = runCatching { syncPayloadHandler(forwarded.toString()) }.getOrDefault(false)
             if (!applied) {
                 sendJsonError(conn, 500, "Internal Server Error", "apply_failed", "电视端应用同步数据失败，请稍后重试")
                 return
@@ -1282,7 +1401,7 @@ class QrSubscriptionServer(
         replaceAll: Boolean,
         apply: () -> Unit
     ): Boolean {
-        val confirmCallback = onSyncConfirmationRequest ?: return false
+        val confirmCallback = syncConfirmationHandler ?: return false
         // 确认文案只显示脱敏主机（不显示完整地址/路径/查询参数/令牌）；
         // replaceAll 明确警告将清空全部现有订阅、不是合并。
         val summary = if (replaceAll) {
@@ -2040,18 +2159,80 @@ class QrSubscriptionServer(
         return second in 16..31
     }
 
-    private companion object {
-        const val MAX_BODY_BYTES = 4 * 1024 * 1024
-        const val MAX_LINE_BYTES = 16 * 1024
-        const val MAX_TRUSTED_DEVICES = 32
-        const val SYNC_TOKEN_TTL_MS = 30L * 60L * 1000L
-        const val TRUSTED_TOKEN_TTL_MS = 30L * 24L * 60L * 60L * 1000L
-        const val SYNC_CLOCK_SKEW_MS = 10L * 60L * 1000L
-        const val SYNC_NONCE_TTL_MS = 15L * 60L * 1000L
-        const val CROSS_SCREEN_TTL_MS = 5L * 60L * 1000L
-        const val CROSS_SCREEN_MAX_CHARS = 4096
-        const val TRUSTED_PREF_NAME = "bulusky_tv_trusted_devices"
-        const val TRUSTED_PREF_KEY = "trusted_devices_json"
-        const val TRUSTED_PREF_BACKUP_KEY = "trusted_devices_json_backup"
+    companion object {
+        private const val MAX_BODY_BYTES = 4 * 1024 * 1024
+        private const val MAX_LINE_BYTES = 16 * 1024
+        private const val MAX_TRUSTED_DEVICES = 32
+        private const val SYNC_TOKEN_TTL_MS = 30L * 60L * 1000L
+        private const val TRUSTED_TOKEN_TTL_MS = 30L * 24L * 60L * 60L * 1000L
+        private const val SYNC_CLOCK_SKEW_MS = 10L * 60L * 1000L
+        private const val SYNC_NONCE_TTL_MS = 15L * 60L * 1000L
+        private const val CROSS_SCREEN_TTL_MS = 5L * 60L * 1000L
+        private const val CROSS_SCREEN_MAX_CHARS = 4096
+        private const val TRUSTED_PREF_NAME = "bulusky_tv_trusted_devices"
+        private const val TRUSTED_PREF_KEY = "trusted_devices_json"
+        private const val TRUSTED_PREF_BACKUP_KEY = "trusted_devices_json_backup"
+        // 首选端口起连续候选个数（8899..8919），其后系统随机端口兜底。
+        private const val PORT_CANDIDATE_COUNT = 21
+        // 自检失败时最多换几个候选再报错（绑定失败不计入，瞬时完成）。
+        private const val MAX_HEALTH_CHECK_CANDIDATES = 3
+
+        private val sharedLock = Any()
+        @Volatile
+        private var sharedInstance: QrSubscriptionServer? = null
+        // owner 按身份计数（Activity 实例）：新旧 Activity 叠加时旧实例
+        // 销毁不误杀新实例正在用的服务；最后一个 owner 释放才真停。
+        private val sharedOwners: MutableSet<Any> =
+            Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+
+        /**
+         * 获取进程内单例并登记 owner：首次创建，之后复用同一实例并把
+         * 回调重绑到最新 owner（socket/token/会话/可信设备状态保留）。
+         * 与 [release] 成对调用（Activity 字段初始化 acquire、onDestroy
+         * release）。获取本身不启动监听，启动仍走 [start]（幂等）。
+         */
+        fun acquire(
+            owner: Any,
+            onSyncPayload: (String) -> Boolean = { false },
+            onSyncConfirmationRequest: ((SyncConfirmationRequest) -> Boolean)? = null,
+            onSubscriptionReceived: (name: String, url: String, replaceAll: Boolean) -> Unit
+        ): QrSubscriptionServer {
+            synchronized(sharedLock) {
+                val existing = sharedInstance
+                val server = if (existing != null) {
+                    existing.rebindCallbacks(
+                        onSyncPayload, onSyncConfirmationRequest, onSubscriptionReceived
+                    )
+                    existing
+                } else {
+                    QrSubscriptionServer(
+                        onSyncPayload = onSyncPayload,
+                        onSyncConfirmationRequest = onSyncConfirmationRequest,
+                        onSubscriptionReceived = onSubscriptionReceived
+                    ).also { sharedInstance = it }
+                }
+                sharedOwners.add(owner)
+                return server
+            }
+        }
+
+        /**
+         * 释放一个 owner：仍有其它 owner 时服务继续运行、就绪回调不动
+         * （新 owner 已在 onCreate 重绑）；最后一个 owner 释放时清回调并
+         * 真停（释放 socket/线程池）。实例本身保留复用，下次 start 按
+         * 重启语义轮换 token/pairing，旧二维码失效。
+         */
+        fun release(owner: Any) {
+            synchronized(sharedLock) {
+                sharedOwners.remove(owner)
+                if (sharedOwners.isEmpty()) {
+                    val server = sharedInstance
+                    if (server != null) {
+                        server.onReadyStateChanged = null
+                        server.stop()
+                    }
+                }
+            }
+        }
     }
 }

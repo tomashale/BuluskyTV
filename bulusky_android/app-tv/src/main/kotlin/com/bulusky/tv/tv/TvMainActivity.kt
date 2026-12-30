@@ -69,6 +69,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import dev.chrisbanes.haze.HazeState
@@ -94,6 +95,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -189,7 +191,7 @@ internal fun Modifier.tvGlassSurface(
             style = HazeStyle(
                 backgroundColor = Color(0xFF101828),
                 tints = listOf(
-                    HazeTint(Color.White.copy(alpha = 0.03f + s / 100f * 0.09f))
+                    HazeTint(Color.White.copy(alpha = 0.02f + s / 100f * 0.05f))
                 ),
                 blurRadius = (6 + s * 0.32f).dp,
                 noiseFactor = 0f
@@ -391,7 +393,10 @@ class TvMainActivity : ComponentActivity() {
         }, "BuluskyWebImportCancel").start()
     }
 
-    private val qrSubscriptionServer = QrSubscriptionServer(
+    // 进程内单例：Activity 重建/叠加共用同一扫码服务，不再多实例抢端口；
+    // onDestroy 走 release(owner) 计数释放。回调随最新 Activity 重绑。
+    private val qrSubscriptionServer = QrSubscriptionServer.acquire(
+        owner = this,
         onSubscriptionReceived = { name, url, replaceAll ->
             mainHandler.post {
                 // 不落盘明文 latest_url：回调已注册直接应用，未注册先内存排队。
@@ -410,8 +415,14 @@ class TvMainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         StartupOptimizer.markAppStart()
-        installSplashScreen()
+        // 系统启动窗保留到首帧真正上屏，避免重主屏组合期间露出无 Logo 蓝底；
+        // 首帧即应用内星空启动页（Activity 根层），两者同深色底衔接。
+        var firstFrameDrawn = false
+        installSplashScreen().setKeepOnScreenCondition { !firstFrameDrawn }
+        window.decorView.post { firstFrameDrawn = true }
         super.onCreate(savedInstanceState)
+        // DeviceId 持久化：启动绑定一次（媒体服务器登录/扫描共用）。
+        TvMediaServerClient.bindContext(applicationContext)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
         androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
@@ -470,6 +481,26 @@ class TvMainActivity : ComponentActivity() {
                             LocalCrossScreenInputProvider provides crossScreenInputProvider
                         ) {
                         Box(modifier = Modifier.fillMaxSize()) {
+                        // 首帧只组合星空启动页（轻量），下一帧再组合重主屏，
+                        // 启动页不透明盖在最上层：冷启动不见无 Logo 蓝屏。
+                        var splashIntroVisible by remember {
+                            mutableStateOf(true)
+                        }
+                        var contentStarted by remember {
+                            mutableStateOf(false)
+                        }
+                        LaunchedEffect(Unit) {
+                            delay(60L)
+                            contentStarted = true
+                        }
+                        val splashLogoStyle = remember {
+                            getSharedPreferences(
+                                "bulusky_tv_state",
+                                android.content.Context.MODE_PRIVATE
+                            ).getString("pref_logo_style", "galaxy")
+                                ?: "galaxy"
+                        }
+                        if (contentStarted) {
                         TvLiveExperienceScreen(
                             qrAccessUrl = qrServerUrlState,
                             qrServerReady = qrServerReadyState,
@@ -509,6 +540,10 @@ class TvMainActivity : ComponentActivity() {
                             registerFullscreenCheck = { checker ->
                                 isFullscreenLiveMode = checker
                             },
+                            showSplashIntro = splashIntroVisible,
+                            onSplashFinished = {
+                                splashIntroVisible = false
+                            },
                             onRestartQrServer = { onResult ->
                                 Thread({
                                     qrSubscriptionServer.stop()
@@ -530,11 +565,18 @@ class TvMainActivity : ComponentActivity() {
                                 }, "BuluskyQrRestart").start()
                             }
                         )
+                        }
                         pendingSyncConfirmation?.let { pending ->
                             TvSyncConfirmationDialog(
                                 request = pending.request,
                                 onApprove = { resolveSyncConfirmation(true) },
                                 onReject = { resolveSyncConfirmation(false) }
+                            )
+                        }
+                        if (splashIntroVisible) {
+                            TvSplashIntroOverlay(
+                                logoStyle = splashLogoStyle,
+                                onFinished = { splashIntroVisible = false }
                             )
                         }
                         }
@@ -546,9 +588,10 @@ class TvMainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        qrSubscriptionServer.onReadyStateChanged = null
+        // 单例按 owner 计数释放：还有新 Activity 持有时不停止、不清回调，
+        // 避免旧实例销毁误杀新实例的扫码服务；最后一个 owner 才真停。
+        QrSubscriptionServer.release(this)
         mainHandler.removeCallbacksAndMessages(null)
-        qrSubscriptionServer.stop()
         super.onDestroy()
     }
 
@@ -741,7 +784,11 @@ private fun TvLiveExperienceScreen(
     registerBackHandler: (() -> Boolean) -> Unit,
     registerSyncHandler: (((String) -> Boolean)?) -> Unit = {},
     registerFullscreenCheck: (() -> Boolean) -> Unit,
-    onRestartQrServer: ((String) -> Unit) -> Unit
+    onRestartQrServer: ((String) -> Unit) -> Unit,
+    // 启动层状态由 Activity 根层持有（首帧先上启动页、再组合重主屏），
+    // 本屏只消费门控（焦点/返回），不再自带覆盖层。
+    showSplashIntro: Boolean = true,
+    onSplashFinished: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val uiHandler = remember { Handler(Looper.getMainLooper()) }
@@ -768,7 +815,6 @@ private fun TvLiveExperienceScreen(
     var currentChannelIndex by remember { mutableIntStateOf(0) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
     var activeStreamUrl by remember { mutableStateOf<String?>(null) }
-    var showSplashIntro by remember { mutableStateOf(true) }
     var securityRevealTick by remember { mutableIntStateOf(0) }
     var securitySessionUnlocked by remember { mutableStateOf(false) }
     var digitBuffer by remember { mutableStateOf("") }
@@ -792,14 +838,18 @@ private fun TvLiveExperienceScreen(
         if (enc.isEmpty()) return false
         val prev = prefs.getString(key + "_enc", null)
         val editor = prefs.edit()
-        // 主密文已损坏时不得覆盖仍可用的备份。
-        if (!prev.isNullOrBlank() && prev != enc &&
-            TvCrypto.decrypt(prev).isNotBlank()
-        ) {
-            editor.putString(key + "_backup_enc", prev)
+        // 主密文已损坏时不得覆盖仍可用的备份；损坏原文转存 corrupt 键保留，
+        // 不让恢复保存把原始数据彻底抹掉。
+        if (!prev.isNullOrBlank() && prev != enc) {
+            if (TvCrypto.decrypt(prev).isNotBlank()) {
+                editor.putString(key + "_backup_enc", prev)
+            } else if (prefs.getString(key + "_corrupt_enc", null).isNullOrBlank()) {
+                editor.putString(key + "_corrupt_enc", prev)
+            }
         }
-        editor.putString(key + "_enc", enc).remove(key).apply()
-        return true
+        // commit 同步落盘：电视断电/进程被杀时 apply 异步写会丢最后一次保存。
+        if (!editor.putString(key + "_enc", enc).remove(key).commit()) return false
+        return TvCrypto.decrypt(prefs.getString(key + "_enc", null) ?: "") == plain
     }
     fun getEncryptedPref(key: String): String? {
         val enc = prefs.getString(key + "_enc", null)
@@ -1020,6 +1070,12 @@ private fun TvLiveExperienceScreen(
     var routeSpeedTick by remember { mutableIntStateOf(0) }
     var routeProbeJob by remember { mutableStateOf<Job?>(null) }
     var subscriptionsLoadFailed by remember { mutableStateOf(false) }
+    // 每源最近一次拉取/解析失败分类（设置页订阅行与直播空状态真展示，
+    // 旧逻辑只写 statusNotice，而它只在直播浮层渲染，设置页添加失败无感知）。
+    val subscriptionLastErrors = remember { mutableStateMapOf<String, String>() }
+    // 磁盘订阅是否已载入内存：未载入前任何保存都禁止（扫码同步回调可能
+    // 先于初始加载触发，只含同步源的内存表会覆盖磁盘已有订阅）。
+    var subscriptionsLoadedFromDisk by remember { mutableStateOf(false) }
     var historyLoadFailed by remember { mutableStateOf(false) }
     var filmFavoritesLoadFailed by remember { mutableStateOf(false) }
     var channelOverridesLoadFailed by remember { mutableStateOf(false) }
@@ -1028,6 +1084,7 @@ private fun TvLiveExperienceScreen(
     var tabPausedPlayback by remember { mutableStateOf(false) }
     var playNextEpisodeRef by remember { mutableStateOf<(() -> Boolean)?>(null) }
     var libraryDetailItem by remember { mutableStateOf<TvMediaItem?>(null) }
+    var diagnosticMount by remember { mutableStateOf<TvMount?>(null) }
     var libraryEpisodeItem by remember { mutableStateOf<TvMediaItem?>(null) }
     // 直接点播（影视库/搜索/收藏/历史）守卫：直播自动起播不得覆盖正在播的影片。
     var directPlaybackUrl by remember { mutableStateOf<String?>(null) }
@@ -1334,9 +1391,28 @@ private fun TvLiveExperienceScreen(
         }
     }
 
-    fun persistSubscriptions() {
-        // 加载失败且内存为空时绝不覆盖磁盘订阅（升级保配置门禁）。
+    /**
+     * 订阅持久化门禁：
+     * - 初始加载完成前禁止保存（内存空表覆盖磁盘是「订阅疑似丢失」主因之一）；
+     * - 加载失败且内存为空禁止覆盖；加载失败后新增恢复时，损坏原文先转存
+     *   corrupt 键，备份不被坏数据覆盖；
+     * - 空列表写回需显式 allowEmpty（用户删光），否则磁盘非空时拦截；
+     * - 保存前备份上一版可解密密文，commit 同步落盘并回读校验。
+     */
+    fun persistSubscriptions(allowEmpty: Boolean = false) {
+        if (!subscriptionsLoadedFromDisk) return
         if (subscriptionsLoadFailed && subscriptions.isEmpty()) return
+        val prevEnc = prefs.getString("subscriptions_json_enc", null)
+        val prevPlain = prevEnc?.takeIf { it.isNotBlank() }
+            ?.let { TvCrypto.decrypt(it) }?.takeIf { it.isNotBlank() }
+        if (subscriptions.isEmpty() && !allowEmpty && prevPlain != null) {
+            val prevCount = runCatching { JSONArray(prevPlain).length() }
+                .getOrDefault(0)
+            if (prevCount > 0) {
+                statusNotice = "已阻止以空列表覆盖已有 $prevCount 个订阅源"
+                return
+            }
+        }
         val arr = JSONArray()
         subscriptions.forEach { sub ->
             arr.put(
@@ -1352,21 +1428,30 @@ private fun TvLiveExperienceScreen(
                     .put("lastUpdateTs", sub.lastUpdateTs)
             )
         }
-        // 订阅 URL 加密落盘（含备份）；加密失败保留旧密文不写明文并提示。
-        val prevEnc = prefs.getString("subscriptions_json_enc", null)
         val enc = TvCrypto.encrypt(arr.toString())
         if (enc.isEmpty()) {
             statusNotice = "订阅保存失败：加密不可用，已保留原有订阅"
             return
         }
         val editor = prefs.edit()
-        if (!prevEnc.isNullOrBlank() && TvCrypto.decrypt(prevEnc).isNotBlank()) {
-            editor.putString("subscriptions_json_backup_enc", prevEnc)
+        if (!prevEnc.isNullOrBlank() && prevEnc != enc) {
+            if (prevPlain != null) {
+                editor.putString("subscriptions_json_backup_enc", prevEnc)
+            } else if (
+                prefs.getString("subscriptions_json_corrupt_enc", null).isNullOrBlank()
+            ) {
+                editor.putString("subscriptions_json_corrupt_enc", prevEnc)
+            }
         }
-        editor.putString("subscriptions_json_enc", enc)
+        val committed = editor.putString("subscriptions_json_enc", enc)
             .remove("subscriptions_json")
             .remove("subscriptions_json_backup")
-            .apply()
+            .commit()
+        val readBack = prefs.getString("subscriptions_json_enc", null)
+            ?.let { TvCrypto.decrypt(it) }
+        if (!committed || readBack != arr.toString()) {
+            statusNotice = "订阅保存失败：写入未确认，已保留原有订阅备份"
+        }
     }
 
     fun persistFavorites() {
@@ -1441,10 +1526,7 @@ private fun TvLiveExperienceScreen(
         item: TvMediaItem, episodeTitle: String?, url: String, resumeMs: Long
     ) {
         // 受保护影片不进历史（与直播隔离同一口径，锁定时历史页也不暴露）。
-        if (TvPinLockManager.isTitleProtected(
-                context, item.title, item.category, item.genre, item.subText
-            )
-        ) return
+        if (tvIsProtectedItem(context, item)) return
         upsertHistory(
             TvHistoryEntry(
                 title = if (episodeTitle.isNullOrBlank()) item.title
@@ -1667,7 +1749,9 @@ private fun TvLiveExperienceScreen(
             epgUrl = sub.epgUrl,
             autoUpdate = sub.autoUpdate,
             intervalHours = sub.intervalHours,
-            lastUpdateText = formatUpdateTs(sub.lastUpdateTs)
+            lastUpdateText = subscriptionLastErrors[sub.id]
+                ?.let { "更新失败：$it" }
+                ?: formatUpdateTs(sub.lastUpdateTs)
         )
     }
 
@@ -1690,16 +1774,10 @@ private fun TvLiveExperienceScreen(
                 name = mount.displayName(),
                 typeKey = mountTypeKey(mount.type),
                 typeLabel = mount.type.label,
-                statusText = when {
-                    !mount.enabled -> "已停用"
-                    mount.lastScanStatus.isNotBlank() ->
-                        sanitizeNotice(mount.lastScanStatus)
-                    else -> "已连接"
-                },
-                lastScanText = if (mount.lastScanMs > 0L) {
-                    "上次扫描 " + formatUpdateTs(mount.lastScanMs)
-                } else "尚未扫描",
-                enabled = mount.enabled
+                statusText = sanitizeNotice(tvMountStatusText(mount)),
+                lastScanText = tvMountLastScanText(mount),
+                enabled = mount.enabled,
+                maskedAddress = tvMaskedMountAddress(mount)
             )
         }
     }
@@ -2186,7 +2264,12 @@ private fun TvLiveExperienceScreen(
         else -> defaultResolution
     }
 
-    fun playStreamDirect(url: String, channelName: String, groupName: String = "直播", tvgId: String = "", headers: Map<String, String> = emptyMap()) {
+    fun playStreamDirect(
+        url: String, channelName: String, groupName: String = "直播",
+        tvgId: String = "", headers: Map<String, String> = emptyMap(),
+        verifyCert: Boolean = true,
+        digestUsername: String = "", digestPassword: String = ""
+    ) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         activeStreamUrl = clean
@@ -2201,7 +2284,10 @@ private fun TvLiveExperienceScreen(
                     streamUrl = clean,
                     tvgId = tvgId.ifBlank { null },
                     httpHeaders = headers
-                )
+                ),
+                verifyCert = verifyCert,
+                digestUsername = digestUsername,
+                digestPassword = digestPassword
             )
             statusNotice = "正在播放：$channelName"
         }.onFailure { err ->
@@ -2216,7 +2302,9 @@ private fun TvLiveExperienceScreen(
      * 登录+分页拉取，SMB 只做协议探测并如实报状态（文件读取未接通）。
      */
     fun scanMountsMain(onlyMountId: String? = null, notify: Boolean = false) {
-        if (libraryScanning) {
+        // 全局单扫描锁：与影视库扫描互斥，防并发快照互相覆盖。
+        val gateToken = TvMountScanGate.tryAcquire()
+        if (gateToken == null) {
             if (notify) statusNotice = "正在扫描挂载，请稍候"
             return
         }
@@ -2225,6 +2313,15 @@ private fun TvLiveExperienceScreen(
             it.enabled && (onlyMountId == null || it.id == onlyMountId)
         }
         if (targets.isEmpty()) {
+            TvMountScanGate.release(gateToken)
+            if (onlyMountId == null) {
+                // 全部停用/删除即撤墙。
+                val enabledIds = mounts.filter { it.enabled }
+                    .map { it.id }.toSet()
+                libraryItemsCache = libraryItemsCache.filter {
+                    tvMountIdOf(it) in enabledIds
+                }
+            }
             if (notify) {
                 statusNotice = if (onlyMountId != null) {
                     "该挂载已停用，请先启用再重新扫描"
@@ -2233,19 +2330,26 @@ private fun TvLiveExperienceScreen(
             return
         }
         libraryScanning = true
-        var scanJobMain: Job? = null
-        scanJobMain = mainScope.launch {
-            var currentMounts = mounts
-            val collectedByMount = mutableMapOf<String, List<TvMediaItem>>()
+        mainScope.launch {
+            // 以旧缓存播种：FAILED 保留旧墙，SUCCESS 整表替换，
+            // PARTIAL 上墙标注不完整且不覆盖旧全量缓存。
+            val collectedByMount = targets.associate { target ->
+                target.id to libraryItemsCache.filter {
+                    it.id.startsWith("mount:${target.id}:")
+                }
+            }.toMutableMap()
+            val oldWall = collectedByMount.mapValues { it.value.toList() }
+            var anyFailedOrPartial = false
             var lastPublishMs = 0L
             fun publishCollected(force: Boolean = true) {
-                // 几万部批次节流：增量发布最多每 500ms 一次全量 flatten+distinct。
+                if (!TvMountScanGate.isCurrent(gateToken)) return
                 val now = System.currentTimeMillis()
                 if (!force && now - lastPublishMs < 500L) return
                 lastPublishMs = now
                 val collected = collectedByMount.values.flatten()
                     .distinctBy { it.id }
                 libraryItemsCache = if (onlyMountId == null) {
+                    // 全量：停用/已删挂载条目撤墙，只留本次启用挂载。
                     collected
                 } else {
                     libraryItemsCache.filter {
@@ -2253,27 +2357,24 @@ private fun TvLiveExperienceScreen(
                     } + collected
                 }
             }
+            // recordScan 只合并 lastScan 到最新落盘列表，防旧快照覆盖。
             fun recordMountScan(mount: TvMount, ok: Boolean, message: String) {
-                val clean = sanitizeNotice(message)
-                currentMounts = currentMounts.map {
-                    if (it.id == mount.id) {
-                        it.copy(
-                            lastScanMs = System.currentTimeMillis(),
-                            lastScanStatus = clean
-                        )
-                    } else it
-                }
-                if (!TvMountStore.save(context, currentMounts)) {
+                val merged = tvRecordMountScan(
+                    context, mount.id, message, mount
+                )
+                if (merged == null) {
                     statusNotice = TvMountStore.lastSaveError
                         ?: "挂载记录保存失败，旧记录已保留"
                 }
                 refreshMountEntries()
                 if (notify) {
-                    statusNotice = "${mount.displayName()}：$clean"
+                    statusNotice = "${mount.displayName()}：" +
+                        tvSanitizeStatus(mount, message)
                 }
             }
             try {
                 for (mount in targets) {
+                    if (!TvMountScanGate.isCurrent(gateToken)) break
                     when (mount.type) {
                         TvMountType.WEBDAV -> {
                             val batchItems = mutableListOf<TvMediaItem>()
@@ -2282,16 +2383,18 @@ private fun TvLiveExperienceScreen(
                                 maxDepth = 10,
                                 concurrency = 6,
                                 maxDirs = 100_000,
-                                cache = webDavDirCache
+                                cache = webDavDirCache,
+                                context = context
                             ) { batch, progress ->
-                                // 批次回调在 IO 线程：只累积，节流发布时才拷贝快照。
                                 synchronized(batchItems) {
                                     batchItems.addAll(
                                         batch.map {
                                             it.copy(
                                                 id = "mount:${mount.id}:${it.id}",
                                                 sourceName = it.sourceName
-                                                    .ifBlank { mount.displayName() },
+                                                    .ifBlank {
+                                                        mount.displayName()
+                                                    },
                                                 sourceType = it.sourceType
                                                     .ifBlank { mount.type.label }
                                             )
@@ -2299,14 +2402,17 @@ private fun TvLiveExperienceScreen(
                                     )
                                 }
                                 uiHandler.post {
-                                    if (scanJobMain?.isActive != true) return@post
+                                    if (!TvMountScanGate
+                                            .isCurrent(gateToken)
+                                    ) return@post
                                     collectedByMount[mount.id] =
                                         synchronized(batchItems) {
                                             batchItems.toList()
                                         }
                                     publishCollected(force = false)
                                     if (notify) {
-                                        statusNotice = "${mount.displayName()}：正在扫描，" +
+                                        statusNotice =
+                                            "${mount.displayName()}：正在扫描，" +
                                             "已发现 ${progress.foundVideos} 部" +
                                             "（已扫 ${progress.scannedDirs} 个目录）"
                                     }
@@ -2321,32 +2427,67 @@ private fun TvLiveExperienceScreen(
                                         .ifBlank { mount.type.label }
                                 )
                             }
-                            if (mapped.isNotEmpty() ||
-                                !result.diagnostic.isError
-                            ) {
-                                collectedByMount[mount.id] = mapped
-                                publishCollected()
+                            when (result.status) {
+                                TvWebDavScanStatus.FAILED -> {
+                                    anyFailedOrPartial = true
+                                    collectedByMount[mount.id] =
+                                        oldWall[mount.id].orEmpty()
+                                    publishCollected()
+                                }
+                                TvWebDavScanStatus.PARTIAL -> {
+                                    anyFailedOrPartial = true
+                                    collectedByMount[mount.id] = mapped
+                                    publishCollected()
+                                }
+                                TvWebDavScanStatus.SUCCESS -> {
+                                    collectedByMount[mount.id] = mapped
+                                    publishCollected()
+                                }
                             }
-                            // 探测到的真实根路径自动填回并随 recordMountScan 保存。
                             var effectiveMount = mount
                             if (result.resolvedPath.isNotBlank() &&
                                 result.resolvedPath.trimEnd('/') !=
                                 mount.path.trimEnd('/')
                             ) {
+                                val resolved = mount.toWebDavConfig()
+                                    .withResolvedPath(result.resolvedPath)
                                 effectiveMount = mount.copy(
-                                    path = result.resolvedPath.trimEnd('/')
-                                        .ifEmpty { "/" }
+                                    serverUrl = resolved.serverUrl,
+                                    path = resolved.path,
+                                    username = mount.username
+                                        .ifBlank { resolved.username },
+                                    password = mount.password
+                                        .ifEmpty { resolved.password }
                                 )
-                                currentMounts = currentMounts.map {
-                                    if (it.id == mount.id) effectiveMount else it
+                                val latest = TvMountStore.load(context)
+                                val next = latest.map {
+                                    if (it.id == mount.id) {
+                                        it.copy(
+                                            serverUrl =
+                                                effectiveMount.serverUrl,
+                                            path = effectiveMount.path,
+                                            username =
+                                                effectiveMount.username,
+                                            password =
+                                                effectiveMount.password
+                                        )
+                                    } else it
                                 }
+                                TvMountStore.save(context, next)
                             }
-                            val diagnostic = result.diagnostic
                             recordMountScan(
                                 effectiveMount,
-                                !diagnostic.isError || mapped.isNotEmpty(),
-                                if (diagnostic.isError) diagnostic.message
-                                else "已扫描 ${mapped.size} 部"
+                                result.status != TvWebDavScanStatus.FAILED,
+                                when (result.status) {
+                                    TvWebDavScanStatus.FAILED ->
+                                        result.diagnostic.message.ifBlank {
+                                            "扫描失败，已保留上次结果"
+                                        }
+                                    TvWebDavScanStatus.PARTIAL ->
+                                        "已扫描 ${mapped.size} 部（结果不完整）"
+                                    TvWebDavScanStatus.SUCCESS ->
+                                        "已扫描 ${mapped.size} 部"
+                                }
                             )
                         }
                         TvMountType.EMBY, TvMountType.JELLYFIN,
@@ -2355,56 +2496,113 @@ private fun TvLiveExperienceScreen(
                             var active = mount
                             if (active.token.isBlank() || active.userId.isBlank()) {
                                 val (loggedIn, loginMsg) =
-                                    TvMediaServerClient.login(active)
+                                    TvMediaServerClient.login(active, context)
                                 if (loggedIn == null) {
-                                    collectedByMount[mount.id] = emptyList()
+                                    // 登录失败保留旧墙，不清墙、不报成功。
+                                    anyFailedOrPartial = true
                                     publishCollected()
                                     recordMountScan(mount, false, loginMsg)
                                     continue
                                 }
                                 active = loggedIn
-                                currentMounts = currentMounts.map {
-                                    if (it.id == active.id) active else it
-                                }
-                                TvMountStore.save(context, currentMounts)
+                                tvPersistUpdatedMount(context, active)
                             }
-                            val (fetched, err) =
-                                TvMediaServerClient.fetchLibraryIncremental(active) { batch ->
+                            val result =
+                                TvMediaServerClient.fetchLibraryStructured(
+                                    active,
+                                    context = context,
+                                    onMountUpdated = { updated ->
+                                        tvPersistUpdatedMount(
+                                            context, updated
+                                        )
+                                    }
+                                ) { batch ->
                                     uiHandler.post {
+                                        if (!TvMountScanGate
+                                                .isCurrent(gateToken)
+                                        ) return@post
                                         collectedByMount[mount.id] = batch
                                         publishCollected(force = false)
                                         if (notify) {
                                             statusNotice =
                                                 "${mount.displayName()}：正在扫描，" +
-                                                    "已显示 ${batch.size} 部"
+                                                "已显示 ${batch.size} 部"
                                         }
                                     }
                                 }
-                            collectedByMount[mount.id] = fetched
-                            publishCollected()
+                            result.updatedMount?.let { updated ->
+                                tvPersistUpdatedMount(context, updated)
+                            }
+                            when (result.status) {
+                                TvLibraryFetchStatus.FAILED -> {
+                                    anyFailedOrPartial = true
+                                    collectedByMount[mount.id] =
+                                        oldWall[mount.id].orEmpty()
+                                    publishCollected()
+                                }
+                                TvLibraryFetchStatus.PARTIAL -> {
+                                    anyFailedOrPartial = true
+                                    collectedByMount[mount.id] = result.items
+                                    publishCollected()
+                                }
+                                TvLibraryFetchStatus.SUCCESS -> {
+                                    collectedByMount[mount.id] = result.items
+                                    publishCollected()
+                                }
+                            }
                             recordMountScan(
-                                mount, err == null || fetched.isNotEmpty(),
-                                err ?: "已扫描 ${fetched.size} 部"
+                                mount,
+                                result.status != TvLibraryFetchStatus.FAILED,
+                                when (result.status) {
+                                    TvLibraryFetchStatus.FAILED ->
+                                        result.message
+                                            ?: "扫描失败，已保留上次结果"
+                                    TvLibraryFetchStatus.PARTIAL ->
+                                        "已扫描 ${result.items.size} 部（结果不完整）"
+                                    TvLibraryFetchStatus.SUCCESS ->
+                                        "已扫描 ${result.items.size} 部"
+                                }
                             )
                         }
                         TvMountType.LOCAL -> {
+                            val hasGrant = runCatching {
+                                context.contentResolver
+                                    .persistedUriPermissions.any {
+                                        it.uri.toString() == mount.serverUrl &&
+                                            it.isReadPermission
+                                    }
+                            }.getOrDefault(false)
+                            if (!hasGrant) {
+                                anyFailedOrPartial = true
+                                publishCollected()
+                                recordMountScan(
+                                    mount, false,
+                                    "本地目录授权已失效，请在挂载管理中" +
+                                        "重新选择目录授权"
+                                )
+                                continue
+                            }
                             var localTruncated = false
                             val scanned = scanLocalTree(
                                 context, mount,
                                 onTruncated = { localTruncated = true }
                             ) { batch ->
                                 uiHandler.post {
+                                    if (!TvMountScanGate
+                                            .isCurrent(gateToken)
+                                    ) return@post
                                     collectedByMount[mount.id] = batch
                                     publishCollected(force = false)
                                 }
                             }
+                            if (localTruncated) anyFailedOrPartial = true
                             collectedByMount[mount.id] = scanned
                             publishCollected()
                             recordMountScan(
-                                mount, scanned.isNotEmpty(),
+                                mount, true,
                                 when {
                                     scanned.isEmpty() ->
-                                        "未发现视频或目录授权已失效（路径问题）"
+                                        "已扫描 0 部（目录中未发现视频）"
                                     localTruncated ->
                                         "已扫描 ${scanned.size} 部" +
                                             "（目录数已达安全上限，结果可能不完整）"
@@ -2413,23 +2611,32 @@ private fun TvLiveExperienceScreen(
                             )
                         }
                         TvMountType.SMB -> {
-                            val (reachable, detail) = TvSmbProbe.probe(mount)
-                            collectedByMount[mount.id] = emptyList()
+                            val diagnostic =
+                                TvSmbProbe.probeDiagnostic(mount)
+                            // SMB 未接通：保留旧墙，只报探测，不写缓存。
+                            anyFailedOrPartial = true
                             publishCollected()
-                            // SMB 文件读取未接通：只报探测结果，不假装已扫描。
-                            recordMountScan(mount, false, detail)
-                            if (reachable && notify) {
-                                statusNotice = "${mount.displayName()}：$detail"
-                            }
+                            recordMountScan(
+                                mount, false,
+                                "未接通：仅协议探测；${diagnostic.message}"
+                            )
                         }
                     }
                 }
-                TvLibraryCache.save(context, currentMounts, libraryItemsCache)
+                if (!anyFailedOrPartial &&
+                    TvMountScanGate.isCurrent(gateToken)
+                ) {
+                    TvLibraryCache.save(
+                        context, TvMountStore.load(context),
+                        libraryItemsCache
+                    )
+                }
             } catch (e: kotlin.coroutines.cancellation.CancellationException) {
                 if (notify) statusNotice = "扫描已取消，已保留已扫结果"
                 throw e
             } finally {
                 libraryScanning = false
+                TvMountScanGate.release(gateToken)
                 refreshMountEntries()
             }
         }
@@ -2453,8 +2660,12 @@ private fun TvLiveExperienceScreen(
             return
         }
         if (target.enabled) {
+            // 停用即撤墙（主屏）+ 清缓存条目。
             libraryItemsCache = libraryItemsCache.filter {
                 !it.id.startsWith("mount:$mountId:")
+            }
+            mainScope.launch {
+                TvLibraryCache.save(context, next, libraryItemsCache)
             }
         }
         refreshMountEntries()
@@ -2474,12 +2685,26 @@ private fun TvLiveExperienceScreen(
             statusNotice = TvMountStore.lastSaveError ?: "挂载删除失败，旧记录已保留"
             return
         }
-        // 影片撤下影视库，观看历史/收藏保留（不随挂载删除清除）。
+        // 影片撤下影视库，观看历史/收藏保留（收藏标记来源已删除）。
         libraryItemsCache = libraryItemsCache.filter {
             !it.id.startsWith("mount:$mountId:")
         }
+        if (target.type == TvMountType.LOCAL &&
+            next.none { it.serverUrl == target.serverUrl }
+        ) {
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(
+                    android.net.Uri.parse(target.serverUrl),
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        mainScope.launch {
+            TvLibraryCache.save(context, next, libraryItemsCache)
+        }
         refreshMountEntries()
-        statusNotice = "已删除挂载：${target.displayName()}（观看历史保留）"
+        statusNotice =
+            "已删除挂载：${target.displayName()}（收藏将标记来源已删除）"
     }
 
     /**
@@ -2581,11 +2806,19 @@ private fun TvLiveExperienceScreen(
             showOverlayBar = true
             touchChrome()
         }
+        val playMount = tvMountForItem(context, full)
         playStreamDirect(
             playUrl,
             if (episodeTitle.isNullOrBlank()) full.title
                 else "${full.title} · $episodeTitle",
-            "影视库", headers = full.headers
+            "影视库", headers = full.headers,
+            verifyCert = playMount?.verifyCert ?: true,
+            digestUsername = if (playMount?.type == TvMountType.WEBDAV) {
+                playMount.username
+            } else "",
+            digestPassword = if (playMount?.type == TvMountType.WEBDAV) {
+                playMount.password
+            } else ""
         )
     }
 
@@ -2652,11 +2885,23 @@ private fun TvLiveExperienceScreen(
     fun parsePlaylistContent(
         raw: String,
         sourceLabel: String,
-        depth: Int = 0
+        depth: Int = 0,
+        baseUrl: String? = null
     ): Triple<List<TvChannelItem>?, String?, String> {
         val content = raw.trimStart('\uFEFF').trim()
         if (content.isEmpty()) {
             return Triple(null, null, "订阅内容为空，已保留原频道列表")
+        }
+        // 拉到网页（登录/验证/门户页）明确分类，不再笼统报解析 0 频道。
+        val headLower = content.take(512).lowercase()
+        if (headLower.startsWith("<!doctype html") ||
+            headLower.startsWith("<html") ||
+            (headLower.startsWith("<") && headLower.contains("<head"))
+        ) {
+            return Triple(
+                null, null,
+                "订阅地址返回的是网页（可能是登录或验证页），不是频道列表，已保留原频道列表"
+            )
         }
         fun makeItem(
             index: Int, name: String, group: String, url: String,
@@ -2772,10 +3017,14 @@ private fun TvLiveExperienceScreen(
                     headersByUrl[ch.url].orEmpty()
                 )
             }
-            return Triple(items, null, "")
+            return if (items.isEmpty()) {
+                Triple(null, null, "未解析到可用频道，已保留原频道列表")
+            } else {
+                Triple(items, null, "")
+            }
         }
         // M3U / 裸地址列表：core 原子解析（截断/HLS 清单/空结果整次失败）。
-        val outcome = M3uSubscriptionParser.parseAtomic(content, sourceLabel)
+        val outcome = M3uSubscriptionParser.parseAtomic(content, sourceLabel, baseUrl)
         if (!outcome.success) {
             return Triple(null, outcome.report.epgUrl, outcome.error)
         }
@@ -2851,7 +3100,20 @@ private fun TvLiveExperienceScreen(
     fun fetchSourceChannels(
         sub: TvSubscriptionItem
     ): Triple<List<TvChannelItem>?, String?, String> {
-        val normalized = normalizeXtreamUrl(sub.url)
+        var normalized = normalizeXtreamUrl(sub.url.trim())
+        // scheme 大小写不敏感（旧逻辑只认小写 http://，HTTP:// 开头会被
+        // 当成订阅正文解析，整表 0 频道）；无 scheme 的主机/路径写法补 http。
+        val schemeEnd = normalized.indexOf("://")
+        if (schemeEnd > 0) {
+            normalized = normalized.substring(0, schemeEnd).lowercase() +
+                normalized.substring(schemeEnd)
+        } else if (!normalized.contains(" ") && !normalized.contains("\n") &&
+            !normalized.startsWith("{") && !normalized.startsWith("[") &&
+            !normalized.contains("#EXTINF", ignoreCase = true) &&
+            (normalized.contains('.') || normalized.contains(':'))
+        ) {
+            normalized = "http://$normalized"
+        }
         val mirrors = if (useUpdateMirror) {
             listOf("https://ghfast.top/", "https://gh-proxy.com/")
         } else emptyList()
@@ -2867,17 +3129,18 @@ private fun TvLiveExperienceScreen(
             if (!PlaybackUrlSafety.isHttpUrl(normalized)) {
                 return Triple(null, null, "订阅地址不合法，已保留原频道列表")
             }
-            val body = runCatching {
-                GithubMirrorFetcher.fetchTextWithMirrors(
+            val fetched = runCatching {
+                GithubMirrorFetcher.fetchTextDetailed(
                     normalized, mirrorsFor(normalized)
-                ).first
+                )
             }.getOrElse { err ->
                 return Triple(
                     null, null,
                     sanitizeNotice(err.message ?: "订阅拉取失败，已保留原频道列表")
                 )
             }
-            return parsePlaylistContent(body, sub.id)
+            // 相对播放地址按重定向后的最终地址解析。
+            return parsePlaylistContent(fetched.body, sub.id, baseUrl = fetched.finalUrl)
         }
         if (normalized.contains("#EXTINF", ignoreCase = true) ||
             normalized.contains("://") || normalized.trimStart().startsWith("{") ||
@@ -2918,6 +3181,7 @@ private fun TvLiveExperienceScreen(
             var foundEpg: String? = null
             val successIds = mutableSetOf<String>()
             val failures = mutableListOf<String>()
+            val failureBySource = mutableMapOf<String, String>()
             // 原子刷新：单源失败保留该源旧频道，残缺结果不整表替换。
             val oldBySource = oldRaw.groupBy { it.sourceId }
             for (sub in activeSubs) {
@@ -2932,10 +3196,32 @@ private fun TvLiveExperienceScreen(
                 } else {
                     oldBySource[sub.id]?.let { collected.addAll(it) }
                     failures.add("「${sub.name}」$error")
+                    failureBySource[sub.id] = error
                 }
             }
             uiHandler.post {
                 if (generation != reloadGeneration) return@post
+                // 每源失败分类落到订阅行（设置页可见），成功源清除旧错误。
+                failureBySource.forEach { (id, err) ->
+                    subscriptionLastErrors[id] = err
+                }
+                successIds.forEach { subscriptionLastErrors.remove(it) }
+                // 完成时按当前订阅表过滤/合并：刷新期间新增的源频道保留，
+                // 已删/停用/改址源的旧结果不复活（替代旧 reloadGeneration
+                // 递增作废整轮结果——那会让新源频道被静默丢弃）。
+                val capturedUrls = activeSubs.associate { it.id to it.url }
+                val stillValidIds = subscriptions.filter { sub ->
+                    sub.enabled && capturedUrls[sub.id] == sub.url
+                }.map { it.id }.toSet()
+                val extraCurrent = rawChannels.filter { ch ->
+                    ch.sourceId !in stillValidIds &&
+                        subscriptions.any { it.id == ch.sourceId && it.enabled }
+                }
+                val mergedCollected =
+                    collected.filter { it.sourceId in stillValidIds } + extraCurrent
+                collected.clear()
+                collected.addAll(mergedCollected)
+                successIds.retainAll(stillValidIds)
                 if (successIds.isNotEmpty()) saveChannelsSnapshot(collected)
                 if (collected.isEmpty()) {
                     statusNotice = if (failures.isNotEmpty()) {
@@ -3010,23 +3296,26 @@ private fun TvLiveExperienceScreen(
         sourceRefreshGen[sourceId] = reqGen
         sourceAutoAttemptMs[sourceId] = System.currentTimeMillis()
         val reqUrl = sub.url
-        val reqReloadGen = reloadGeneration
         if (notify) statusNotice = "正在更新订阅「${sub.name}」…"
         Thread({
             val (items, parsedEpg, error) = fetchSourceChannels(sub)
             uiHandler.post {
-                // 旧结果不得覆盖：已被更新的刷新/全量重载取代，或源已删/改址。
+                // 旧结果不得覆盖：已被同源更新的刷新取代，或源已删/改址。
+                // 不再因全量重载代次变化整结果静默丢弃（添加新源后其它操作
+                // 触发代次递增会让新源频道永不出现且无任何提示）；合并时
+                // 只替换本源条目，与全量重载完成合并互不覆盖。
                 if (sourceRefreshGen[sourceId] != reqGen ||
-                    reloadGeneration != reqReloadGen ||
                     subscriptions.firstOrNull { it.id == sourceId }?.url != reqUrl
                 ) return@post
                 if (items == null) {
+                    subscriptionLastErrors[sourceId] = error
                     if (notify) {
                         statusNotice = "「${sub.name}」更新失败：$error"
                     }
                     refreshChannelEntries()
                     return@post
                 }
+                subscriptionLastErrors.remove(sourceId)
                 val now = System.currentTimeMillis()
                 val idx = subscriptions.indexOfFirst { it.id == sourceId }
                 if (idx >= 0) {
@@ -3083,9 +3372,11 @@ private fun TvLiveExperienceScreen(
                     reqUrl
                 ) return@post
                 if (items == null) {
+                    subscriptionLastErrors[sourceId] = error
                     statusNotice = "「${sub.name}」频道加载失败：$error"
                     return@post
                 }
+                subscriptionLastErrors.remove(sourceId)
                 managerChannelCache[sourceId] = items
                 val current = subscriptions.firstOrNull { it.id == sourceId }
                 if (current?.enabled == true &&
@@ -3123,6 +3414,9 @@ private fun TvLiveExperienceScreen(
         )
         subscriptions.add(item)
         persistSubscriptions()
+        // 分类筛选残留会让新源频道在直播页被过滤得无影无踪：添加后回全部。
+        selectedCategory = "全部"
+        selectedSubCategory = ""
         prefs.edit().putBoolean("default_sub_seeded_v1", true).apply()
         statusNotice = "已添加订阅「${item.name}」，正在首次更新…"
         refreshSingleSource(item.id)
@@ -3157,7 +3451,6 @@ private fun TvLiveExperienceScreen(
         }
         when {
             !updated.enabled && old.enabled -> {
-                reloadGeneration++
                 publishChannels(rawChannels.filter { it.sourceId != updated.id })
                 saveChannelsSnapshot(rawChannels.toList())
                 statusNotice = "已停用订阅「${updated.name}」"
@@ -3197,7 +3490,6 @@ private fun TvLiveExperienceScreen(
         subscriptions[idx] = cur.copy(enabled = !cur.enabled)
         persistSubscriptions()
         if (cur.enabled) {
-            reloadGeneration++
             publishChannels(rawChannels.filter { it.sourceId != sourceId })
             saveChannelsSnapshot(rawChannels.toList())
             statusNotice = "已停用订阅「${cur.name}」"
@@ -3209,13 +3501,13 @@ private fun TvLiveExperienceScreen(
     fun deleteSourceFromSettings(sourceId: String) {
         val removed = subscriptions.firstOrNull { it.id == sourceId } ?: return
         subscriptions.removeAll { it.id == sourceId }
-        persistSubscriptions()
+        subscriptionLastErrors.remove(sourceId)
+        persistSubscriptions(allowEmpty = true)
         context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
             .edit().remove("latest_url").remove("latest_name")
             .remove("latest_time").apply()
         managerChannelCache.remove(sourceId)
         sourceRefreshGen[sourceId] = (sourceRefreshGen[sourceId] ?: 0) + 1
-        reloadGeneration++
         // 频道撤下，收藏/历史/用户覆盖保留（频道回来自动恢复对齐）。
         // 快照同步更新，重启不复活已删源频道。
         publishChannels(rawChannels.filter { it.sourceId != sourceId })
@@ -3496,6 +3788,35 @@ private fun TvLiveExperienceScreen(
             // TvMountStore.importMountsJson，不再在本处猜类型或明文保存。
             val result = TvMountStore.importMountsJson(context, incomingMounts)
             addedMounts = result.added + result.updated
+            // 导入的本地挂载 SAF 授权不随同步迁移：无持久授权的标需重新选择。
+            val importedLocal = result.mounts.filter {
+                it.type == TvMountType.LOCAL
+            }
+            if (importedLocal.isNotEmpty()) {
+                val grants = runCatching {
+                    context.contentResolver.persistedUriPermissions
+                        .map { it.uri.toString() }.toSet()
+                }.getOrDefault(emptySet())
+                val needReselect = importedLocal
+                    .filter { it.serverUrl !in grants }
+                    .map { it.id }.toSet()
+                if (needReselect.isNotEmpty()) {
+                    val latest = TvMountStore.load(context)
+                    TvMountStore.save(
+                        context,
+                        latest.map {
+                            if (it.id in needReselect) {
+                                it.copy(
+                                    lastScanStatus =
+                                        "导入的本地目录需重新选择目录授权"
+                                )
+                            } else it
+                        }
+                    )
+                    statusNotice =
+                        "导入的本地挂载需重新选择目录授权后才能扫描"
+                }
+            }
             if (addedMounts > 0) {
                 refreshMountEntries()
                 libraryItemsCache = emptyList()
@@ -3733,19 +4054,23 @@ private fun TvLiveExperienceScreen(
             }
         }
         loadHistoryAndFilmFavorites()
-        if (!prefs.getString("subscriptions_json_enc", null).isNullOrBlank() &&
-            getEncryptedPref("subscriptions_json") == null
-        ) subscriptionsLoadFailed = true
-        getEncryptedPref("subscriptions_json")?.let { rawJson ->
+        // 订阅加载：主记录状态分三类——有效（含有效空数组，删光后不复活
+        // 备份）/ 缺失 / 损坏（解密或解析失败才回退备份并置加载失败标志，
+        // 禁止空表覆盖）。解析先入临时表，整表成功才上墙，半截解析不污染。
+        fun parseSubscriptionArray(rawJson: String): List<TvSubscriptionItem>? =
             runCatching {
                 val arr = JSONArray(rawJson)
+                val parsed = mutableListOf<TvSubscriptionItem>()
                 for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    subscriptions.add(
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val url = obj.optString("url", "").trim()
+                    if (url.isBlank()) continue
+                    parsed.add(
                         TvSubscriptionItem(
-                            id = obj.optString("id", UUID.randomUUID().toString().take(8)),
+                            id = obj.optString("id", "")
+                                .ifBlank { UUID.randomUUID().toString().take(8) },
                             name = obj.optString("name", "直播源"),
-                            url = obj.optString("url", ""),
+                            url = url,
                             enabled = obj.optBoolean("enabled", true),
                             isVod = obj.optBoolean("isVod", false),
                             epgUrl = obj.optString("epgUrl", ""),
@@ -3756,42 +4081,70 @@ private fun TvLiveExperienceScreen(
                         )
                     )
                 }
-            }.onFailure { subscriptionsLoadFailed = true }
+                // 原文有条目但全被跳过属损坏，不当有效空表。
+                if (arr.length() > 0 && parsed.isEmpty()) null else parsed
+            }.getOrNull()
+        val mainEncPresent =
+            !prefs.getString("subscriptions_json_enc", null).isNullOrBlank()
+        val mainPlain = getEncryptedPref("subscriptions_json")
+        val mainParsed = mainPlain?.let { parseSubscriptionArray(it) }
+        when {
+            mainParsed != null -> {
+                // 扫码同步可能已先行加入内存：按地址去重合并，磁盘为准补齐。
+                val existingUrls = subscriptions.map { it.url.lowercase() }.toSet()
+                subscriptions.addAll(
+                    mainParsed.filter { it.url.lowercase() !in existingUrls }
+                )
+            }
+            mainEncPresent || mainPlain != null -> {
+                subscriptionsLoadFailed = true
+                val backupPlain = getEncryptedPref("subscriptions_json_backup")
+                val backupParsed = backupPlain?.let { parseSubscriptionArray(it) }
+                if (!backupParsed.isNullOrEmpty()) {
+                    subscriptions.addAll(backupParsed)
+                    statusNotice = "订阅记录损坏，已从备份恢复 ${backupParsed.size} 个订阅源"
+                } else {
+                    statusNotice = "订阅记录读取失败，原始数据已保留未覆盖，请重新添加订阅源"
+                }
+            }
+            else -> {
+                // 主记录缺失：备份存在才恢复（旧版迁移），否则真空状态。
+                val backupPlain = getEncryptedPref("subscriptions_json_backup")
+                val backupParsed = backupPlain?.let { parseSubscriptionArray(it) }
+                if (!backupParsed.isNullOrEmpty()) {
+                    subscriptions.addAll(backupParsed)
+                }
+            }
         }
-        // 旧版明文 latest_url 一次性迁移：未消费的推送先入订阅表（加密），随后删明文键。
+        subscriptionsLoadedFromDisk = true
+        // 同步先行加入的订阅在加载合并后补落盘（加载前保存被门禁拦截）。
+        if (!subscriptionsLoadFailed && subscriptions.isNotEmpty()) {
+            val diskUrls = (mainParsed.orEmpty()).map { it.url.lowercase() }.toSet()
+            if (subscriptions.any { it.url.lowercase() !in diskUrls }) {
+                persistSubscriptions()
+            }
+        }
+        // 旧版明文 latest_url 一次性迁移（幂等）：已消费/已存在才清键；
+        // 未消费先入订阅表并落盘成功后由 addOrPushSubscription 清键，
+        // 加载失败时不迁移（避免覆盖损坏主记录），旧键保留下次重试。
         val qrPrefs = context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
         val latestUrl = qrPrefs.getString("latest_url", null)
         val latestName = qrPrefs.getString("latest_name", "扫码推送源")
         val latestTime = qrPrefs.getLong("latest_time", 0L)
         val consumedTime = prefs.getLong("qr_consumed_time", 0L)
-        qrPrefs.edit().remove("latest_url").remove("latest_name").remove("latest_time").apply()
-        if (!latestUrl.isNullOrBlank() && latestTime > consumedTime && subscriptions.none { it.url == latestUrl }) {
-            prefs.edit().putLong("qr_consumed_time", latestTime).apply()
+        val latestAlreadyKnown = !latestUrl.isNullOrBlank() &&
+            subscriptions.any { it.url == latestUrl }
+        if (!latestUrl.isNullOrBlank() && latestTime > consumedTime &&
+            !latestAlreadyKnown && !subscriptionsLoadFailed
+        ) {
+            prefs.edit().putLong("qr_consumed_time", latestTime).commit()
             addOrPushSubscription(latestName ?: "扫码推送源", latestUrl, false)
         } else {
-            if (subscriptions.isEmpty()) {
-                // 纯播放器不内置内容；解析失败时尝试备份，绝不覆盖原数据
-                val backup = getEncryptedPref("subscriptions_json_backup")
-                if (!backup.isNullOrBlank()) {
-                    runCatching {
-                        val arr = JSONArray(backup)
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            subscriptions.add(TvSubscriptionItem(
-                                id = obj.optString("id", UUID.randomUUID().toString().take(8)),
-                                name = obj.optString("name", "直播源"),
-                                url = obj.optString("url", ""),
-                                enabled = obj.optBoolean("enabled", true),
-                                isVod = obj.optBoolean("isVod", false),
-                                epgUrl = obj.optString("epgUrl", ""),
-                                autoUpdate = obj.optBoolean("autoUpdate", true),
-                                intervalHours = obj.optInt("intervalHours", 6)
-                                    .coerceIn(1, 720),
-                                lastUpdateTs = obj.optLong("lastUpdateTs", 0L)
-                            ))
-                        }
-                    }
-                }
+            if (latestUrl.isNullOrBlank() || latestTime <= consumedTime ||
+                latestAlreadyKnown
+            ) {
+                qrPrefs.edit().remove("latest_url").remove("latest_name")
+                    .remove("latest_time").apply()
             }
             val cachedList = restoreChannelsSnapshot()
             if (cachedList.isNotEmpty() && allChannels.isEmpty()) {
@@ -4552,7 +4905,7 @@ private fun TvLiveExperienceScreen(
             when {
                 // 返回分层一层一按：弹窗>菜单>键盘>子页>收控制层>退出全屏>
                 // 回直播>双击返回退出（末层由 Activity 双击逻辑处理）。
-                latestShowSplashIntro -> { showSplashIntro = false; true }
+                latestShowSplashIntro -> { onSplashFinished(); true }
                 latestActivePinPrompt != null -> { activePinPrompt = null; true }
                 latestAiPanelText != null -> { aiPanelText = null; true }
                 latestShowChannelMenu -> { showChannelMenu = false; true }
@@ -4749,7 +5102,23 @@ private fun TvLiveExperienceScreen(
             maxResolution = "${capability.maxWidth}x${capability.maxHeight}",
             hdrSummary = capability.supportedHdrTypes.joinToString { it.name }.ifEmpty { "SDR" },
             epgCount = epgProgramCount,
-            notice = sanitizeNotice(statusNotice ?: "暂无播放状态"),
+            notice = sanitizeNotice(
+                listOfNotNull(
+                    statusNotice,
+                    TvWebDavScanner.loadLastFailure(context)?.let { (diag, ts) ->
+                        "WebDAV 最近失败：" + diag.message +
+                            if (ts > 0L) {
+                                "（" + java.text.SimpleDateFormat(
+                                    "MM-dd HH:mm", java.util.Locale.getDefault()
+                                ).format(java.util.Date(ts)) + "）"
+                            } else {
+                                ""
+                            }
+                    },
+                    subscriptionLastErrors.values.firstOrNull()
+                        ?.let { "订阅最近失败：$it" }
+                ).joinToString("\n").ifBlank { "暂无播放状态" }
+            ),
             aiBusy = aiBusy,
             aiText = aiPanelText,
             onAiDiagnose = { runAiDiagnostics() },
@@ -5209,6 +5578,14 @@ private fun TvLiveExperienceScreen(
             },
             onDeleteMount = { mountId ->
                 deleteMountFromSettings(mountId)
+            },
+            onMountsChanged = { refreshMountEntries() },
+            onDiagnoseMount = { mountId ->
+                diagnosticMount = TvMountStore.load(context)
+                    .firstOrNull { it.id == mountId }
+                if (diagnosticMount == null) {
+                    statusNotice = "挂载记录不存在，无法诊断"
+                }
             },
             qrServerReady = qrServerReady,
             qrServerError = qrServerError,
@@ -5963,11 +6340,7 @@ private fun TvLiveExperienceScreen(
             libraryItemsCache, securitySessionUnlocked
         ) {
             libraryItemsCache.filter {
-                securitySessionUnlocked ||
-                    !TvPinLockManager.isTitleProtected(
-                        context, it.title, it.category,
-                        it.genre, it.subText
-                    )
+                securitySessionUnlocked || !tvIsProtectedItem(context, it)
             }
         }
         fun splitMeta(raw: String): List<String> = raw
@@ -5979,13 +6352,8 @@ private fun TvLiveExperienceScreen(
             val values = visibleLibrary
                 .flatMap { splitMeta(pick(it)) }
                 .distinct().sorted()
-            val hasUnknown = visibleLibrary.any {
-                splitMeta(pick(it)).isEmpty()
-            }
-            return listOf("全部") + values +
-                if (hasUnknown && values.isNotEmpty()) {
-                    listOf("未知")
-                } else emptyList()
+            // 空 category/genre/region 归「全部」，不生成「未知」筛选维度。
+            return listOf("全部") + values
         }
         fun matchesSearchCategory(
             item: TvMediaItem, cat: String
@@ -6034,15 +6402,9 @@ private fun TvLiveExperienceScreen(
         val filmMatched = visibleLibrary.filter { item ->
             matchesSearchCategory(item, searchCategory) &&
                 (searchGenre == "全部" ||
-                    if (searchGenre == "未知") {
-                        splitMeta(item.genre).isEmpty()
-                    } else splitMeta(item.genre)
-                        .contains(searchGenre)) &&
+                    splitMeta(item.genre).contains(searchGenre)) &&
                 (searchRegion == "全部" ||
-                    if (searchRegion == "未知") {
-                        splitMeta(item.region).isEmpty()
-                    } else splitMeta(item.region)
-                        .contains(searchRegion)) &&
+                    splitMeta(item.region).contains(searchRegion)) &&
                 (searchYear == "全部" ||
                     item.year.contains(searchYear)) &&
                 (query.isEmpty() ||
@@ -6357,6 +6719,7 @@ private fun TvLiveExperienceScreen(
                             .getOrPut(item.id) { FocusRequester() }
                         TvMainPosterCard(
                             item = item,
+                            posterConfig = tvPosterConfigFor(context, item),
                             isFavorite = filmFavorites
                                 .any { it.id == item.id },
                             modifier = Modifier
@@ -6516,11 +6879,7 @@ private fun TvLiveExperienceScreen(
         }
         val visibleFilmFavorites = filmFavorites
             .distinctBy { it.id }.filter {
-                securitySessionUnlocked ||
-                    !TvPinLockManager.isTitleProtected(
-                        context, it.title, it.category,
-                        it.genre, it.subText
-                    )
+                securitySessionUnlocked || !tvIsProtectedItem(context, it)
             }
         Column(
             modifier = Modifier.fillMaxSize()
@@ -6589,6 +6948,10 @@ private fun TvLiveExperienceScreen(
                                 .firstOrNull {
                                     it.id == entry.refId
                                 }?.headers ?: emptyMap(),
+                            posterConfig = libraryItemsCache
+                                .firstOrNull { it.id == entry.refId }
+                                ?.let { tvPosterConfigFor(context, it) }
+                                ?: TvWebDavConfig(),
                             modifier = Modifier.focusRequester(
                                 if (isFirst) favFirstFocus
                                 else filmCardFocusRequesters
@@ -6746,6 +7109,14 @@ private fun TvLiveExperienceScreen(
                         Box(modifier = Modifier.width(92.dp)) {
                             TvMainPosterCard(
                                 item = item,
+                                posterConfig = tvPosterConfigFor(
+                                    context, item
+                                ),
+                                sourceDeleted = tvMountIdOf(item)
+                                    .isNotBlank() &&
+                                    mountEntriesState.none {
+                                        it.id == tvMountIdOf(item)
+                                    },
                                 isFavorite = true,
                                 translucent = true,
                                 modifier = Modifier
@@ -6940,14 +7311,34 @@ private fun TvLiveExperienceScreen(
                         Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        "尚未导入直播频道",
+                        when {
+                            !initialLoadDone -> "正在加载…"
+                            subscriptions.isEmpty() -> "尚未导入直播频道"
+                            allChannels.isNotEmpty() -> "当前分类下暂无频道"
+                            else -> "直播源已添加，但暂无频道"
+                        },
                         color = TvTextPrimary,
                         style = MaterialTheme
                             .typography.headlineMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "用手机扫码同步，或到设置里手动输入订阅源",
+                        when {
+                            !initialLoadDone ->
+                                "正在读取本机订阅与挂载记录"
+                            subscriptions.isEmpty() ->
+                                "用手机扫码同步，或到设置里手动输入订阅源"
+                            allChannels.isNotEmpty() ->
+                                "已加载 ${allChannels.size} 个频道，请切换到「全部」分类查看"
+                            subscriptionLastErrors.isNotEmpty() ->
+                                "更新失败：" +
+                                    subscriptionLastErrors.values.first() +
+                                    "。请到设置里检查订阅源后点立即更新"
+                            subscriptions.none { it.enabled } ->
+                                "订阅源均已停用，请到设置里启用后更新"
+                            else ->
+                                "正在拉取频道，或拉取未完成；请到设置里查看订阅状态并点立即更新"
+                        },
                         color = TvTextSecondary,
                         style = MaterialTheme
                             .typography.bodyLarge
@@ -7030,12 +7421,28 @@ private fun TvLiveExperienceScreen(
         }
     }
 
+    // 挂载诊断整屏页（独立内容块，不并入既有 10 块防 Method too large）
+    val mountDiagnosticsContent: @Composable BoxScope.() -> Unit = {
+        diagnosticMount?.let { mount ->
+            TvMountDiagnosticsOverlay(
+                mount = mount,
+                onDismiss = { diagnosticMount = null },
+                onMountUpdated = { updated ->
+                    tvPersistUpdatedMount(context, updated)
+                    refreshMountEntries()
+                }
+            )
+        }
+    }
+
     // 详情/选集/频道菜单/AI/启动/PIN 覆盖层（原 7105-7376 行）
     val overlaysContent: @Composable BoxScope.() -> Unit = {
         libraryDetailItem?.let { rawItem ->
             val item = rehydratedFilm(rawItem)
             TvMediaDetailOverlay(
                 item = item,
+                posterConfig = tvPosterConfigFor(context, item),
+                posterConfigFor = { tvPosterConfigFor(context, it) },
                 isFavorite = filmFavorites.any { it.id == item.id },
                 resumeMs = resumeMsForUrl(item.playUrl),
                 onDismiss = { libraryDetailItem = null },
@@ -7053,8 +7460,12 @@ private fun TvLiveExperienceScreen(
                 onToggleFavorite = { toggleFilmFavorite(item) },
                 relatedItems = libraryItemsCache.filter {
                     it.id != item.id && it.title != item.title &&
-                        (it.category == item.category ||
-                            (item.genre.isNotBlank() && it.genre == item.genre))
+                        (securitySessionUnlocked ||
+                            !tvIsProtectedItem(context, it)) &&
+                        ((it.category.isNotBlank() &&
+                            it.category == item.category) ||
+                            (item.genre.isNotBlank() &&
+                                it.genre == item.genre))
                 }.take(12),
                 onSelectRelated = { libraryDetailItem = it },
                 onPlayFromStart = {
@@ -7218,9 +7629,8 @@ private fun TvLiveExperienceScreen(
                 }
             }
         }
-        if (showSplashIntro) {
-            TvSplashIntroOverlay(logoStyle = logoStyle, onFinished = { showSplashIntro = false })
-        }
+        // 启动覆盖层在 Activity 根层（见 onCreate setContent），此处不再重复组合，
+        // 避免重主屏首帧组合完成前无启动页、只剩环境蓝渐变。
 
         val prompt = activePinPrompt
         if (prompt != null) {
@@ -7432,6 +7842,7 @@ private fun TvLiveExperienceScreen(
             }
 
             overlaysContent()
+            mountDiagnosticsContent()
         }
     }
 }
@@ -7467,7 +7878,8 @@ private suspend fun loadTvChannelLogo(url: String, headers: Map<String, String>)
 /** 子页持久顶栏：与主屏同一轻量悬浮形态，进设置/影视库顶栏不消失。 */
 @Composable
 private fun TvPersistentTopBar(logoStyle: String, activeTab: TvTopTab, onTab: (TvTopTab) -> Unit) {
-    Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 36.dp, vertical = 18.dp)) {
+    // v18：边距与设置页页边距 32dp 对齐，纵向 18→12dp 收轻。
+    Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 12.dp)) {
         TvMainTopBar(logoStyle = logoStyle, activeTab = activeTab, onTab = onTab)
     }
 }
@@ -7504,8 +7916,8 @@ private fun TvChannelPosterCard(
                     .copy(alpha = if (active) 0.96f else surfaceAlpha)
             )
             .border(
-                width = if (active) 2.5.dp else 0.dp,
-                color = if (active) TvAccentCyan else Color.Transparent,
+                width = if (focused) 2.5.dp else 0.dp,
+                color = if (focused) TvAccentCyan else Color.Transparent,
                 shape = RoundedCornerShape(14.dp)
             )
             .hoverable(interaction)
@@ -7611,6 +8023,8 @@ private fun TvFocusChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     surfaceAlpha: Float = 0.88f,
+    // v18 追加（带默认值）：顶栏导航紧凑档，其余调用保持原尺寸。
+    compact: Boolean = false,
     onFocused: () -> Unit = {},
     onPreviewKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean =
         { false }
@@ -7618,22 +8032,25 @@ private fun TvFocusChip(
     var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val active = focused || hovered
+    // 全局只有一个焦点高亮：青框/青底只给真焦点，hover 只弱高亮不描边。
     val radius = BuluskyDesignTokens.RADIUS_BUTTON_DP
     Box(
         modifier = modifier
-            .graphicsLayer { val sc = if (active) 1.06f else 1f; scaleX = sc; scaleY = sc }
+            .graphicsLayer {
+                val sc = if (focused) 1.05f else 1f; scaleX = sc; scaleY = sc
+            }
             .clip(RoundedCornerShape(radius.dp))
             .background(
                 when {
-                    active -> TvAccentCyan.copy(alpha = 0.30f)
-                    selected -> TvAccentCyan.copy(alpha = 0.20f)
+                    focused -> TvAccentCyan.copy(alpha = 0.32f)
+                    selected -> TvAccentCyan.copy(alpha = 0.16f)
+                    hovered -> Color.White.copy(alpha = 0.12f)
                     else -> TvBgElevated.copy(alpha = surfaceAlpha)
                 }
             )
             .border(
-                width = if (active) 2.5.dp else 0.dp,
-                color = if (active) TvAccentCyan else Color.Transparent,
+                width = if (focused) 2.5.dp else 0.dp,
+                color = if (focused) TvAccentCyan else Color.Transparent,
                 shape = RoundedCornerShape(radius.dp)
             )
             .hoverable(interaction)
@@ -7648,10 +8065,16 @@ private fun TvFocusChip(
             text = label,
             color = TvTextPrimary,
             style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (selected || active) FontWeight.Bold
+            fontWeight = if (selected || focused) FontWeight.Bold
                 else FontWeight.SemiBold,
+            fontSize = if (compact) 13.sp else 14.sp,
+            lineHeight = if (compact) 16.sp else 20.sp,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+            softWrap = false,
+            modifier = Modifier.padding(
+                horizontal = if (compact) 11.dp else 14.dp,
+                vertical = if (compact) 5.dp else 7.dp
+            )
         )
     }
 }
@@ -7711,8 +8134,13 @@ private fun TvSplashIntroOverlay(logoStyle: String, onFinished: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF040814))
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF040814), Color(0xFF0B0E14))
+                )
+            )
             .focusRequester(splashFocus)
+            .focusProperties { exit = { FocusRequester.Cancel } }
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown) {
                     finishSplash()
@@ -7725,8 +8153,10 @@ private fun TvSplashIntroOverlay(logoStyle: String, onFinished: () -> Unit) {
     ) {
         Box(modifier = Modifier.width(420.dp)) {
             slices.forEachIndexed { index, (startFrac, endFrac) ->
-                // 图标 0~0.30 进度入场，字母依次错峰 0.09
-                val localStart = if (index == 0) 0f else 0.26f + (index - 1) * 0.075f
+                // 图标首帧即半显（进度负偏移），字母 B-u-l-u-s-k-y 依次错峰；
+                // 任何一帧都不出现无 Logo 空屏。
+                val localStart = if (index == 0) -0.12f
+                else 0.26f + (index - 1) * 0.075f
                 val local = ((progress.value - localStart) / 0.24f).coerceIn(0f, 1f)
                 Image(
                     painter = painterResource(id = logoRes),
@@ -7775,28 +8205,37 @@ private fun TvAdvancedDiagnosticsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(Color(0xFF151922), Color(0xFF1E2430))))
-            .padding(horizontal = 48.dp, vertical = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+            .padding(horizontal = 32.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // v18 页眉成组：返回 + 标题左对齐，AI 诊断紧随其后。
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            PandaPillButton(
+                label = "← 返回",
+                highlighted = false,
+                onClick = onBack,
+                fontSizeSp = 13,
+                horizontalPaddingDp = 12,
+                verticalPaddingDp = 6
+            )
             Text(
                 text = "播放与解码诊断",
                 color = Color.White,
-                fontSize = 28.sp,
+                fontSize = 22.sp,
                 fontWeight = FontWeight.Bold
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                PandaPillButton(
-                    label = if (aiBusy) "AI 诊断中…" else "AI 诊断",
-                    highlighted = true,
-                    onClick = onAiDiagnose
-                )
-                PandaPillButton(label = "← 返回", highlighted = false, onClick = onBack)
-            }
+            PandaPillButton(
+                label = if (aiBusy) "AI 诊断中…" else "AI 诊断",
+                highlighted = true,
+                onClick = onAiDiagnose,
+                fontSizeSp = 13,
+                horizontalPaddingDp = 12,
+                verticalPaddingDp = 6
+            )
         }
         Surface(
             shape = RoundedCornerShape(18.dp),
@@ -7893,6 +8332,7 @@ private fun TvSyncConfirmationDialog(
 private fun TvHistoryCard(
     entry: TvHistoryEntry,
     posterHeaders: Map<String, String> = emptyMap(),
+    posterConfig: TvWebDavConfig = TvWebDavConfig(),
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
     onClick: () -> Unit
@@ -7938,7 +8378,7 @@ private fun TvHistoryCard(
                             posterUrl = entry.posterUrl, playUrl = entry.url,
                             headers = posterHeaders
                         ),
-                        Modifier.fillMaxSize()
+                        Modifier.fillMaxSize(), config = posterConfig
                     )
                 } else {
                     Text(
@@ -8063,10 +8503,10 @@ private fun TvMainTopBar(
         Box(
             modifier = Modifier
                 .tvGlassSurface(
-                    LocalTvGlassSpec.current, 24,
-                    TvBgElevated.copy(alpha = 0.55f)
+                    LocalTvGlassSpec.current, 16,
+                    TvBgElevated.copy(alpha = 0.72f)
                 )
-                .padding(horizontal = 16.dp, vertical = 7.dp)
+                .padding(horizontal = 10.dp, vertical = 4.dp)
         ) {
             Image(
                 painter = painterResource(
@@ -8077,22 +8517,23 @@ private fun TvMainTopBar(
                     }
                 ),
                 contentDescription = "Bulusky",
-                modifier = Modifier.height(38.dp)
+                modifier = Modifier.height(26.dp)
             )
         }
         Row(
             modifier = Modifier
                 .tvGlassSurface(
-                    LocalTvGlassSpec.current, 24,
-                    TvBgElevated.copy(alpha = 0.55f)
+                    LocalTvGlassSpec.current, 16,
+                    TvBgElevated.copy(alpha = 0.72f)
                 )
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 5.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             TvTopTab.entries.forEach { tab ->
                 TvFocusChip(
                     label = tab.label,
                     selected = activeTab == tab,
+                    compact = true,
                     modifier = if (tab == TvTopTab.LIVE &&
                         liveFocusRequester != null
                     ) Modifier.focusRequester(liveFocusRequester)
@@ -8194,7 +8635,7 @@ private fun TvPlayerButton(
     Box(
         modifier = modifier
             .graphicsLayer {
-                val sc = if (focused || hovered) 1.06f else 1f
+                val sc = if (focused) 1.06f else 1f
                 scaleX = sc; scaleY = sc
                 alpha = if (enabled) 1f else 0.4f
             }
@@ -8208,8 +8649,8 @@ private fun TvPlayerButton(
                 RoundedCornerShape(22.dp)
             )
             .border(
-                width = if (focused || hovered) 2.5.dp else 0.dp,
-                color = if (focused || hovered) TvAccentCyan
+                width = if (focused) 2.5.dp else 0.dp,
+                color = if (focused) TvAccentCyan
                     else Color.Transparent,
                 shape = RoundedCornerShape(22.dp)
             )
@@ -8237,6 +8678,8 @@ private fun TvMainPosterCard(
     modifier: Modifier = Modifier,
     isFavorite: Boolean = false,
     translucent: Boolean = false,
+    posterConfig: TvWebDavConfig = TvWebDavConfig(),
+    sourceDeleted: Boolean = false,
     onFocused: () -> Unit = {},
     onClick: () -> Unit,
     onLongClick: () -> Unit = {}
@@ -8271,13 +8714,15 @@ private fun TvMainPosterCard(
                 .clip(RoundedCornerShape(10.dp))
                 .background(TvBgSurface.copy(alpha = 0.85f))
                 .border(
-                    width = if (active) 2.5.dp else 0.dp,
-                    color = if (active) TvAccentCyan else Color.Transparent,
+                    width = if (focused) 2.5.dp else 0.dp,
+                    color = if (focused) TvAccentCyan else Color.Transparent,
                     shape = RoundedCornerShape(10.dp)
                 )
         ) {
             if (item.posterUrl.isNotBlank()) {
-                TvLibraryPoster(item, Modifier.fillMaxSize())
+                TvLibraryPoster(
+                    item, Modifier.fillMaxSize(), config = posterConfig
+                )
             } else {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -8325,6 +8770,14 @@ private fun TvMainPosterCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        if (sourceDeleted) {
+            Text(
+                "来源已删除",
+                color = Color(0xFFFBBF24),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1
+            )
+        }
         val seasonText = Regex("第\\s*[0-9一二三四五六七八九十]+\\s*季")
             .find(item.subText)?.value
             ?: if (item.episodes.size > 1) "共 ${item.episodes.size} 集" else ""
@@ -8345,6 +8798,7 @@ private fun TvMainPosterCard(
 private fun TvContinueCard(
     entry: TvHistoryEntry,
     posterHeaders: Map<String, String> = emptyMap(),
+    posterConfig: TvWebDavConfig = TvWebDavConfig(),
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
     onPlay: () -> Unit,
@@ -8365,8 +8819,8 @@ private fun TvContinueCard(
                 .clip(RoundedCornerShape(10.dp))
                 .background(TvBgSurface.copy(alpha = 0.85f))
                 .border(
-                    width = if (active) 2.5.dp else 0.dp,
-                    color = if (active) TvAccentCyan else Color.Transparent,
+                    width = if (focused) 2.5.dp else 0.dp,
+                    color = if (focused) TvAccentCyan else Color.Transparent,
                     shape = RoundedCornerShape(10.dp)
                 )
                 .hoverable(interaction)
@@ -8390,7 +8844,7 @@ private fun TvContinueCard(
                         posterUrl = entry.posterUrl, playUrl = entry.url,
                         headers = posterHeaders
                     ),
-                    Modifier.fillMaxSize()
+                    Modifier.fillMaxSize(), config = posterConfig
                 )
             } else {
                 Box(
@@ -8514,8 +8968,8 @@ private fun TvFavChannelCard(
             }
             .clip(RoundedCornerShape(12.dp))
             .border(
-                width = if (active) 2.5.dp else 0.dp,
-                color = if (active) TvAccentCyan else Color.Transparent,
+                width = if (focused) 2.5.dp else 0.dp,
+                color = if (focused) TvAccentCyan else Color.Transparent,
                 shape = RoundedCornerShape(12.dp)
             )
             .hoverable(interaction)

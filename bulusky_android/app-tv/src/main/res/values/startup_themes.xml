@@ -1,14 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Bulusky.InstantLaunch" parent="android:Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">@color/bulusky_launch_bg</item>
+        <item name="android:windowBackground">@drawable/bulusky_launch_window</item>
         <item name="android:windowAnimationStyle">@null</item>
     </style>
-    <!-- 系统 Splash（v16 A5）：深色背景+品牌图标，告别 Android 12+ 白圆圈；
-         postSplashScreenTheme 回到整屏深色主题，应用内逐字动画接续。 -->
+    <!-- 系统 Splash：与应用内星空启动页同深色底（#040814）+ 星空图标，
+         postSplashScreenTheme 回到同窗背景主题，应用内逐字动画接续，
+         衔接处不闪蓝底、不透底。 -->
     <style name="Theme.Bulusky.Splash" parent="Theme.SplashScreen">
         <item name="windowSplashScreenBackground">@color/bulusky_launch_bg</item>
         <item name="windowSplashScreenAnimatedIcon">@drawable/bulusky_icon_galaxy</item>
+        <item name="windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
         <item name="postSplashScreenTheme">@style/Theme.Bulusky.InstantLaunch</item>
     </style>
 </resources>

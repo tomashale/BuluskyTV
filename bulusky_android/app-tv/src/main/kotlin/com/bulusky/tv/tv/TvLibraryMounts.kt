@@ -2,6 +2,7 @@ package com.bulusky.tv.tv
 
 import android.content.Context
 import android.util.Log
+import com.bulusky.tv.core.PlaybackUrlSafety
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -10,6 +11,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -73,7 +75,9 @@ data class TvMount(
     /** 上次扫描状态分类文案（只含挂载名无关的阶段/原因，绝不含地址账号）。 */
     val lastScanStatus: String = "",
     /** HTTPS 证书校验开关（绿联云定版）；false 时连接真跳过证书链校验。 */
-    val verifyCert: Boolean = true
+    val verifyCert: Boolean = true,
+    /** SMB Windows 域/工作组（NTLM 认证用）；默认空兼容旧数据，其余类型不用。 */
+    val domain: String = ""
 ) {
     /**
      * 上屏名：用户填名 > 服务端返回名（登录时写入 name）> 类型名。
@@ -345,6 +349,7 @@ object TvMountStore {
                     .put("lastScanMs", m.lastScanMs)
                     .put("lastScanStatus", m.lastScanStatus)
                     .put("verifyCert", m.verifyCert)
+                    .put("domain", m.domain)
             )
         }
         // 未知类型条目原样保留（本次加载的 + 上一版记录里的），不丢弃。
@@ -397,7 +402,8 @@ object TvMountStore {
                     stored.password == input.password &&
                     stored.token == input.token &&
                     stored.enabled == input.enabled &&
-                    stored.verifyCert == input.verifyCert
+                    stored.verifyCert == input.verifyCert &&
+                    stored.domain == input.domain
             }
         if (!verified) {
             lastSaveError = "挂载记录保存后回读校验失败，旧配置已保留未清理"
@@ -461,7 +467,8 @@ object TvMountStore {
                     token = if (passwordChanged) "" else old.token,
                     userId = if (passwordChanged) "" else old.userId,
                     enabled = candidate.enabled,
-                    verifyCert = candidate.verifyCert
+                    verifyCert = candidate.verifyCert,
+                    domain = candidate.domain.ifBlank { old.domain }
                 )
                 if (merged != old) {
                     existing[index] = merged
@@ -529,7 +536,8 @@ object TvMountStore {
                     password = obj.optString("password", "")
                         .ifEmpty { infoPass },
                     enabled = obj.optBoolean("enabled", true),
-                    verifyCert = obj.optBoolean("verifyCert", true)
+                    verifyCert = obj.optBoolean("verifyCert", true),
+                    domain = obj.optString("domain", "").trim()
                 )
             )
         }
@@ -562,7 +570,8 @@ object TvMountStore {
             serverUrl = serverUrl.ifBlank { path },
             path = path,
             username = raw.username.trim().ifBlank { infoUser },
-            password = raw.password.ifEmpty { infoPass }
+            password = raw.password.ifEmpty { infoPass },
+            domain = raw.domain.trim()
         )
     }
 
@@ -663,7 +672,8 @@ object TvMountStore {
             keyUrl,
             path,
             mount.username.trim().ifBlank { extractUserInfo(mount.serverUrl).first }
-                .lowercase()
+                .lowercase(),
+            mount.domain.trim().lowercase()
         ).joinToString("|")
     }
 
@@ -730,7 +740,8 @@ object TvMountStore {
                     enabled = o.optBoolean("enabled", true),
                     lastScanMs = o.optLong("lastScanMs", 0L),
                     lastScanStatus = o.optString("lastScanStatus", ""),
-                    verifyCert = o.optBoolean("verifyCert", true)
+                    verifyCert = o.optBoolean("verifyCert", true),
+                    domain = o.optString("domain", "")
                 )
             )
         }
@@ -827,9 +838,14 @@ object TvSmbProbe {
                 u32(0); u32(0) // 进程/树
                 repeat(8) { body.write(0) } // SessionId
                 repeat(16) { body.write(0) } // 签名
-                u16(36); u16(dialects.size); u16(1) // 结构大小/方言数/安全模式(签名启用)
-                u16(0); u32(0x7F) // 保留/能力
-                repeat(16) { body.write(0) } // ClientGuid
+                u16(36); u16(dialects.size); u16(0) // 结构大小/方言数/安全模式(不虚报签名)
+                u16(0); u32(0) // 保留/能力(不虚报 DFS/租约/加密等未实现能力)
+                // ClientGuid 每请求随机（全零 GUID 会被部分服务器拒绝/误判同一客户端）。
+                val guid = UUID.randomUUID()
+                var guidBits = guid.mostSignificantBits
+                repeat(8) { body.write((guidBits and 0xFF).toInt()); guidBits = guidBits shr 8 }
+                guidBits = guid.leastSignificantBits
+                repeat(8) { body.write((guidBits and 0xFF).toInt()); guidBits = guidBits shr 8 }
                 u32(0) // NegotiateContextOffset
                 u16(0); u16(0) // 上下文数/保留
                 dialects.forEach { u16(it) }
@@ -849,9 +865,10 @@ object TvSmbProbe {
                 val isSmb2 = read >= 8 && resp[4] == 0xFE.toByte() &&
                     resp[5] == 'S'.code.toByte() && resp[6] == 'M'.code.toByte()
                 if (!isSmb2) return@withContext false to "对端未返回 SMB 协商响应，请检查地址与端口"
-                // 协商响应 DialectRevision 位于 SMB2 头(64)+结构偏移 4（NetBIOS 头 4 字节）。
-                val dialect = if (read >= 73) {
-                    (resp[71].toInt() and 0xFF) or ((resp[72].toInt() and 0xFF) shl 8)
+                // 协商响应 DialectRevision 偏移：NetBIOS 头 4 + SMB2 头 64 +
+                // 结构内 StructureSize(2)+SecurityMode(2) = resp[72]/resp[73]。
+                val dialect = if (read >= 74) {
+                    (resp[72].toInt() and 0xFF) or ((resp[73].toInt() and 0xFF) shl 8)
                 } else 0
                 val dialectText = when (dialect) {
                     0x0202 -> "SMB 2.0.2"; 0x0210 -> "SMB 2.1"; 0x0300 -> "SMB 3.0"
@@ -862,6 +879,20 @@ object TvSmbProbe {
             }
         } catch (e: Exception) {
             false to tvClassifyError(e)
+        }
+    }
+
+    /**
+     * 结构化探测诊断：失败归 [TvWebDavErrorKind.SMB] 种类（与 WebDAV
+     * 路径/认证失败区分）；探测成功但文件读取未接通时 kind=NONE、
+     * 文案明示未接通，绝不冒充可扫描。UI 批可改用本接口落状态。
+     */
+    suspend fun probeDiagnostic(mount: TvMount): TvWebDavDiagnostic {
+        val (reachable, detail) = probe(mount)
+        return if (reachable) {
+            TvWebDavDiagnostic(TvWebDavErrorKind.NONE, detail)
+        } else {
+            TvWebDavDiagnostic(TvWebDavErrorKind.SMB, detail)
         }
     }
 }
@@ -981,16 +1012,75 @@ object TvLibraryCache {
 }
 
 /**
+ * 媒体库拉取状态（结构化结果）：[SUCCESS] 完整成功（含真空库）、
+ * [PARTIAL] 有结果但不完整（分页中断/剧集失败/撞安全上限）、
+ * [FAILED] 无结果且失败。调用方据此决定是否保留旧墙面：
+ * FAILED 不得拿旧缓存冒充本次扫描成功，SUCCESS 空结果应清墙。
+ */
+enum class TvLibraryFetchStatus { SUCCESS, PARTIAL, FAILED }
+
+data class TvLibraryFetchResult(
+    val items: List<TvMediaItem>,
+    val status: TvLibraryFetchStatus,
+    /** 分类文案（不含地址/账号）；SUCCESS 时为 null。 */
+    val message: String? = null,
+    /** 401 自动重登后更新的挂载（含新令牌），调用方须落盘；未重登为 null。 */
+    val updatedMount: TvMount? = null
+)
+
+/**
  * 媒体服务器客户端：Emby / Jellyfin 真登录分页拉取；
- * 极空间影视（媒体库服务为 Emby 兼容、/emby 前缀，公开实测依据）与
- * 绿联云影视中心（媒体服务器标准接口、HTTPS 9443）走 Emby 兼容协议真接；
- * 飞牛影视原生接口在 /v/api/v1|v2（非 Emby），做真实登录/列表尽力实现，
- * 未经真机验证，失败给分类错误，绝不假装成功。
+ * 极空间影视、绿联云影视中心、飞牛影视（8005）均走 Emby 兼容协议
+ * （apiRoot 追加 /emby 前缀），飞牛原生 /v/api/v1|v2 接口仅作
+ * 兼容失败后的未验证兜底尝试，绝不作为主路、绝不假装成功。
  * 令牌只加密存本机；verifyCert=false 时真跳过证书校验（用户显式开关）。
  */
 object TvMediaServerClient {
 
-    private fun base(mount: TvMount): String {
+    /** 应用上下文（DeviceId 持久化用）；UI 批启动时 bindContext 或传参。 */
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var cachedInstallUuid: String? = null
+
+    /** 进程内兜底 UUID（未绑定 Context 时）：每进程随机，绝不写死固定值。 */
+    private val processUuid: String = UUID.randomUUID().toString()
+
+    /** 绑定应用上下文以持久化每安装 UUID；可重复调用，只保留 applicationContext。 */
+    fun bindContext(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    private fun installUuid(): String {
+        cachedInstallUuid?.let { return it }
+        val ctx = appContext ?: return processUuid
+        val sp = ctx.getSharedPreferences("bulusky_tv_device", Context.MODE_PRIVATE)
+        val existing = sp.getString("install_uuid", null)
+        val uuid = if (!existing.isNullOrBlank()) {
+            existing
+        } else {
+            UUID.randomUUID().toString().also {
+                sp.edit().putString("install_uuid", it).apply()
+            }
+        }
+        cachedInstallUuid = uuid
+        return uuid
+    }
+
+    /**
+     * DeviceId：每安装持久化 UUID 与用户名哈希组合（同设备不同账号
+     * 在服务端是不同会话，同一账号重装/重启不漂移），不再写死 bulusky-tv。
+     */
+    private fun deviceId(mount: TvMount): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(
+                (installUuid() + "|" + mount.username.trim().lowercase())
+                    .toByteArray(Charsets.UTF_8)
+            ).joinToString("") { "%02x".format(it) }.take(32)
+
+    /** 诊断引擎复用（同模块 internal）：服务器基础地址。 */
+    internal fun base(mount: TvMount): String {
         var addr = mount.serverUrl.trim().trimEnd('/')
         if (addr.isNotEmpty() && !addr.startsWith("http://", true) &&
             !addr.startsWith("https://", true)
@@ -1000,70 +1090,252 @@ object TvMediaServerClient {
         return addr
     }
 
-    /** Emby 兼容根：极空间在 /emby 前缀下；其余根路径。已带 /emby 不重复拼。 */
-    private fun apiRoot(mount: TvMount): String {
+    /**
+     * Emby 兼容根：EMBY/FEINIU/UGREEN/ZSPACE 未以 /emby 结尾则追加
+     * （已带不重复）；JELLYFIN 接口在根路径，不加。
+     */
+    internal fun apiRoot(mount: TvMount): String {
         val root = base(mount)
-        return if (mount.type == TvMountType.ZSPACE && !root.endsWith("/emby", true)) {
+        val needsEmbyPrefix = mount.type in setOf(
+            TvMountType.EMBY, TvMountType.FEINIU,
+            TvMountType.UGREEN, TvMountType.ZSPACE
+        )
+        return if (needsEmbyPrefix && root.isNotEmpty() &&
+            !root.endsWith("/emby", true)
+        ) {
             "$root/emby"
-        } else root
-    }
-
-    private fun authHeader(token: String = ""): Map<String, String> {
-        val value = buildString {
-            append("MediaBrowser Client=\"Bulusky\", Device=\"Android TV\", DeviceId=\"bulusky-tv\", Version=\"1.0\"")
-            if (token.isNotBlank()) append(", Token=\"$token\"")
+        } else {
+            root
         }
-        return mapOf("Authorization" to value, "X-Emby-Authorization" to value)
     }
 
+    private fun headerQuoted(value: String): String =
+        value.replace("\"", "").replace("\r", "").replace("\n", "")
+
+    /**
+     * 鉴权头按类型分叉（登录/扫描/播放/海报共用同一 builder）：
+     * - Jellyfin：只发 Authorization: MediaBrowser Client/Device/
+     *   DeviceId/Version[/Token]，不发 X-Emby-Authorization；
+     * - Emby 与兼容 NAS：Authorization: Emby [UserId/]Client/Device/
+     *   DeviceId/Version，令牌另走 X-Emby-Token 头。
+     */
+    internal fun authHeader(
+        mount: TvMount,
+        token: String = mount.token
+    ): Map<String, String> {
+        val device = deviceId(mount)
+        return if (mount.type == TvMountType.JELLYFIN) {
+            val value = buildString {
+                append("MediaBrowser Client=\"Bulusky\", Device=\"Android TV\"")
+                append(", DeviceId=\"").append(device).append('"')
+                append(", Version=\"1.0\"")
+                if (token.isNotBlank()) {
+                    append(", Token=\"").append(headerQuoted(token)).append('"')
+                }
+            }
+            mapOf("Authorization" to value)
+        } else {
+            val value = buildString {
+                append("Emby ")
+                if (mount.userId.isNotBlank()) {
+                    append("UserId=\"").append(headerQuoted(mount.userId))
+                        .append("\", ")
+                }
+                append("Client=\"Bulusky\", Device=\"Android TV\"")
+                append(", DeviceId=\"").append(device).append('"')
+                append(", Version=\"1.0\"")
+            }
+            if (token.isNotBlank()) {
+                mapOf("Authorization" to value, "X-Emby-Token" to token)
+            } else {
+                mapOf("Authorization" to value)
+            }
+        }
+    }
+
+    /** 播放/海报头与 API 头同一 builder，令牌口径一致。 */
+    private fun playHeaders(mount: TvMount): Map<String, String> =
+        authHeader(mount, mount.token)
+
+    private class ResponseTooLargeException :
+        java.io.IOException("response too large")
+
+    private data class HttpResult(
+        val code: Int,
+        val body: String,
+        val headers: Map<String, String> = emptyMap()
+    )
+
+    /** Retry-After 秒数（封顶 5 秒）；无头/不可解析默认 1 秒。 */
+    private fun retryAfterMs(headers: Map<String, String>): Long {
+        val seconds = headers["retry-after"]?.trim()?.toLongOrNull()
+        return if (seconds != null && seconds > 0) {
+            minOf(seconds, 5L) * 1000L
+        } else {
+            1000L
+        }
+    }
+
+    /** HTTP 状态分类文案：区分 400/401/404/429/5xx，不含地址/账号。 */
+    private fun classifyHttp(
+        code: Int,
+        action: String,
+        authText: String = "账号或密码不正确或登录已失效（认证失败）",
+        notFoundText: String = "路径不存在，请确认已开启媒体库服务"
+    ): String = when {
+        code == 400 -> "$action 被服务器拒绝（HTTP 400），请检查地址路径与填写内容"
+        code == 401 || code == 403 -> "$authText（HTTP $code）"
+        code == 404 -> "$notFoundText（HTTP 404）"
+        code == 429 -> "$action 请求过于频繁（HTTP 429），请稍后重试"
+        code in 500..599 -> "服务器内部错误（HTTP $code），请稍后重试"
+        else -> "$action 失败，服务器响应异常（HTTP $code），请检查地址与端口"
+    }
+
+    /**
+     * API 请求：手动重定向逐跳剥敏感头（跨 origin；http→https 同主机
+     * 升级保留，https→http 降级/跨主机/跨端口剥离）、响应体限读
+     * 32MB、verifyCert=false 真跳过证书校验（仅该挂载）。
+     */
     private fun request(
         mount: TvMount,
         url: String,
         method: String = "GET",
         headers: Map<String, String> = emptyMap(),
         jsonBody: JSONObject? = null
-    ): Pair<Int, String> {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000
-            readTimeout = 15000
-            requestMethod = method
-            instanceFollowRedirects = true
-            headers.forEach { (k, v) -> setRequestProperty(k, v) }
-            if (jsonBody != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
-            if (!mount.verifyCert && this is javax.net.ssl.HttpsURLConnection) {
-                // 用户显式关闭证书校验（绿联自签场景）：真跳过链与主机名校验。
-                val trustAll = arrayOf<javax.net.ssl.TrustManager>(
-                    object : javax.net.ssl.X509TrustManager {
-                        override fun checkClientTrusted(
-                            chain: Array<out java.security.cert.X509Certificate>?, authType: String?
-                        ) = Unit
-                        override fun checkServerTrusted(
-                            chain: Array<out java.security.cert.X509Certificate>?, authType: String?
-                        ) = Unit
-                        override fun getAcceptedIssuers() =
-                            emptyArray<java.security.cert.X509Certificate>()
+    ): HttpResult {
+        var currentUrl = url
+        var currentMethod = method
+        var currentBody = jsonBody
+        var redirects = 0
+        while (true) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 15000
+                requestMethod = currentMethod
+                instanceFollowRedirects = false
+                // 首跳全带；重定向跳跨 origin 剥凭据型头（Authorization/
+                // X-Emby-Token/Cookie 等），非敏感头保留。
+                val keepSensitive = redirects == 0 ||
+                    PlaybackUrlSafety.isSameOrigin(url, currentUrl) ||
+                    isHttpToHttpsUpgrade(url, currentUrl)
+                headers.forEach { (k, v) ->
+                    if (keepSensitive || !PlaybackUrlSafety.isSensitiveHeader(k)) {
+                        setRequestProperty(k, v)
                     }
-                )
-                val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
-                ctx.init(null, trustAll, java.security.SecureRandom())
-                sslSocketFactory = ctx.socketFactory
-                hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+                }
+                if (currentBody != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                if (!mount.verifyCert && this is javax.net.ssl.HttpsURLConnection) {
+                    val trustAll = arrayOf<javax.net.ssl.TrustManager>(
+                        object : javax.net.ssl.X509TrustManager {
+                            override fun checkClientTrusted(
+                                chain: Array<out java.security.cert.X509Certificate>?,
+                                authType: String?
+                            ) = Unit
+
+                            override fun checkServerTrusted(
+                                chain: Array<out java.security.cert.X509Certificate>?,
+                                authType: String?
+                            ) = Unit
+
+                            override fun getAcceptedIssuers() =
+                                emptyArray<java.security.cert.X509Certificate>()
+                        }
+                    )
+                    val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+                    ctx.init(null, trustAll, java.security.SecureRandom())
+                    sslSocketFactory = ctx.socketFactory
+                    hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+                }
+            }
+            try {
+                if (currentBody != null) {
+                    conn.outputStream.use {
+                        it.write(currentBody.toString().toByteArray(Charsets.UTF_8))
+                    }
+                }
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                    if (location.isNotEmpty() && redirects < MAX_REDIRECTS) {
+                        val next = resolveLocation(currentUrl, location)
+                        if (!PlaybackUrlSafety.isHttpUrl(next)) {
+                            throw java.io.IOException("redirect to non-http blocked")
+                        }
+                        if (code == 303 ||
+                            ((code == 301 || code == 302) && currentMethod == "POST")
+                        ) {
+                            currentMethod = "GET"
+                            currentBody = null
+                        }
+                        currentUrl = next
+                        redirects++
+                        continue
+                    }
+                }
+                val stream = if (code in 200..299) {
+                    conn.inputStream
+                } else {
+                    conn.errorStream
+                }
+                val body = readLimited(stream)
+                val responseHeaders = mutableMapOf<String, String>()
+                conn.headerFields.forEach { (name, values) ->
+                    if (name != null && values.isNotEmpty()) {
+                        responseHeaders[name.lowercase()] = values.first()
+                    }
+                }
+                return HttpResult(code, body, responseHeaders)
+            } finally {
+                conn.disconnect()
             }
         }
-        try {
-            if (jsonBody != null) {
-                conn.outputStream.use { it.write(jsonBody.toString().toByteArray(Charsets.UTF_8)) }
+    }
+
+    /** 响应体限读 32MB：超限抛 ResponseTooLargeException，不整表读入内存。 */
+    private fun readLimited(stream: java.io.InputStream?): String {
+        if (stream == null) return ""
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        stream.use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                if (out.size() > MAX_RESPONSE_BYTES) {
+                    throw ResponseTooLargeException()
+                }
             }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            return code to body
-        } finally {
-            conn.disconnect()
         }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    /** http→https 同主机升级（NAS 强制 HTTPS 跳转）：凭据可保留。 */
+    private fun isHttpToHttpsUpgrade(from: String, to: String): Boolean {
+        val a = runCatching { URI(from) }.getOrNull() ?: return false
+        val b = runCatching { URI(to) }.getOrNull() ?: return false
+        return a.scheme.equals("http", true) &&
+            b.scheme.equals("https", true) &&
+            !a.host.isNullOrBlank() &&
+            a.host.equals(b.host, true)
+    }
+
+    /** 重定向 Location 解析：中文/空格未编码字符先百分号编码再 resolve。 */
+    private fun resolveLocation(currentUrl: String, location: String): String {
+        val encoded = buildString(location.length) {
+            for (ch in location.substringBefore('#')) {
+                if (ch.code > 0x7F || ch == ' ') {
+                    for (b in ch.toString().toByteArray(Charsets.UTF_8)) {
+                        append('%').append("%02X".format(b.toInt() and 0xFF))
+                    }
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        return URI(currentUrl).resolve(encoded).toASCIIString()
     }
 
     /** 服务端返回名（System/Info/Public 的 ServerName），取不到返回空，绝不用地址冒充。 */
@@ -1074,17 +1346,25 @@ object TvMediaServerClient {
 
     /**
      * 登录并返回更新后的挂载（含令牌/用户标识/服务端名），失败返回分类原因。
-     * 飞牛先走原生接口，失败再试 Emby 兼容；极空间/绿联走 Emby 兼容。
+     * 飞牛默认走 8005 Emby 兼容路；兼容失败才试原生接口（未验证兜底），
+     * 两路都失败时文案分开说明 404 路径/401 认证/签名被拒。
+     * [context] 供 DeviceId 持久化（或先 [bindContext]）；不传也能登录，
+     * 但 DeviceId 退化为进程内随机值。
      */
-    suspend fun login(mount: TvMount): Pair<TvMount?, String> = withContext(Dispatchers.IO) {
+    suspend fun login(
+        mount: TvMount,
+        context: Context? = null
+    ): Pair<TvMount?, String> = withContext(Dispatchers.IO) {
+        if (context != null) bindContext(context)
         val root = base(mount)
         if (root.isBlank()) return@withContext null to "请输入服务器地址"
         if (mount.type == TvMountType.FEINIU) {
-            val native = loginFeiniuNative(mount, root)
-            if (native.first != null) return@withContext native
             val compat = loginEmbyCompat(mount)
             if (compat.first != null) return@withContext compat
-            return@withContext null to native.second
+            val native = loginFeiniuNative(mount, root)
+            if (native.first != null) return@withContext native
+            return@withContext null to
+                "飞牛 Emby 兼容接口：${compat.second}；原生接口（未验证）：${native.second}"
         }
         loginEmbyCompat(mount)
     }
@@ -1093,7 +1373,8 @@ object TvMediaServerClient {
         val root = apiRoot(mount)
         return try {
             val (code, body) = request(
-                mount, "$root/Users/AuthenticateByName", "POST", authHeader(),
+                mount, "$root/Users/AuthenticateByName", "POST",
+                authHeader(mount, token = ""),
                 JSONObject().put("Username", mount.username).put("Pw", mount.password)
             )
             when {
@@ -1106,26 +1387,34 @@ object TvMediaServerClient {
                     } else {
                         val serverName = if (mount.name.isBlank()) {
                             fetchServerName(mount, root)
-                        } else ""
+                        } else {
+                            ""
+                        }
                         mount.copy(
                             serverUrl = base(mount), token = token, userId = userId,
                             name = mount.name.ifBlank { serverName }
                         ) to "登录成功"
                     }
                 }
-                code == 401 || code == 403 -> null to "账号或密码不正确（认证失败）"
-                code == 404 -> null to "路径不存在，请确认已开启媒体库服务"
-                else -> null to "服务器响应异常，请检查地址与端口"
+                else -> null to classifyHttp(
+                    code, "登录",
+                    authText = "账号或密码不正确（认证失败）",
+                    notFoundText = "路径不存在，请确认已开启媒体库服务" +
+                        "（Emby 兼容接口未开启或地址路径不对）"
+                )
             }
+        } catch (e: ResponseTooLargeException) {
+            null to "服务器返回数据过大，已中止"
         } catch (e: Exception) {
             null to tvClassifyError(e)
         }
     }
 
     /**
-     * 飞牛影视原生登录尽力实现（依据公开逆向资料：/v/api/v1/user/password-login
-     * 与 v2 /v/api/v2/user/loginByPassword，密码 SHA-256；签名 authx 需前端常量，
-     * 本实现不内嵌未知常量，无签名请求被拒时如实报认证失败，未真机验证）。
+     * 飞牛影视原生登录（未验证兜底）：/v/api/v1/user/password-login
+     * 与 v2 /v/api/v2/user/loginByPassword，密码 SHA-256；签名 authx
+     * 需前端常量，本实现不内嵌未知常量，无签名请求被拒时如实报
+     * 签名被拒分类，未真机验证。仅兼容路失败后才尝试。
      */
     private fun loginFeiniuNative(mount: TvMount, root: String): Pair<TvMount?, String> {
         val sha256 = java.security.MessageDigest.getInstance("SHA-256")
@@ -1134,12 +1423,12 @@ object TvMediaServerClient {
         val attempts = listOf(
             "$root/v/api/v1/user/password-login" to JSONObject()
                 .put("username", mount.username).put("password", mount.password)
-                .put("deviceId", "bulusky-tv"),
+                .put("deviceId", deviceId(mount)),
             "$root/v/api/v2/user/loginByPassword" to JSONObject()
                 .put("username", mount.username).put("password", sha256)
-                .put("deviceId", "bulusky-tv")
+                .put("deviceId", deviceId(mount))
         )
-        var lastMsg = "飞牛影视登录失败，请检查账号密码"
+        var lastMsg = "飞牛影视原生登录失败，请检查账号密码"
         for ((url, body) in attempts) {
             try {
                 val (code, resp) = request(mount, url, "POST", jsonBody = body)
@@ -1160,12 +1449,16 @@ object TvMediaServerClient {
                             userId = userId.ifBlank { mount.username }
                         ) to "登录成功"
                     }
-                    lastMsg = "登录响应异常，请检查服务器"
-                } else if (code == 401 || code == 403) {
-                    lastMsg = "账号或密码不正确（认证失败）"
-                } else if (code == 404) {
-                    lastMsg = "路径不存在，请确认飞牛影视服务已开启"
+                    lastMsg = "原生登录响应异常，请检查服务器"
+                } else {
+                    lastMsg = classifyHttp(
+                        code, "原生登录",
+                        authText = "原生接口认证被拒（可能需要签名 authx，未验证）",
+                        notFoundText = "原生接口路径不存在，请确认飞牛影视服务已开启"
+                    )
                 }
+            } catch (e: ResponseTooLargeException) {
+                lastMsg = "服务器返回数据过大，已中止"
             } catch (e: Exception) {
                 lastMsg = tvClassifyError(e)
             }
@@ -1173,105 +1466,260 @@ object TvMediaServerClient {
         return null to lastMsg
     }
 
-    suspend fun fetchLibrary(mount: TvMount): Pair<List<TvMediaItem>, String?> =
-        fetchLibraryIncremental(mount) { }
+    suspend fun fetchLibrary(
+        mount: TvMount,
+        context: Context? = null
+    ): Pair<List<TvMediaItem>, String?> {
+        val result = fetchLibraryStructured(mount, context)
+        return result.items to result.message
+    }
 
     /**
-     * 分页增量拉取：每页完成即回调已累积结果（UI 扫到一批显示一批），
-     * 协程取消即停。单页失败已有部分结果则返回部分并明示不完整。
-     * 元数据只填真实字段：简介/演职/时长/首播/画质/大小/地区/季数，缺失留空隐藏。
+     * 分页增量拉取（旧 Pair 接口保留）：每页完成即回调已累积结果。
+     * 401 自动重登一次重试，新令牌经 [onMountUpdated] 回调（调用方
+     * 须落盘）并同时出现在结构化结果里；不传回调也能编译运行，
+     * 但新令牌不落盘时下次扫描还会再重登。结构化状态见
+     * [fetchLibraryStructured]，新调用方应改用它区分成功/部分/失败。
      */
     suspend fun fetchLibraryIncremental(
         mount: TvMount,
+        onMountUpdated: (TvMount) -> Unit = {},
+        context: Context? = null,
         onBatch: (List<TvMediaItem>) -> Unit
-    ): Pair<List<TvMediaItem>, String?> = withContext(Dispatchers.IO) {
+    ): Pair<List<TvMediaItem>, String?> {
+        val result = fetchLibraryStructured(mount, context, onMountUpdated, onBatch)
+        return result.items to result.message
+    }
+
+    /**
+     * 结构化拉取：飞牛先走 Emby 兼容路，兼容整轮失败（FAILED）才试
+     * 原生兜底；兼容部分成功（PARTIAL）不叠加原生结果防重复。
+     * 空库是 SUCCESS 空结果，不报错、不拿旧缓存冒充。
+     */
+    suspend fun fetchLibraryStructured(
+        mount: TvMount,
+        context: Context? = null,
+        onMountUpdated: (TvMount) -> Unit = {},
+        onBatch: (List<TvMediaItem>) -> Unit = {}
+    ): TvLibraryFetchResult = withContext(Dispatchers.IO) {
+        if (context != null) bindContext(context)
         if (mount.type == TvMountType.FEINIU) {
-            val native = fetchFeiniuNative(mount, onBatch)
-            if (native.first.isNotEmpty() || native.second == null) return@withContext native
-            // 原生列表为空/失败时再试 Emby 兼容（部分版本/反代场景），仍失败报原生分类。
-            val compat = fetchEmbyCompat(mount, onBatch)
-            return@withContext if (compat.first.isNotEmpty()) compat else native
+            val compat = fetchEmbyCompat(mount, onMountUpdated, onBatch)
+            if (compat.status != TvLibraryFetchStatus.FAILED) {
+                return@withContext compat
+            }
+            val native = fetchFeiniuNative(mount, onMountUpdated, onBatch)
+            if (native.status != TvLibraryFetchStatus.FAILED) {
+                return@withContext native
+            }
+            return@withContext TvLibraryFetchResult(
+                emptyList(),
+                TvLibraryFetchStatus.FAILED,
+                "飞牛 Emby 兼容接口：${compat.message}；" +
+                    "原生接口（未验证）：${native.message}",
+                native.updatedMount ?: compat.updatedMount
+            )
         }
-        fetchEmbyCompat(mount, onBatch)
+        fetchEmbyCompat(mount, onMountUpdated, onBatch)
+    }
+
+    private fun encodeQuery(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    /** 扫描 URL 按类型分叉：Jellyfin camelCase /Items，Emby /Users/{id}/Items。 */
+    private fun libraryPageUrl(
+        mount: TvMount,
+        root: String,
+        startIndex: Int
+    ): String = itemsPageUrl(mount, root, startIndex, EMBY_PAGE_SIZE)
+
+    /** 同上但可指定页大小（诊断引擎小样本枚举复用，internal）。 */
+    internal fun itemsPageUrl(
+        mount: TvMount,
+        root: String,
+        startIndex: Int,
+        limit: Int
+    ): String = if (mount.type == TvMountType.JELLYFIN) {
+        "$root/Items?userId=${encodeQuery(mount.userId)}" +
+            "&recursive=true&includeItemTypes=Movie,Series" +
+            "&fields=Overview,Genres,DateCreated,People,MediaSources," +
+            "ProductionLocations,ChildCount" +
+            "&enableImages=true&enableImageTypes=Primary,Backdrop" +
+            "&startIndex=$startIndex&limit=$limit"
+    } else {
+        "$root/Users/${encodeQuery(mount.userId)}/Items" +
+            "?Recursive=true&IncludeItemTypes=Movie,Series" +
+            "&Fields=Overview,ProductionYear,CommunityRating,Genres,DateCreated," +
+            "PremiereDate,People,RunTimeTicks,MediaSources,ProductionLocations,ChildCount" +
+            "&EnableTotalRecordCount=true&SortBy=SortName" +
+            "&StartIndex=$startIndex&Limit=$limit"
     }
 
     private suspend fun fetchEmbyCompat(
         mount: TvMount,
+        onMountUpdated: (TvMount) -> Unit,
         onBatch: (List<TvMediaItem>) -> Unit
-    ): Pair<List<TvMediaItem>, String?> {
-        val root = apiRoot(mount)
-        if (root.isBlank() || mount.token.isBlank() || mount.userId.isBlank()) {
-            return emptyList<TvMediaItem>() to "尚未登录媒体服务器"
+    ): TvLibraryFetchResult {
+        var activeMount = mount
+        var updatedMount: TvMount? = null
+        var root = apiRoot(activeMount)
+        if (root.isBlank()) {
+            return TvLibraryFetchResult(
+                emptyList(), TvLibraryFetchStatus.FAILED, "请输入服务器地址"
+            )
+        }
+        // 无令牌但有账号密码时先真登录一次（登录失败分类直报，不假装空库）。
+        if (activeMount.token.isBlank() || activeMount.userId.isBlank()) {
+            if (activeMount.username.isBlank()) {
+                return TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.FAILED, "尚未登录媒体服务器"
+                )
+            }
+            val (loggedIn, loginMsg) = loginEmbyCompat(activeMount)
+            if (loggedIn == null) {
+                return TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.FAILED, loginMsg
+                )
+            }
+            activeMount = loggedIn
+            updatedMount = loggedIn
+            onMountUpdated(loggedIn)
+            root = apiRoot(activeMount)
         }
         val result = mutableListOf<TvMediaItem>()
+        val notes = mutableListOf<String>()
+        var episodeFailures = 0
         return try {
-            val playHeaders = mapOf("Authorization" to "MediaBrowser Token=\"${mount.token}\"")
             val seenIds = HashSet<String>()
             var startIndex = 0
-            var totalRecordCount = Int.MAX_VALUE
+            var totalRecordCount = -1
             var incomplete = false
-            while (startIndex < totalRecordCount && result.size < SAFETY_MAX_ITEMS) {
+            var reloginAttempted = false
+            var rateLimitRetried = false
+            while (result.size < SAFETY_MAX_ITEMS) {
                 currentCoroutineContext().ensureActive()
-                val query = "Recursive=true&IncludeItemTypes=Movie,Series" +
-                    "&Fields=Overview,ProductionYear,CommunityRating,Genres,DateCreated," +
-                    "PremiereDate,People,RunTimeTicks,MediaSources,ProductionLocations,ChildCount" +
-                    "&StartIndex=$startIndex&Limit=$EMBY_PAGE_SIZE"
-                val (code, body) = request(
-                    mount, "$root/Users/${mount.userId}/Items?$query",
-                    headers = authHeader(mount.token)
+                val response = request(
+                    activeMount,
+                    libraryPageUrl(activeMount, root, startIndex),
+                    headers = authHeader(activeMount)
                 )
-                if (code !in 200..299) {
-                    if (result.isEmpty()) {
-                        return emptyList<TvMediaItem>() to when (code) {
-                            401, 403 -> "登录已失效，请重新登录（认证失败）"
-                            404 -> "路径不存在，请确认媒体库服务已开启"
-                            else -> "读取影视库失败，请稍后重试"
-                        }
-                    }
-                    incomplete = true
-                    break
+                val code = response.code
+                // 429 退避重试一次（Retry-After 封顶 5 秒）。
+                if (code == 429 && !rateLimitRetried) {
+                    rateLimitRetried = true
+                    delay(retryAfterMs(response.headers))
+                    continue
                 }
-                val page = JSONObject(body)
+                // 401 自动重登一次重试本页，新令牌经回调回写落盘。
+                if (code == 401 && !reloginAttempted) {
+                    reloginAttempted = true
+                    val (loggedIn, loginMsg) = loginEmbyCompat(activeMount)
+                    if (loggedIn != null && loggedIn.token.isNotBlank()) {
+                        activeMount = loggedIn
+                        updatedMount = loggedIn
+                        onMountUpdated(loggedIn)
+                        root = apiRoot(activeMount)
+                        continue
+                    }
+                    val message = "登录已失效，自动重新登录失败：$loginMsg"
+                    return if (result.isEmpty()) {
+                        TvLibraryFetchResult(
+                            emptyList(), TvLibraryFetchStatus.FAILED,
+                            message, updatedMount
+                        )
+                    } else {
+                        TvLibraryFetchResult(
+                            result.toList(), TvLibraryFetchStatus.PARTIAL,
+                            "影视库读取不完整（已加载 ${result.size} 条）：$message",
+                            updatedMount
+                        )
+                    }
+                }
+                if (code !in 200..299) {
+                    val message = classifyHttp(
+                        code, "读取影视库",
+                        authText = "登录已失效，请重新登录（认证失败）",
+                        notFoundText = "路径不存在，请确认媒体库服务已开启"
+                    )
+                    return if (result.isEmpty()) {
+                        TvLibraryFetchResult(
+                            emptyList(), TvLibraryFetchStatus.FAILED,
+                            message, updatedMount
+                        )
+                    } else {
+                        TvLibraryFetchResult(
+                            result.toList(), TvLibraryFetchStatus.PARTIAL,
+                            "影视库读取不完整（已加载 ${result.size} 条）：$message",
+                            updatedMount
+                        )
+                    }
+                }
+                val page = JSONObject(response.body)
                 totalRecordCount = page.optInt("TotalRecordCount", -1)
-                    .takeIf { it >= 0 } ?: Int.MAX_VALUE
                 val items = page.optJSONArray("Items")
-                if (items == null || items.length() == 0) break
-                // 剧集集数并行预取（限并发 6）：几万部时串行逐剧请求会拖死整轮。
+                if (items == null) {
+                    val message = "服务器返回内容无法解析（缺少 Items）"
+                    return if (result.isEmpty()) {
+                        TvLibraryFetchResult(
+                            emptyList(), TvLibraryFetchStatus.FAILED,
+                            message, updatedMount
+                        )
+                    } else {
+                        TvLibraryFetchResult(
+                            result.toList(), TvLibraryFetchStatus.PARTIAL,
+                            "影视库读取不完整（已加载 ${result.size} 条）：$message",
+                            updatedMount
+                        )
+                    }
+                }
+                // 空页终止：真空库/拉完都是成功，不报错。
+                if (items.length() == 0) break
+                // 剧集集数并行预取（限并发 6）：失败计数回报，不静默吞。
+                val seriesIds = (0 until items.length())
+                    .mapNotNull { items.optJSONObject(it) }
+                    .filter {
+                        it.optString("Type").equals("Series", true) &&
+                            it.optString("Id").isNotBlank()
+                    }
+                    .map { it.optString("Id") }
                 val episodesBySeries: Map<String, List<Pair<String, String>>> =
                     coroutineScope {
                         val sem = Semaphore(6)
-                        (0 until items.length())
-                            .mapNotNull { items.optJSONObject(it) }
-                            .filter {
-                                it.optString("Type").equals("Series", true) &&
-                                    it.optString("Id").isNotBlank()
-                            }
-                            .map { obj ->
-                                async(Dispatchers.IO) {
-                                    sem.withPermit {
-                                        val sid = obj.optString("Id")
-                                        sid to fetchEpisodes(mount, root, sid)
-                                    }
+                        seriesIds.map { sid ->
+                            async(Dispatchers.IO) {
+                                sem.withPermit {
+                                    sid to fetchEpisodes(activeMount, root, sid)
                                 }
-                            }.awaitAll().toMap()
+                            }
+                        }.awaitAll()
+                    }.associate { (sid, episodeResult) ->
+                        if (episodeResult.failed) episodeFailures++
+                        sid to episodeResult.episodes
                     }
+                var newIdsThisPage = 0
+                val headers = playHeaders(activeMount)
                 for (i in 0 until items.length()) {
                     val item = items.optJSONObject(i) ?: continue
                     val id = item.optString("Id")
                     val name = item.optString("Name", "未命名")
                     val type = item.optString("Type")
                     if (id.isBlank() || !seenIds.add(id)) continue
+                    newIdsThisPage++
                     val year = item.optInt("ProductionYear", 0).takeIf { it > 0 }
                         ?.toString().orEmpty()
-                    val rating = item.optDouble("CommunityRating", 0.0).takeIf { it > 0 }
-                        ?.let { String.format(java.util.Locale.US, "%.1f", it) }.orEmpty()
+                    val rating = item.optDouble("CommunityRating", 0.0)
+                        .takeIf { it > 0 }
+                        ?.let { String.format(java.util.Locale.US, "%.1f", it) }
+                        .orEmpty()
                     val genres = item.optJSONArray("Genres")
                     val genre = (0 until (genres?.length() ?: 0))
                         .joinToString(" / ") { genres!!.optString(it) }
                     val isSeries = type.equals("Series", true)
                     val episodes = if (isSeries) {
                         episodesBySeries[id].orEmpty()
-                    } else emptyList()
+                    } else {
+                        emptyList()
+                    }
                     val people = item.optJSONArray("People")
                     val cast = (0 until minOf(people?.length() ?: 0, 8))
                         .mapNotNull { people!!.optJSONObject(it)?.optString("Name") }
@@ -1290,11 +1738,22 @@ object TvMediaServerClient {
                             break
                         }
                     }
+                    // 海报仅真实 ImageTags.Primary/PrimaryImageTag 存在才拼，
+                    // 无图置空触发刮削兜底，绝不拼必 404 的假海报地址。
+                    val primaryTag = item.optJSONObject("ImageTags")
+                        ?.optString("Primary")?.takeIf { it.isNotBlank() }
+                        ?: item.optString("PrimaryImageTag")
+                            .takeIf { it.isNotBlank() }
                     result.add(
                         TvMediaItem(
-                            id = "mount:${mount.id}:$id",
+                            id = "mount:${activeMount.id}:$id",
                             title = name,
-                            category = if (isSeries) "电视剧" else "电影",
+                            // 分类只用服务端真实 Type，不猜动漫/综艺等。
+                            category = when {
+                                isSeries -> "电视剧"
+                                type.equals("Movie", true) -> "电影"
+                                else -> ""
+                            },
                             genre = genre,
                             region = item.optJSONArray("ProductionLocations")
                                 ?.optString(0).orEmpty(),
@@ -1302,17 +1761,25 @@ object TvMediaServerClient {
                             rating = rating,
                             subText = when {
                                 isSeries && episodes.isNotEmpty() ->
-                                    "共 ${episodes.size} 集 · ${mount.displayName()}"
-                                else -> listOf(year, mount.displayName())
+                                    "共 ${episodes.size} 集 · ${activeMount.displayName()}"
+                                else -> listOf(year, activeMount.displayName())
                                     .filter { it.isNotBlank() }.joinToString(" · ")
                             },
-                            posterUrl = "$root/Items/$id/Images/Primary",
+                            posterUrl = if (primaryTag != null) {
+                                "$root/Items/$id/Images/Primary" +
+                                    "?tag=${encodeQuery(primaryTag)}" +
+                                    "&maxWidth=420&quality=90"
+                            } else {
+                                ""
+                            },
                             playUrl = if (isSeries) {
                                 episodes.firstOrNull()?.second.orEmpty()
-                            } else "$root/Videos/$id/stream?static=true",
+                            } else {
+                                "$root/Videos/$id/stream?static=true"
+                            },
                             updatedAt = parseServerDate(item.optString("DateCreated"))
                                 ?: parseServerDate(item.optString("PremiereDate")) ?: 0L,
-                            headers = playHeaders,
+                            headers = headers,
                             episodes = episodes,
                             overview = item.optString("Overview").trim(),
                             cast = cast,
@@ -1320,81 +1787,174 @@ object TvMediaServerClient {
                             premiereDate = item.optString("PremiereDate").take(10),
                             quality = quality,
                             fileSizeBytes = source?.optLong("Size", 0L) ?: 0L,
-                            sourceName = mount.displayName(),
-                            sourceType = mount.type.label,
-                            seasonCount = if (isSeries) item.optInt("ChildCount", 0) else 0
+                            sourceName = activeMount.displayName(),
+                            sourceType = activeMount.type.label,
+                            seasonCount = if (isSeries) {
+                                item.optInt("ChildCount", 0)
+                            } else {
+                                0
+                            }
                         )
                     )
                 }
                 onBatch(result.toList())
                 startIndex += items.length()
-                if (items.length() < EMBY_PAGE_SIZE) break
+                // 分页终止只认：空页（上方）、无新 id（无进展守卫）、
+                // startIndex 达到 TotalRecordCount。不以短页终止
+                // （服务端可能合法返回短页，后面还有数据）。
+                if (newIdsThisPage == 0) {
+                    incomplete = true
+                    notes.add("服务器分页无进展，已停止继续拉取")
+                    break
+                }
+                if (totalRecordCount >= 0 && startIndex >= totalRecordCount) break
             }
             if (result.size >= SAFETY_MAX_ITEMS) incomplete = true
-            if (result.isEmpty()) {
-                emptyList<TvMediaItem>() to "影视库为空"
-            } else {
-                result to if (incomplete) {
-                    "影视库读取不完整（已加载 ${result.size} 条），请稍后重试"
-                } else null
+            if (episodeFailures > 0) {
+                incomplete = true
+                notes.add("$episodeFailures 部剧集的集列表读取失败")
+            }
+            when {
+                result.isEmpty() && !incomplete -> TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.SUCCESS, null, updatedMount
+                )
+                incomplete -> TvLibraryFetchResult(
+                    result.toList(),
+                    if (result.isEmpty()) {
+                        TvLibraryFetchStatus.FAILED
+                    } else {
+                        TvLibraryFetchStatus.PARTIAL
+                    },
+                    "影视库读取不完整（已加载 ${result.size} 条）" +
+                        notes.joinToString("；", prefix = if (notes.isEmpty()) "" else "："),
+                    updatedMount
+                )
+                else -> TvLibraryFetchResult(
+                    result.toList(), TvLibraryFetchStatus.SUCCESS,
+                    null, updatedMount
+                )
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (e: ResponseTooLargeException) {
+            if (result.isNotEmpty()) {
+                TvLibraryFetchResult(
+                    result.toList(), TvLibraryFetchStatus.PARTIAL,
+                    "影视库读取不完整（已加载 ${result.size} 条）：服务器返回数据过大，已中止",
+                    updatedMount
+                )
+            } else {
+                TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.FAILED,
+                    "服务器返回数据过大，已中止", updatedMount
+                )
+            }
         } catch (e: Exception) {
             // 分页中途异常保留已累积结果，不清墙；明示不完整。
             if (result.isNotEmpty()) {
-                result.toList() to
-                    "影视库读取不完整（已加载 ${result.size} 条）：${tvClassifyError(e)}"
+                TvLibraryFetchResult(
+                    result.toList(), TvLibraryFetchStatus.PARTIAL,
+                    "影视库读取不完整（已加载 ${result.size} 条）：${tvClassifyError(e)}",
+                    updatedMount
+                )
             } else {
-                emptyList<TvMediaItem>() to tvClassifyError(e)
+                TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.FAILED,
+                    tvClassifyError(e), updatedMount
+                )
             }
         }
     }
 
     /**
-     * 飞牛影视原生列表尽力实现：/v/api/v1/item/list 分页 + Bearer token，
-     * 字段按公开逆向资料的常见命名容错解析（guid/title/poster 等），
-     * 播放地址按 /v/api/v1/item/{guid}/play 构造。未真机验证。
+     * 飞牛影视原生列表（未验证兜底）：/v/api/v1/item/list 分页 +
+     * Bearer token，字段容错解析，播放地址按猜测的
+     * /v/api/v1/item/{guid}/play 构造。仅兼容路整轮失败后尝试，
+     * 主路播放地址是兼容路 $apiRoot/Videos/{id}/stream?static=true。
      */
     private suspend fun fetchFeiniuNative(
         mount: TvMount,
-        onBatch: (List<TvMediaItem>) -> Unit
-    ): Pair<List<TvMediaItem>, String?> {
+        onMountUpdated: (TvMount) -> Unit,
+        onBatch: (List<TvMediaItem>) -> Unit,
+        reloginAttempted: Boolean = false
+    ): TvLibraryFetchResult {
         val root = base(mount)
-        if (mount.token.isBlank()) return emptyList<TvMediaItem>() to "尚未登录媒体服务器"
+        if (mount.token.isBlank()) {
+            return TvLibraryFetchResult(
+                emptyList(), TvLibraryFetchStatus.FAILED, "尚未登录媒体服务器"
+            )
+        }
         val result = mutableListOf<TvMediaItem>()
         return try {
             val headers = mapOf("Authorization" to "Bearer ${mount.token}")
+            val seenIds = HashSet<String>()
             var pageNum = 1
+            var rateLimitRetried = false
+            var incomplete = false
             while (result.size < SAFETY_MAX_ITEMS) {
                 currentCoroutineContext().ensureActive()
                 val body = JSONObject().put("page", pageNum).put("pageSize", PAGE_SIZE)
                     .put("type", "all")
-                val (code, resp) = request(
+                val response = request(
                     mount, "$root/v/api/v1/item/list", "POST", headers, body
                 )
-                if (code !in 200..299) {
-                    if (result.isNotEmpty()) {
-                        return result.toList() to
-                            "影视库读取不完整（已加载 ${result.size} 条），请稍后重试"
+                val code = response.code
+                if (code == 429 && !rateLimitRetried) {
+                    rateLimitRetried = true
+                    delay(retryAfterMs(response.headers))
+                    continue
+                }
+                // 原生令牌失效：原生重登一次重试整轮，新令牌回调回写。
+                if (code == 401 && !reloginAttempted && result.isEmpty()) {
+                    val (loggedIn, loginMsg) = loginFeiniuNative(mount, root)
+                    if (loggedIn != null && loggedIn.token.isNotBlank() &&
+                        loggedIn.token != mount.token
+                    ) {
+                        onMountUpdated(loggedIn)
+                        val retried = fetchFeiniuNative(
+                            loggedIn, onMountUpdated, onBatch,
+                            reloginAttempted = true
+                        )
+                        return retried.copy(
+                            updatedMount = retried.updatedMount ?: loggedIn
+                        )
                     }
-                    return emptyList<TvMediaItem>() to when (code) {
-                        401, 403 -> "登录已失效，请重新登录（认证失败）"
-                        404 -> "路径不存在，请确认飞牛影视服务已开启"
-                        else -> "读取影视库失败，请稍后重试"
+                    return TvLibraryFetchResult(
+                        emptyList(), TvLibraryFetchStatus.FAILED,
+                        "登录已失效，自动重新登录失败：$loginMsg"
+                    )
+                }
+                if (code !in 200..299) {
+                    val message = classifyHttp(
+                        code, "读取影视库",
+                        authText = "登录已失效，请重新登录（认证失败）",
+                        notFoundText = "路径不存在，请确认飞牛影视服务已开启"
+                    )
+                    return if (result.isEmpty()) {
+                        TvLibraryFetchResult(
+                            emptyList(), TvLibraryFetchStatus.FAILED, message
+                        )
+                    } else {
+                        TvLibraryFetchResult(
+                            result.toList(), TvLibraryFetchStatus.PARTIAL,
+                            "影视库读取不完整（已加载 ${result.size} 条）：$message"
+                        )
                     }
                 }
-                val obj = JSONObject(resp)
+                val obj = JSONObject(response.body)
                 val data = obj.optJSONObject("data") ?: obj
                 val list = data.optJSONArray("list") ?: data.optJSONArray("items")
                     ?: obj.optJSONArray("list")
                 if (list == null || list.length() == 0) break
+                var newIdsThisPage = 0
                 for (i in 0 until list.length()) {
                     val item = list.optJSONObject(i) ?: continue
                     val guid = listOf("guid", "id", "itemId")
                         .firstNotNullOfOrNull { k ->
                             item.optString(k).takeIf { it.isNotBlank() }
                         } ?: continue
+                    if (!seenIds.add(guid)) continue
+                    newIdsThisPage++
                     val title = listOf("title", "name", "Title")
                         .firstNotNullOfOrNull { k ->
                             item.optString(k).takeIf { it.isNotBlank() }
@@ -1405,16 +1965,24 @@ object TvMediaServerClient {
                         }.orEmpty()
                     val year = item.optInt("year", 0).takeIf { it > 0 }?.toString()
                         ?: item.optString("releaseDate").take(4)
-                            .takeIf { it.all { c -> c.isDigit() } }.orEmpty()
+                            .takeIf { it.isNotEmpty() && it.all { c -> c.isDigit() } }
+                            .orEmpty()
                     val rating = item.optDouble("rating", 0.0).takeIf { it > 0 }
-                        ?.let { String.format(java.util.Locale.US, "%.1f", it) }.orEmpty()
-                    val isSeries = item.optString("type").contains("tv", true) ||
-                        item.optInt("episodeCount", 0) > 1
+                        ?.let { String.format(java.util.Locale.US, "%.1f", it) }
+                        .orEmpty()
+                    // 分类只认服务端显式 type，不按集数猜电视剧/电影。
+                    val typeRaw = item.optString("type").lowercase()
+                    val category = when {
+                        typeRaw.contains("tv") || typeRaw.contains("series") ||
+                            typeRaw.contains("show") -> "电视剧"
+                        typeRaw.contains("movie") || typeRaw.contains("film") -> "电影"
+                        else -> ""
+                    }
                     result.add(
                         TvMediaItem(
                             id = "mount:${mount.id}:$guid",
                             title = title,
-                            category = if (isSeries) "电视剧" else "电影",
+                            category = category,
                             genre = item.optString("genre"),
                             region = item.optString("region"),
                             year = year, rating = rating,
@@ -1437,23 +2005,54 @@ object TvMediaServerClient {
                     )
                 }
                 onBatch(result.toList())
-                if (list.length() < PAGE_SIZE) break
+                if (newIdsThisPage == 0) {
+                    incomplete = true
+                    break
+                }
                 pageNum++
             }
-            if (result.isEmpty()) {
-                emptyList<TvMediaItem>() to "影视库为空"
-            } else if (result.size >= SAFETY_MAX_ITEMS) {
-                result.toList() to
-                    "影视库读取不完整（已加载 ${result.size} 条），请稍后重试"
-            } else result to null
+            when {
+                result.isEmpty() && !incomplete -> TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.SUCCESS, null
+                )
+                incomplete || result.size >= SAFETY_MAX_ITEMS ->
+                    TvLibraryFetchResult(
+                        result.toList(),
+                        if (result.isEmpty()) {
+                            TvLibraryFetchStatus.FAILED
+                        } else {
+                            TvLibraryFetchStatus.PARTIAL
+                        },
+                        "影视库读取不完整（已加载 ${result.size} 条），请稍后重试"
+                    )
+                else -> TvLibraryFetchResult(
+                    result.toList(), TvLibraryFetchStatus.SUCCESS, null
+                )
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (e: ResponseTooLargeException) {
+            if (result.isNotEmpty()) {
+                TvLibraryFetchResult(
+                    result.toList(), TvLibraryFetchStatus.PARTIAL,
+                    "影视库读取不完整（已加载 ${result.size} 条）：服务器返回数据过大，已中止"
+                )
+            } else {
+                TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.FAILED,
+                    "服务器返回数据过大，已中止"
+                )
+            }
         } catch (e: Exception) {
             if (result.isNotEmpty()) {
-                result.toList() to
+                TvLibraryFetchResult(
+                    result.toList(), TvLibraryFetchStatus.PARTIAL,
                     "影视库读取不完整（已加载 ${result.size} 条）：${tvClassifyError(e)}"
+                )
             } else {
-                emptyList<TvMediaItem>() to tvClassifyError(e)
+                TvLibraryFetchResult(
+                    emptyList(), TvLibraryFetchStatus.FAILED, tvClassifyError(e)
+                )
             }
         }
     }
@@ -1488,29 +2087,96 @@ object TvMediaServerClient {
 
     private const val PAGE_SIZE = 200
     private const val EMBY_PAGE_SIZE = 500
+    private const val EPISODE_PAGE_SIZE = 200
     // 仅防服务端分页死循环的安全上限（几万部远在此之下），撞限明示不完整。
     private const val SAFETY_MAX_ITEMS = 500_000
+    private const val MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+    private const val MAX_REDIRECTS = 5
 
+    /** 集列表结果：[failed] 区分真失败与真空（无集），失败由调用方计数回报。 */
+    private data class EpisodeResult(
+        val episodes: List<Pair<String, String>>,
+        val failed: Boolean
+    )
+
+    /**
+     * 剧集分页拉取：StartIndex/Limit 分页、isMissing=false 过滤
+     * （客户端再滤 IsMissing/虚拟条目）、终止只认空页/无新 id/
+     * 达到 TotalRecordCount；失败返回 failed=true 不静默吞。
+     * 扫描期预取保留（限并发 6，见调用方），按需拉取需 UI 批配合。
+     */
     private fun fetchEpisodes(
         mount: TvMount,
         root: String,
         seriesId: String
-    ): List<Pair<String, String>> {
-        return runCatching {
-            val user = URLEncoder.encode(mount.userId, "UTF-8")
-            val (code, body) = request(
-                mount, "$root/Shows/$seriesId/Episodes?UserId=$user&Fields=Overview",
-                headers = authHeader(mount.token)
-            )
-            if (code !in 200..299) return emptyList()
-            val items = JSONObject(body).optJSONArray("Items") ?: return emptyList()
-            (0 until items.length()).mapNotNull { i ->
-                val ep = items.optJSONObject(i) ?: return@mapNotNull null
-                val epId = ep.optString("Id")
-                if (epId.isBlank()) null
-                else ep.optString("Name", "第 ${i + 1} 集") to
-                    "$root/Videos/$epId/stream?static=true"
+    ): EpisodeResult {
+        val episodes = mutableListOf<Pair<String, String>>()
+        val seenIds = HashSet<String>()
+        var startIndex = 0
+        var totalRecordCount = -1
+        var rateLimitRetried = false
+        try {
+            while (episodes.size < SAFETY_MAX_ITEMS) {
+                val url = if (mount.type == TvMountType.JELLYFIN) {
+                    "$root/Shows/$seriesId/Episodes" +
+                        "?userId=${encodeQuery(mount.userId)}&isMissing=false" +
+                        "&fields=Overview&startIndex=$startIndex" +
+                        "&limit=$EPISODE_PAGE_SIZE"
+                } else {
+                    "$root/Shows/$seriesId/Episodes" +
+                        "?UserId=${encodeQuery(mount.userId)}&IsMissing=false" +
+                        "&Fields=Overview&StartIndex=$startIndex" +
+                        "&Limit=$EPISODE_PAGE_SIZE"
+                }
+                val response = request(mount, url, headers = authHeader(mount))
+                if (response.code == 429 && !rateLimitRetried) {
+                    rateLimitRetried = true
+                    Thread.sleep(retryAfterMs(response.headers))
+                    continue
+                }
+                if (response.code !in 200..299) {
+                    return EpisodeResult(episodes, failed = true)
+                }
+                val page = JSONObject(response.body)
+                totalRecordCount = page.optInt("TotalRecordCount", -1)
+                val items = page.optJSONArray("Items")
+                    ?: return EpisodeResult(episodes, failed = true)
+                if (items.length() == 0) break
+                var newIdsThisPage = 0
+                for (i in 0 until items.length()) {
+                    val ep = items.optJSONObject(i) ?: continue
+                    val epId = ep.optString("Id")
+                    if (epId.isBlank() || !seenIds.add(epId)) continue
+                    newIdsThisPage++
+                    if (ep.optBoolean("IsMissing", false)) continue
+                    if (ep.optString("LocationType")
+                            .equals("Virtual", true)
+                    ) {
+                        continue
+                    }
+                    val season = ep.optInt("ParentIndexNumber", 0)
+                    val index = ep.optInt("IndexNumber", 0)
+                    val name = ep.optString("Name").ifBlank {
+                        when {
+                            season > 0 && index > 0 -> "第${season}季 第${index}集"
+                            index > 0 -> "第${index}集"
+                            else -> "第 ${episodes.size + 1} 集"
+                        }
+                    }
+                    episodes.add(
+                        name to "$root/Videos/$epId/stream?static=true"
+                    )
+                }
+                startIndex += items.length()
+                if (newIdsThisPage == 0) break
+                if (totalRecordCount >= 0 && startIndex >= totalRecordCount) break
             }
-        }.getOrDefault(emptyList())
+            return EpisodeResult(episodes, failed = false)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return EpisodeResult(episodes, failed = true)
+        } catch (_: Exception) {
+            return EpisodeResult(episodes, failed = true)
+        }
     }
 }
