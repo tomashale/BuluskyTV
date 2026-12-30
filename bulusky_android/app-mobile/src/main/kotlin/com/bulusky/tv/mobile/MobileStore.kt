@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.bulusky.tv.core.LibraryNameRules
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -52,7 +53,12 @@ data class HistoryEntry(
     val durationMs: Long = 0L
 )
 
-data class LibraryEpisode(val title: String, val url: String, val headers: Map<String, String> = emptyMap())
+data class LibraryEpisode(
+    val title: String, val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    /** 同名外挂字幕地址（扫描真发现才填，空=无外挂字幕）。 */
+    val subtitleUrl: String = ""
+)
 
 data class LibraryEntry(
     val id: String,
@@ -72,7 +78,12 @@ data class LibraryEntry(
     val mediaType: String = "", // 电视剧/电影/动漫/综艺/演唱会/纪录片
     val genres: List<String> = emptyList(),
     val region: String = "",
-    val seasonCount: Int = 0
+    val seasonCount: Int = 0,
+    /** 同名外挂字幕地址（单片条目；剧集在各集 episode 内）。 */
+    val subtitleUrl: String = "",
+    /** 海报回源是否校验证书：媒体服务器挂载 verifyCert=false 时为 false，
+     *  否则自签 https 海报全被拒（v21 海报零显示根因之一）。 */
+    val posterVerifyCert: Boolean = true
 ) {
     /** 评分数值（由真实 ratingText 解析，无评分返回 0 供排序沉底）。 */
     val ratingValue: Double get() = ratingText.toDoubleOrNull() ?: 0.0
@@ -597,16 +608,54 @@ class MobileStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun saveLibrarySnapshot(items: List<LibraryEntry>): Boolean {
-        if (items.isEmpty()) return true
+    // ---- 影视库快照完整性元数据（v21 对齐 TV）：12h 策略与 partial 标注 ----
+    private val libraryMetaPrefs =
+        context.applicationContext.getSharedPreferences(
+            "bulusky_mobile_library_meta", Context.MODE_PRIVATE
+        )
+
+    /** 上次快照是否完整扫描保存；无元数据的旧快照视为未完成，触发增量续扫。 */
+    val libraryCacheComplete: Boolean
+        get() = libraryMetaPrefs.getBoolean("complete", false)
+
+    /** 最近一次完整扫描成功时刻（partial 保存不刷新）；0=从未完整扫完。 */
+    val libraryLastCompleteAtMs: Long
+        get() = libraryMetaPrefs.getLong("last_complete_at", 0L)
+
+    /**
+     * 保存影视库快照（字段级加密口径不变）。
+     * [complete]=true 仅全量扫描完整成功：刷新 lastComplete；
+     * false=partial/取消/部分失败：标未完成、不刷新 lastComplete，
+     * 下次打开显示已扫部分并后台续扫；null=用户编辑挂载后的保存，
+     * 不改变完整性元数据。空列表：complete=true 才清快照（真空库），
+     * partial 空结果绝不覆盖旧快照。
+     */
+    fun saveLibrarySnapshot(
+        items: List<LibraryEntry>, complete: Boolean? = null
+    ): Boolean {
+        if (items.isEmpty()) {
+            if (complete == true) {
+                runCatching { libraryFile.delete() }
+                runCatching {
+                    File(dir, libraryFile.name + ".bak").delete()
+                }
+                val now = System.currentTimeMillis()
+                libraryMetaPrefs.edit().putBoolean("complete", true)
+                    .putLong("saved_at", now)
+                    .putLong("last_complete_at", now).apply()
+            }
+            return true
+        }
         return try {
             val arr = JSONArray()
             items.forEach { e ->
-                // 播放/海报地址与鉴权请求头（含选集）全部密文落盘，
+                // 播放/海报/字幕地址与鉴权请求头（含选集）全部密文落盘，
                 // 重启后海报/播放直接带头，不必等重扫；加密失败抛错保留旧快照
                 arr.put(JSONObject().put("id", e.id).put("title", e.title)
                     .put("playUrlEnc", MobileCrypto.encryptField(e.playUrl))
                     .put("posterUrlEnc", MobileCrypto.encryptField(e.posterUrl))
+                    .put("subtitleUrlEnc", MobileCrypto.encryptField(e.subtitleUrl))
+                    .put("posterVerifyCert", e.posterVerifyCert)
                     .put("headersEnc", MobileCrypto.encryptField(JSONObject(e.headers).toString()))
                     .put("posterHeadersEnc", MobileCrypto.encryptField(JSONObject(e.posterHeaders).toString()))
                     .put("year", e.year).put("ratingText", e.ratingText)
@@ -617,10 +666,20 @@ class MobileStore(context: Context) {
                     .put("episodes", JSONArray().apply {
                         e.episodes.forEach { ep -> put(JSONObject().put("title", ep.title)
                             .put("urlEnc", MobileCrypto.encryptField(ep.url))
+                            .put("subtitleUrlEnc", MobileCrypto.encryptField(ep.subtitleUrl))
                             .put("headersEnc", MobileCrypto.encryptField(JSONObject(ep.headers).toString()))) }
                     }))
             }
-            atomicWrite(libraryFile, arr.toString())
+            val ok = atomicWrite(libraryFile, arr.toString())
+            if (ok && complete != null) {
+                val now = System.currentTimeMillis()
+                val edit = libraryMetaPrefs.edit()
+                    .putBoolean("complete", complete)
+                    .putLong("saved_at", now)
+                if (complete) edit.putLong("last_complete_at", now)
+                edit.apply()
+            }
+            ok
         } catch (e: Exception) {
             lastSaveError = "影视快照加密保存失败，已保留旧快照"
             false
@@ -634,11 +693,16 @@ class MobileStore(context: Context) {
             .getOrDefault(emptyMap())
     }
 
+    /**
+     * 加载快照并清洗旧缓存垃圾（v21）：推广条目剔除、纯数字/季目录
+     * 标题按播放地址路径段补真实剧名、选集自然排序（1,2,10）。
+     * 清洗只作用于展示列表，不回写覆盖快照文件（下次扫描自然刷新）。
+     */
     fun loadLibrarySnapshot(): List<LibraryEntry> {
         val text = listOf(libraryFile, File(dir, libraryFile.name + ".bak"))
             .firstOrNull { it.exists() && it.length() > 0 }
             ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() } ?: return emptyList()
-        return runCatching {
+        val loaded = runCatching {
             val arr = JSONArray(text)
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -648,13 +712,16 @@ class MobileStore(context: Context) {
                         val eo = ea.optJSONObject(j) ?: continue
                         eps.add(LibraryEpisode(eo.optString("title"),
                             MobileCrypto.decryptField(eo.optString("urlEnc").ifBlank { eo.optString("url") }),
-                            decryptHeaders(eo, "headersEnc")))
+                            decryptHeaders(eo, "headersEnc"),
+                            MobileCrypto.decryptField(eo.optString("subtitleUrlEnc"))))
                     }
                 }
                 LibraryEntry(
                     id = o.optString("id", i.toString()), title = o.optString("title", "未命名"),
                     playUrl = MobileCrypto.decryptField(o.optString("playUrlEnc").ifBlank { o.optString("playUrl") }),
                     posterUrl = MobileCrypto.decryptField(o.optString("posterUrlEnc").ifBlank { o.optString("posterUrl") }),
+                    subtitleUrl = MobileCrypto.decryptField(o.optString("subtitleUrlEnc")),
+                    posterVerifyCert = o.optBoolean("posterVerifyCert", true),
                     year = o.optString("year"), ratingText = o.optString("ratingText"),
                     overview = o.optString("overview"), subText = o.optString("subText"),
                     sourceLabel = o.optString("sourceLabel"), episodes = eps,
@@ -670,6 +737,36 @@ class MobileStore(context: Context) {
                 )
             }
         }.getOrDefault(emptyList())
+        return loaded.mapNotNull { cleanCachedEntry(it) }
+    }
+
+    /** 旧缓存单条清洗：推广剔除（null）、数字标题补名、选集自然排序。 */
+    private fun cleanCachedEntry(entry: LibraryEntry): LibraryEntry? {
+        if (LibraryNameRules.isPromoJunkName(entry.title)) return null
+        val cleanEpisodes = entry.episodes
+            .filter { !LibraryNameRules.isPromoJunkName(it.title) }
+            .sortedWith(compareBy(LibraryNameRules.naturalComparator) { it.title })
+        var title = entry.title
+        if (LibraryNameRules.isNumericEpisodeTitle(title)) {
+            // 按播放地址路径段补名：跳季目录/通用目录取真实剧名。
+            val segs = runCatching {
+                java.net.URI(entry.playUrl).rawPath.orEmpty()
+            }.getOrDefault("")
+                .trim('/').split('/').filter { it.isNotBlank() }
+                .map {
+                    runCatching {
+                        java.net.URLDecoder.decode(it, "UTF-8")
+                    }.getOrDefault(it)
+                }
+                .dropLast(1) // 末段是文件名本身
+            val derived = LibraryNameRules.seriesTitleFromSegments(segs)
+            if (derived.isNotBlank() &&
+                !LibraryNameRules.isNumericEpisodeTitle(derived)
+            ) {
+                title = derived
+            }
+        }
+        return entry.copy(title = title, episodes = cleanEpisodes)
     }
 
     private fun jsonHeaders(obj: JSONObject?): Map<String, String> {

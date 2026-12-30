@@ -3,6 +3,8 @@
 package com.bulusky.tv.tv
 
 import android.content.Intent
+import com.bulusky.tv.core.LibraryNameRules
+import com.bulusky.tv.core.LocalCrashReporter
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -143,16 +145,8 @@ internal fun tvMetaLine(item: TvMediaItem): String = listOf(
 internal fun tvAppendLibraryErrorLog(
     context: android.content.Context, where: String, e: Exception
 ) {
-    runCatching {
-        val frames = e.stackTrace.take(12).joinToString("\n") {
-            "  at ${it.className}.${it.methodName}(${it.fileName}:${it.lineNumber})"
-        }
-        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-            .format(Date())
-        java.io.File(context.filesDir, "bulusky_crash.log").appendText(
-            "[$ts] Library $where: ${e.javaClass.name}\n$frames\n---\n"
-        )
-    }
+    // v21：走 LocalCrashReporter 轮转+脱敏写入，不再无上限 append。
+    LocalCrashReporter.append(context.filesDir, "Library $where", e)
 }
 
 /**
@@ -1718,7 +1712,7 @@ internal suspend fun scanLocalTree(
         return rows
     }
 
-    suspend fun walk(docId: String, depth: Int) {
+    suspend fun walk(docId: String, depth: Int, segs: List<String> = emptyList()) {
         if (depth > 10) return
         if (!visitedDirs.add(docId)) return // 防环路/重复目录
         if (++scannedDirs > 100_000) {
@@ -1729,20 +1723,46 @@ internal suspend fun scanLocalTree(
             kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == false
         ) throw CancellationException()
         val children = listChildren(docId)
-        val posters = children.filter {
+        val posterChildren = children.filter {
             it.name.substringAfterLast('.', "").lowercase() in imageExt
-        }.associateBy { it.name.substringBeforeLast('.').lowercase() }
+        }
+        val posters = posterChildren
+            .associateBy { it.name.substringBeforeLast('.').lowercase() }
+        // 文件夹海报（poster/cover/folder 优先）：同名图缺失时回退，
+        // 此前本地扫描只有同名图，剧集目录海报全空。
+        val folderPoster = posterChildren.firstOrNull {
+            val lower = it.name.lowercase()
+            lower.contains("poster") || lower.contains("cover") ||
+                lower.contains("folder")
+        }
         for (child in children) {
             if (child.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                walk(child.docId, depth + 1)
+                walk(child.docId, depth + 1, segs + child.name)
             } else {
                 val ext = child.name.substringAfterLast('.', "").lowercase()
                 if (ext in videoExt) {
+                    // 推广垃圾过滤（保守规则同 WebDAV/手机）。
+                    if (LibraryNameRules.isPromoJunkName(
+                            child.name.substringBeforeLast('.')
+                        )
+                    ) {
+                        continue
+                    }
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(
                         treeUri, child.docId
                     )
-                    val title = child.name.substringBeforeLast('.')
-                    val poster = posters[title.lowercase()]?.let {
+                    val rawTitle = child.name.substringBeforeLast('.')
+                    // 纯数字集名补真实剧名（跳季目录/通用目录）。
+                    val title = if (
+                        LibraryNameRules.isNumericEpisodeTitle(rawTitle)
+                    ) {
+                        LibraryNameRules.seriesTitleFromSegments(segs)
+                            .ifBlank { rawTitle }
+                    } else {
+                        rawTitle
+                    }
+                    val poster = (posters[rawTitle.lowercase()]
+                        ?: folderPoster)?.let {
                         DocumentsContract.buildDocumentUriUsingTree(
                             treeUri, it.docId
                         ).toString()

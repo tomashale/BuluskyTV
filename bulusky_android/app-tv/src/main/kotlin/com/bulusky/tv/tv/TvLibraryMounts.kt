@@ -1,5 +1,7 @@
 package com.bulusky.tv.tv
 
+import com.bulusky.tv.core.LibraryNameRules
+
 import android.content.Context
 import android.util.Log
 import com.bulusky.tv.core.PlaybackUrlSafety
@@ -1169,12 +1171,49 @@ object TvLibraryCache {
             ?: return@withContext TvLibraryCacheSnapshot()
         val json = TvCrypto.decryptOrNull(enc)
             ?: return@withContext TvLibraryCacheSnapshot()
-        val items = runCatching {
+        val rawItems = runCatching {
             val arr = JSONArray(json)
             (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.let { tvMediaItemFromJson(it) }
             }
         }.getOrDefault(emptyList())
+        // 旧缓存清洗（v21，同手机口径）：推广条目剔除、纯数字/季
+        // 目录标题按播放地址路径段补真实剧名、选集自然排序。
+        // 只清洗展示列表，不回写覆盖缓存文件。
+        val items = rawItems.mapNotNull { item ->
+            if (LibraryNameRules.isPromoJunkName(item.title)) {
+                null
+            } else {
+                var title = item.title
+                if (LibraryNameRules.isNumericEpisodeTitle(title)) {
+                    val segs = runCatching {
+                        java.net.URI(item.playUrl).rawPath.orEmpty()
+                    }.getOrDefault("")
+                        .trim('/').split('/').filter { it.isNotBlank() }
+                        .map { TvWebDavConfig.percentDecode(it) }
+                        .dropLast(1)
+                    val derived =
+                        LibraryNameRules.seriesTitleFromSegments(segs)
+                    if (derived.isNotBlank() &&
+                        !LibraryNameRules.isNumericEpisodeTitle(derived)
+                    ) {
+                        title = derived
+                    }
+                }
+                item.copy(
+                    title = title,
+                    episodes = item.episodes
+                        .filter {
+                            !LibraryNameRules.isPromoJunkName(it.first)
+                        }
+                        .sortedWith(
+                            compareBy(LibraryNameRules.naturalComparator) {
+                                it.first
+                            }
+                        )
+                )
+            }
+        }
         val savedAt = sp.getLong(KEY_SAVED_AT, 0L)
         TvLibraryCacheSnapshot(
             items = items,

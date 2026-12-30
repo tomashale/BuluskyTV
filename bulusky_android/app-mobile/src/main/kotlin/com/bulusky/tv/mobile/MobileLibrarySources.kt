@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.LruCache
+import com.bulusky.tv.core.LibraryNameRules
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -32,41 +33,51 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 import javax.xml.parsers.DocumentBuilderFactory
 
-/** 海报加载：内存 + 磁盘缓存，离线可看已缓存海报；只加载真实海报地址，不造假图。 */
+/**
+ * 海报加载：内存 + 磁盘缓存，离线可看已缓存海报；只加载真实海报地址，不造假图。
+ * v21 回源修复（379 部全占位排查）：verifyCert=false 挂载的自签 https
+ * 此前海报请求不带该开关全被拒；Digest-only 服务器此前只有 Basic 头
+ * 全 401，现 401 带 Digest 挑战时真应答；重定向此前丢 Authorization，
+ * 现手动逐跳、同 origin 才带鉴权头；Emby/Jellyfin 补 X-Emby-Token。
+ * 失败只记分类日志（不含地址/凭据），供真机定位是哪一类。
+ */
 object MobilePosterLoader {
     private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
 
-    suspend fun load(context: Context, url: String, headers: Map<String, String> = emptyMap()): Bitmap? =
+    // verifyCert=false 时的 trust-all（只对该海报连接，不改全局默认）。
+    private val trustAllSocketFactory: SSLSocketFactory by lazy {
+        val trustAll = object : X509TrustManager {
+            override fun checkClientTrusted(
+                chain: Array<java.security.cert.X509Certificate>?, authType: String?
+            ) = Unit
+            override fun checkServerTrusted(
+                chain: Array<java.security.cert.X509Certificate>?, authType: String?
+            ) = Unit
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> =
+                emptyArray()
+        }
+        SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(trustAll), java.security.SecureRandom())
+        }.socketFactory
+    }
+
+    suspend fun load(
+        context: Context, url: String,
+        headers: Map<String, String> = emptyMap(),
+        verifyCert: Boolean = true
+    ): Bitmap? =
         withContext(Dispatchers.IO) {
             if (url.isBlank()) return@withContext null
             // 缓存键含鉴权头哈希：换账号/换挂载不串旧图，键不含明文凭据（v16 B2）。
             val authKey = headers.entries.sortedBy { it.key.lowercase() }
                 .joinToString("|") { "${it.key.lowercase()}=${it.value}" }
-            val cacheKey = url + "|" + sha256Short(authKey)
+            val cacheKey = url + "|" + sha256Short(authKey) +
+                if (verifyCert) "" else "|nocert"
             memoryCache.get(cacheKey)?.let { return@withContext it }
             val cacheDir = File(context.cacheDir, "bulusky_posters").apply { mkdirs() }
             val file = File(cacheDir, sha256Short(cacheKey) + ".img")
-
-            fun fetchNetwork(): ByteArray? = runCatching {
-                // 本地 SAF 海报是 content://：走 ContentResolver，不塞给 HttpURLConnection。
-                if (url.startsWith("content://") || url.startsWith("file://")) {
-                    return@runCatching context.contentResolver.openInputStream(Uri.parse(url))
-                        ?.use { it.readBytes() }
-                }
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 6000
-                    readTimeout = 8000
-                    instanceFollowRedirects = true
-                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
-                }
-                try {
-                    if (conn.responseCode in 200..299) conn.inputStream.readBytes() else null
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrNull()
 
             fun decode(bytes: ByteArray): Bitmap? {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -88,16 +99,190 @@ object MobilePosterLoader {
                 if (bmp == null) runCatching { file.delete() }
             }
             if (bmp == null) {
-                val fresh = fetchNetwork()
+                val fresh = fetchNetwork(context, url, headers, verifyCert)
                 if (fresh != null && fresh.isNotEmpty()) {
                     bmp = decode(fresh)
-                    // 只缓存能解码的真图片
-                    if (bmp != null) runCatching { file.writeBytes(fresh) }
+                    if (bmp == null) {
+                        Log.w("BuluskyPoster", "poster decode failed bytes=${fresh.size}")
+                    } else {
+                        runCatching { file.writeBytes(fresh) }
+                    }
                 }
             }
             if (bmp != null) memoryCache.put(cacheKey, bmp)
             bmp
         }
+
+    /** 有效请求头：原样 + Emby/Jellyfin 令牌头补齐（图片端点认 X-Emby-Token）。 */
+    private fun effectiveHeaders(headers: Map<String, String>): Map<String, String> {
+        val auth = headers.entries.firstOrNull {
+            it.key.equals("Authorization", true)
+        }?.value.orEmpty()
+        val token = Regex("Token=\"([^\"]+)\"").find(auth)
+            ?.groupValues?.getOrNull(1)
+        if (token.isNullOrBlank()) return headers
+        return headers + mapOf(
+            "X-Emby-Token" to token,
+            "X-MediaBrowser-Token" to token
+        )
+    }
+
+    private fun fetchNetwork(
+        context: Context, url: String,
+        headers: Map<String, String>, verifyCert: Boolean
+    ): ByteArray? {
+        if (url.startsWith("content://") || url.startsWith("file://")) {
+            return runCatching {
+                context.contentResolver.openInputStream(Uri.parse(url))
+                    ?.use { it.readBytes() }
+            }.getOrNull()
+        }
+        val origin = runCatching { URI(url) }.getOrNull() ?: return null
+        var current = url
+        var digestHeader: String? = null
+        // 手动重定向（最多 3 跳）：鉴权头只发同 origin，跨 origin 剥离。
+        for (hop in 0..3) {
+            val result = runCatching {
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    if (!verifyCert && this is HttpsURLConnection) {
+                        sslSocketFactory = trustAllSocketFactory
+                        hostnameVerifier =
+                            javax.net.ssl.HostnameVerifier { _, _ -> true }
+                    }
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    instanceFollowRedirects = false
+                    val sameOrigin = runCatching {
+                        val u = URI(current)
+                        u.scheme.equals(origin.scheme, true) &&
+                            u.host.equals(origin.host, true) &&
+                            effectivePort(u) == effectivePort(origin)
+                    }.getOrDefault(false)
+                    if (sameOrigin) {
+                        effectiveHeaders(headers).forEach { (k, v) ->
+                            setRequestProperty(k, v)
+                        }
+                        if (digestHeader != null) {
+                            setRequestProperty("Authorization", digestHeader)
+                        }
+                    }
+                }
+                try {
+                    val code = conn.responseCode
+                    when {
+                        code in 200..299 -> FetchResult.Bytes(
+                            conn.inputStream.readBytes()
+                        )
+                        code in listOf(301, 302, 307, 308) -> {
+                            val loc = conn.getHeaderField("Location")
+                            if (loc.isNullOrBlank()) FetchResult.Failed(code)
+                            else FetchResult.Redirect(
+                                URI(current).resolve(loc).toASCIIString()
+                            )
+                        }
+                        code == 401 && digestHeader == null -> {
+                            // Digest-only 服务器：用 Basic 头里的凭据应答挑战。
+                            val challenge =
+                                conn.getHeaderField("WWW-Authenticate").orEmpty()
+                            val digest = buildDigestFromBasic(
+                                headers, challenge,
+                                runCatching { URI(current).rawPath }
+                                    .getOrDefault("/")
+                            )
+                            if (digest != null) {
+                                digestHeader = digest
+                                FetchResult.Redirect(current)
+                            } else {
+                                FetchResult.Failed(code)
+                            }
+                        }
+                        else -> FetchResult.Failed(code)
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrElse { e ->
+                Log.w(
+                    "BuluskyPoster",
+                    "poster fetch failed kind=${e.javaClass.simpleName}"
+                )
+                return null
+            }
+            when (result) {
+                is FetchResult.Bytes -> return result.bytes
+                is FetchResult.Redirect -> current = result.url
+                is FetchResult.Failed -> {
+                    Log.w("BuluskyPoster", "poster http ${result.code}")
+                    return null
+                }
+            }
+        }
+        Log.w("BuluskyPoster", "poster too many redirects")
+        return null
+    }
+
+    private sealed class FetchResult {
+        class Bytes(val bytes: ByteArray) : FetchResult()
+        class Redirect(val url: String) : FetchResult()
+        class Failed(val code: Int) : FetchResult()
+    }
+
+    private fun effectivePort(uri: URI): Int =
+        if (uri.port > 0) uri.port
+        else if (uri.scheme.equals("https", true)) 443 else 80
+
+    /** 从已有 Basic 头还原凭据应答 Digest 挑战（凭据不出本机、不落日志）。 */
+    private fun buildDigestFromBasic(
+        headers: Map<String, String>, challenge: String, uriPath: String
+    ): String? {
+        if (!challenge.contains("Digest", true)) return null
+        val basic = headers.entries.firstOrNull {
+            it.key.equals("Authorization", true) &&
+                it.value.startsWith("Basic ", true)
+        }?.value?.substringAfter(' ')?.trim() ?: return null
+        val decoded = runCatching {
+            String(Base64.decode(basic, Base64.DEFAULT), Charsets.UTF_8)
+        }.getOrNull() ?: return null
+        val user = decoded.substringBefore(':')
+        val pass = decoded.substringAfter(':', "")
+        if (user.isBlank()) return null
+        fun field(name: String): String =
+            Regex(name + "\\s*=\\s*(?:\"([^\"]*)\"|([^,\\s]+))", RegexOption.IGNORE_CASE)
+                .find(challenge)?.let {
+                    it.groupValues[1].ifBlank { it.groupValues[2] }
+                }.orEmpty()
+        val realm = field("realm")
+        val nonce = field("nonce")
+        if (nonce.isBlank()) return null
+        val qop = field("qop").split(",").map { it.trim() }
+            .firstOrNull { it == "auth" }.orEmpty()
+        val opaque = field("opaque")
+        fun md5(text: String): String = MessageDigest.getInstance("MD5")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val ha1 = md5("$user:$realm:$pass")
+        val ha2 = md5("GET:$uriPath")
+        val cnonce = md5(System.nanoTime().toString() + user).take(16)
+        val response = if (qop.isNotBlank()) {
+            md5("$ha1:$nonce:00000001:$cnonce:$qop:$ha2")
+        } else {
+            md5("$ha1:$nonce:$ha2")
+        }
+        return buildString {
+            append("Digest username=\"").append(user)
+            append("\", realm=\"").append(realm)
+            append("\", nonce=\"").append(nonce)
+            append("\", uri=\"").append(uriPath)
+            append("\", response=\"").append(response).append("\"")
+            if (qop.isNotBlank()) {
+                append(", qop=").append(qop)
+                append(", nc=00000001, cnonce=\"").append(cnonce).append("\"")
+            }
+            if (opaque.isNotBlank()) {
+                append(", opaque=\"").append(opaque).append("\"")
+            }
+        }
+    }
 
     private fun sha256Short(s: String): String =
         MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
@@ -115,7 +300,8 @@ private fun basicAuthHeader(user: String, pass: String): Map<String, String> =
  */
 object MobileWebDavScanner {
     internal val videoExtRegex = Regex("\\.(mp4|mkv|avi|mov|ts|m2ts|flv|wmv|webm|rmvb|rm|iso|mpg|mpeg|m4v|3gp|f4v|vob)$", RegexOption.IGNORE_CASE)
-    internal val imageExtRegex = Regex("\\.(jpg|jpeg|png|webp)$", RegexOption.IGNORE_CASE)
+    internal val imageExtRegex = Regex("\\.(jpg|jpeg|png|webp|bmp|gif)$", RegexOption.IGNORE_CASE)
+    internal val subtitleExtRegex = Regex("\\.(srt|ass|ssa|vtt)$", RegexOption.IGNORE_CASE)
     private val yearRegex = Regex("\\b(19\\d{2}|20[0-2]\\d)\\b")
     internal val seasonEpRegex = Regex("(?:S(\\d{1,2})E(\\d{1,3})|第(\\d{1,3})[集话期]|EP?(\\d{1,3})\\b)", RegexOption.IGNORE_CASE)
 
@@ -201,12 +387,19 @@ object MobileWebDavScanner {
         return seasons.maxOrNull() ?: 1
     }
 
+    /**
+     * WebDAV 扫描。v21：推广垃圾过滤、同名外挂字幕收集、父目录
+     * 海报/NFO 回退（剧名/poster.jpg + Season 1/01.mkv 结构此前
+     * 海报全空、标题全是季目录名）、季目录补真实剧名、集数自然
+     * 排序；[onPartial] 节流回调已扫部分条目供增量上墙+落盘。
+     */
     suspend fun scan(
         mount: WebDavMount,
         maxDepth: Int = 10,
         maxVideos: Int = 100_000,
         onProgress: (foundVideos: Int) -> Unit = {},
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        onPartial: ((List<LibraryEntry>) -> Unit)? = null
     ): Pair<List<LibraryEntry>, String?> =
         withContext(Dispatchers.IO) {
             var root = rootUrl(mount)
@@ -220,10 +413,180 @@ object MobileWebDavScanner {
             val sameNamePosters = HashMap<String, String>()
             val folderNfos = HashMap<String, String>()
             val sameNameNfos = HashMap<String, String>()
+            val folderSubtitles = HashMap<String, MutableList<Pair<String, String>>>()
             var total = 0
             var firstError: String? = null
-
             var cancelled = false
+
+            val auth = basicAuthHeader(mount.username, mount.password)
+            val nfoCache = HashMap<String, NfoInfo>()
+            fun nfoFor(url: String?): NfoInfo {
+                if (url.isNullOrBlank()) return NfoInfo()
+                return nfoCache.getOrPut(url) { fetchNfo(url, mount) }
+            }
+
+            // 父目录回退：本目录无海报/NFO 时逐级向上找（季目录场景）。
+            fun ancestorLookup(
+                map: Map<String, String>, dirUrl: String
+            ): String? {
+                var cur = dirUrl.trimEnd('/')
+                while (true) {
+                    map["$cur/"]?.let { return it }
+                    map[cur]?.let { return it }
+                    val idx = cur.lastIndexOf('/')
+                    if (idx <= "https://".length) return null
+                    cur = cur.substring(0, idx)
+                }
+            }
+
+            fun subtitleFor(dirUrl: String, baseName: String): String {
+                val list = folderSubtitles[dirUrl].orEmpty()
+                if (list.isEmpty()) return ""
+                val base = baseName.lowercase()
+                val exact = list.firstOrNull { it.first == base }
+                if (exact != null) return exact.second
+                // 变体：片名.chs.srt / 片名.zh.srt / 片名_简体.ass，简中优先。
+                val variants = list.filter { (name, _) ->
+                    name.startsWith(base) &&
+                        name.getOrNull(base.length) in listOf('.', '_', '-', ' ')
+                }
+                return variants.firstOrNull { (name, _) ->
+                    listOf("chs", "zh", "简", "sc").any { name.contains(it) }
+                }?.second ?: variants.firstOrNull()?.second.orEmpty()
+            }
+
+            fun buildEntries(): List<LibraryEntry> {
+                val result = mutableListOf<LibraryEntry>()
+                for ((dirUrl, rawList) in folderVideos) {
+                    val videos = rawList.sortedWith(
+                        compareBy(LibraryNameRules.naturalComparator) { it.name }
+                    )
+                    val segs = runCatching { URI(dirUrl).rawPath }
+                        .getOrDefault("")
+                        .trim('/').split('/').filter { it.isNotBlank() }
+                        .map {
+                            runCatching { URLDecoder.decode(it, "UTF-8") }
+                                .getOrDefault(it)
+                        }
+                    val folderTitle = segs.lastOrNull() ?: "影视资源"
+                    // 真实剧名：跳季目录/通用目录（Season 1 不是片名）。
+                    val seriesTitle =
+                        LibraryNameRules.seriesTitleFromSegments(segs)
+                            .ifBlank { folderTitle }
+                    val episodeLike = videos.count {
+                        isEpisodeLikeName(it.name.substringBeforeLast('.'))
+                    }
+                    val looksLikeSeries = videos.size >= 2 &&
+                        (videos.any { seasonEpRegex.containsMatchIn(it.name) } ||
+                            episodeLike * 2 >= videos.size)
+                    if (looksLikeSeries) {
+                        val nfo = nfoFor(
+                            folderNfos[dirUrl]
+                                ?: ancestorLookup(folderNfos, dirUrl)
+                        )
+                        val poster = ancestorLookup(folderPosters, dirUrl)
+                            ?: resolveThumb(nfo.thumb, dirUrl)
+                        result.add(
+                            LibraryEntry(
+                                id = "${mount.mountKey()}:webdav:$dirUrl",
+                                title = nfo.title.ifBlank {
+                                    cleanTitle(seriesTitle)
+                                },
+                                playUrl = videos.first().fullUrl,
+                                posterUrl = poster,
+                                posterHeaders = auth,
+                                year = nfo.year.ifBlank {
+                                    extractYear(seriesTitle) ?: ""
+                                },
+                                ratingText = nfo.rating,
+                                overview = nfo.plot,
+                                subText = "共 ${videos.size} 集",
+                                sourceLabel = "WebDAV",
+                                headers = auth,
+                                episodes = videos.map {
+                                    LibraryEpisode(
+                                        episodeLabel(
+                                            it.name.substringBeforeLast('.')
+                                        ),
+                                        it.fullUrl, auth,
+                                        subtitleFor(
+                                            dirUrl,
+                                            it.name.substringBeforeLast('.')
+                                        )
+                                    )
+                                },
+                                updatedAt = videos.maxOfOrNull { it.modifiedMs }
+                                    ?.takeIf { it > 0L }
+                                    ?: System.currentTimeMillis(),
+                                mediaType = nfo.mediaType.ifBlank {
+                                    mediaTypeFromPath(segs, "电视剧")
+                                },
+                                genres = nfo.genres,
+                                region = nfo.region.ifBlank {
+                                    regionFromPath(segs)
+                                },
+                                seasonCount = seasonCountOf(
+                                    videos.map { it.name }
+                                )
+                            )
+                        )
+                    } else {
+                        for (v in videos) {
+                            val baseName = v.name.substringBeforeLast('.')
+                            val nfo = nfoFor(
+                                sameNameNfos[dirUrl + "|" + baseName.lowercase()]
+                                    ?: folderNfos[dirUrl]
+                            )
+                            val poster = sameNamePosters[
+                                dirUrl + "|" + baseName.lowercase()
+                            ] ?: folderPosters[dirUrl]
+                                ?: resolveThumb(nfo.thumb, dirUrl)
+                            result.add(
+                                LibraryEntry(
+                                    id = "${mount.mountKey()}:webdav:${v.fullUrl}",
+                                    title = nfo.title.ifBlank {
+                                        titleOrFolder(
+                                            baseName, seriesTitle, segs
+                                        )
+                                    },
+                                    playUrl = v.fullUrl,
+                                    posterUrl = poster,
+                                    posterHeaders = auth,
+                                    subtitleUrl = subtitleFor(dirUrl, baseName),
+                                    year = nfo.year.ifBlank {
+                                        extractYear(baseName)
+                                            ?: extractYear(seriesTitle) ?: ""
+                                    },
+                                    ratingText = nfo.rating,
+                                    overview = nfo.plot,
+                                    subText = listOf(
+                                        nfo.year.ifBlank {
+                                            extractYear(baseName) ?: ""
+                                        },
+                                        inferQuality(baseName)
+                                    ).filter { it.isNotBlank() }
+                                        .joinToString(" · "),
+                                    sourceLabel = "WebDAV",
+                                    headers = auth,
+                                    updatedAt = v.modifiedMs
+                                        .takeIf { it > 0L }
+                                        ?: System.currentTimeMillis(),
+                                    mediaType = nfo.mediaType.ifBlank {
+                                        mediaTypeFromPath(segs + baseName, "电影")
+                                    },
+                                    genres = nfo.genres,
+                                    region = nfo.region.ifBlank {
+                                        regionFromPath(segs)
+                                    }
+                                )
+                            )
+                        }
+                    }
+                }
+                return result
+            }
+
+            var lastPartialMs = 0L
             while (queue.isNotEmpty() && total < maxVideos) {
                 if (isCancelled()) { cancelled = true; break }
                 val (currentUrl, depth) = queue.removeFirst()
@@ -272,94 +635,39 @@ object MobileWebDavScanner {
                                 folderNfos[currentUrl] = entry.fullUrl
                             }
                         }
+                        subtitleExtRegex.containsMatchIn(entry.name) -> {
+                            folderSubtitles.getOrPut(currentUrl) { mutableListOf() }
+                                .add(
+                                    entry.name.substringBeforeLast('.')
+                                        .lowercase() to entry.fullUrl
+                                )
+                        }
                         videoExtRegex.containsMatchIn(entry.name) -> {
+                            // 推广垃圾过滤（保守规则见 LibraryNameRules）。
+                            if (LibraryNameRules.isPromoJunkName(
+                                    entry.name.substringBeforeLast('.')
+                                )
+                            ) {
+                                continue
+                            }
                             folderVideos.getOrPut(currentUrl) { mutableListOf() }.add(entry)
                             total++
                             if (total >= maxVideos) break
                         }
                     }
                 }
-            }
-
-            val auth = basicAuthHeader(mount.username, mount.password)
-            val nfoCache = HashMap<String, NfoInfo>()
-            fun nfoFor(url: String?): NfoInfo {
-                if (url.isNullOrBlank()) return NfoInfo()
-                return nfoCache.getOrPut(url) { fetchNfo(url, mount) }
-            }
-
-            val result = mutableListOf<LibraryEntry>()
-            for ((dirUrl, rawList) in folderVideos) {
-                val videos = rawList.sortedBy { it.name.lowercase() }
-                val segs = runCatching { URI(dirUrl).rawPath }.getOrDefault("")
-                    .trim('/').split('/').filter { it.isNotBlank() }
-                    .map { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                val folderTitle = segs.lastOrNull() ?: "影视资源"
-                // v16 B1：纯数字集名（01.mkv）也聚合——同文件夹多视频且多数为集名形态
-                // （SxxExx/第X集/EPx/纯数字/数字结尾）即按剧集聚合，标题回退文件夹名，
-                // 不再逐文件成条、标题全是 "01"。
-                val episodeLike = videos.count { isEpisodeLikeName(it.name.substringBeforeLast('.')) }
-                val looksLikeSeries = videos.size >= 2 &&
-                    (videos.any { seasonEpRegex.containsMatchIn(it.name) } ||
-                        episodeLike * 2 >= videos.size)
-                if (looksLikeSeries) {
-                    val nfo = nfoFor(folderNfos[dirUrl])
-                    val poster = folderPosters[dirUrl] ?: resolveThumb(nfo.thumb, dirUrl)
-                    result.add(
-                        LibraryEntry(
-                            id = "${mount.mountKey()}:webdav:$dirUrl",
-                            title = nfo.title.ifBlank { cleanTitle(folderTitle) },
-                            playUrl = videos.first().fullUrl,
-                            posterUrl = poster,
-                            posterHeaders = auth,
-                            year = nfo.year.ifBlank { extractYear(folderTitle) ?: "" },
-                            ratingText = nfo.rating,
-                            overview = nfo.plot,
-                            subText = "共 ${videos.size} 集",
-                            sourceLabel = "WebDAV",
-                            headers = auth,
-                            episodes = videos.map { LibraryEpisode(episodeLabel(it.name.substringBeforeLast('.')), it.fullUrl, auth) },
-                            // 真实更新时间：最新一集的 getlastmodified；服务器不给才回退扫描时刻
-                            updatedAt = videos.maxOfOrNull { it.modifiedMs }?.takeIf { it > 0L }
-                                ?: System.currentTimeMillis(),
-                            mediaType = nfo.mediaType.ifBlank {
-                                mediaTypeFromPath(segs, "电视剧")
-                            },
-                            genres = nfo.genres,
-                            region = nfo.region.ifBlank { regionFromPath(segs) },
-                            seasonCount = seasonCountOf(videos.map { it.name })
-                        )
-                    )
-                } else {
-                    for (v in videos) {
-                        val baseName = v.name.substringBeforeLast('.')
-                        val nfo = nfoFor(sameNameNfos[dirUrl + "|" + baseName.lowercase()] ?: folderNfos[dirUrl])
-                        val poster = sameNamePosters[dirUrl + "|" + baseName.lowercase()] ?: folderPosters[dirUrl] ?: resolveThumb(nfo.thumb, dirUrl)
-                        result.add(
-                            LibraryEntry(
-                                id = "${mount.mountKey()}:webdav:${v.fullUrl}",
-                                title = nfo.title.ifBlank { titleOrFolder(baseName, folderTitle, segs) },
-                                playUrl = v.fullUrl,
-                                posterUrl = poster,
-                                posterHeaders = auth,
-                                year = nfo.year.ifBlank { extractYear(baseName) ?: extractYear(folderTitle) ?: "" },
-                                ratingText = nfo.rating,
-                                overview = nfo.plot,
-                                subText = listOf(nfo.year.ifBlank { extractYear(baseName) ?: "" }, inferQuality(baseName))
-                                    .filter { it.isNotBlank() }.joinToString(" · "),
-                                sourceLabel = "WebDAV",
-                                headers = auth,
-                                updatedAt = v.modifiedMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
-                                mediaType = nfo.mediaType.ifBlank {
-                                    mediaTypeFromPath(segs + baseName, "电影")
-                                },
-                                genres = nfo.genres,
-                                region = nfo.region.ifBlank { regionFromPath(segs) }
-                            )
-                        )
+                // partial 节流回调（8 秒）：已扫部分增量上墙+落盘，
+                // 崩溃/退出后下次显示已扫部分，不从零开始。
+                if (onPartial != null && folderVideos.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastPartialMs >= 8_000L) {
+                        lastPartialMs = now
+                        runCatching { onPartial(buildEntries()) }
                     }
                 }
             }
+
+            val result = buildEntries()
             val note = when {
                 cancelled -> "扫描已取消，已显示已发现的 ${result.size} 部"
                 total >= maxVideos -> "影片数量超过安全上限 $maxVideos 部，已显示前 ${result.size} 部"
@@ -631,9 +939,13 @@ object MobileWebDavScanner {
             cleaned.matches(Regex("^(EP?|第)?\\s*\\d{1,3}[集话期]?$", RegexOption.IGNORE_CASE))
         if (!numericOnly) return cleaned
         val folderClean = cleanTitle(folderTitle)
-        if (folderClean.isNotBlank() && !folderClean.all { it.isDigit() }) return folderClean
-        val parent = segs.getOrNull(segs.size - 2)?.let { cleanTitle(it) }.orEmpty()
-        return parent.ifBlank { cleaned.ifBlank { baseName } }
+        if (folderClean.isNotBlank() &&
+            !LibraryNameRules.isNumericEpisodeTitle(folderClean) &&
+            !LibraryNameRules.isGenericDirName(folderClean)
+        ) return folderClean
+        // 季目录/通用目录不是片名：逐级向上取真实剧名。
+        val derived = LibraryNameRules.seriesTitleFromSegments(segs)
+        return derived.ifBlank { cleaned.ifBlank { baseName } }
     }
 
     /** NFO thumb 相对路径按挂载目录解析（带同一组鉴权头加载），绝对地址原样。 */
@@ -816,6 +1128,8 @@ object MobileMediaServerClient {
             for (item in rawItems) {
                 val id = item.optString("Id")
                 val name = item.optString("Name", "未命名")
+                // 推广垃圾过滤与 WebDAV 同口径（保守强规则）。
+                if (LibraryNameRules.isPromoJunkName(name)) continue
                 val type = item.optString("Type")
                 if (id.isBlank()) continue
                 val poster = "$root/Items/$id/Images/Primary"
@@ -846,6 +1160,7 @@ object MobileMediaServerClient {
                             id = "${mount.mountKey()}:mediaserver:$id", title = name,
                             playUrl = episodes.firstOrNull()?.url.orEmpty(),
                             posterUrl = poster, posterHeaders = playHeaders,
+                            posterVerifyCert = mount.verifyCert,
                             year = year, ratingText = rating,
                             overview = item.optString("Overview"),
                             subText = if (episodes.isNotEmpty()) "共 ${episodes.size} 集" else "剧集",
@@ -861,6 +1176,7 @@ object MobileMediaServerClient {
                             id = "${mount.mountKey()}:mediaserver:$id", title = name,
                             playUrl = "$root/Videos/$id/stream?static=true",
                             posterUrl = poster, posterHeaders = playHeaders,
+                            posterVerifyCert = mount.verifyCert,
                             year = year, ratingText = rating,
                             overview = item.optString("Overview"),
                             subText = year, sourceLabel = mount.type,
@@ -990,6 +1306,10 @@ object MobileLocalScanner {
         val sameNamePosters = HashMap<String, String>()
         val folderNfos = HashMap<String, String>()
         val sameNameNfos = HashMap<String, String>()
+        val folderSubtitles = HashMap<String, MutableList<Pair<String, String>>>()
+        // 按路径分段键的海报/NFO：季目录向父目录回退（content uri 无父子关系可算）。
+        val postersBySegPath = HashMap<String, String>()
+        val nfosBySegPath = HashMap<String, String>()
         var total = 0
         var firstError: String? = null
 
@@ -1016,16 +1336,37 @@ object MobileLocalScanner {
                             child.uri.toString()
                         if (!folderPosters.containsKey(dirKey) ||
                             lower.contains("poster") || lower.contains("cover") || lower.contains("folder")
-                        ) folderPosters[dirKey] = child.uri.toString()
+                        ) {
+                            folderPosters[dirKey] = child.uri.toString()
+                            postersBySegPath[segs.joinToString("/")] =
+                                child.uri.toString()
+                        }
                     }
                     name.endsWith(".nfo", true) -> {
                         val base = name.substringBeforeLast('.').lowercase()
                         sameNameNfos[dirKey + "|" + base] = child.uri.toString()
                         if (base in listOf("movie", "tvshow", "folder", "index") ||
                             !folderNfos.containsKey(dirKey)
-                        ) folderNfos[dirKey] = child.uri.toString()
+                        ) {
+                            folderNfos[dirKey] = child.uri.toString()
+                            nfosBySegPath[segs.joinToString("/")] =
+                                child.uri.toString()
+                        }
+                    }
+                    MobileWebDavScanner.subtitleExtRegex.containsMatchIn(name) -> {
+                        folderSubtitles.getOrPut(dirKey) { mutableListOf() }
+                            .add(
+                                name.substringBeforeLast('.').lowercase() to
+                                    child.uri.toString()
+                            )
                     }
                     MobileWebDavScanner.videoExtRegex.containsMatchIn(name) -> {
+                        if (LibraryNameRules.isPromoJunkName(
+                                name.substringBeforeLast('.')
+                            )
+                        ) {
+                            continue
+                        }
                         folderVideos.getOrPut(dirKey) { mutableListOf() }
                             .add(LocalFile(name, child.uri.toString(), child.lastModified()))
                         folderSegs[dirKey] = segs
@@ -1052,11 +1393,38 @@ object MobileLocalScanner {
             }
         }
 
+        fun ancestorBySegs(
+            map: Map<String, String>, segs: List<String>
+        ): String? {
+            var cur = segs
+            while (cur.isNotEmpty()) {
+                map[cur.joinToString("/")]?.let { return it }
+                cur = cur.dropLast(1)
+            }
+            return null
+        }
+        fun localSubtitleFor(dirKey: String, baseName: String): String {
+            val list = folderSubtitles[dirKey].orEmpty()
+            val base = baseName.lowercase()
+            list.firstOrNull { it.first == base }?.let { return it.second }
+            val variants = list.filter { (name, _) ->
+                name.startsWith(base) &&
+                    name.getOrNull(base.length) in listOf('.', '_', '-', ' ')
+            }
+            return variants.firstOrNull { (name, _) ->
+                listOf("chs", "zh", "简", "sc").any { name.contains(it) }
+            }?.second ?: variants.firstOrNull()?.second.orEmpty()
+        }
+
         val result = mutableListOf<LibraryEntry>()
         for ((dirKey, rawList) in folderVideos) {
-            val videos = rawList.sortedBy { it.name.lowercase() }
+            val videos = rawList.sortedWith(
+                compareBy(LibraryNameRules.naturalComparator) { it.name }
+            )
             val segs = folderSegs[dirKey].orEmpty()
             val folderTitle = segs.lastOrNull { it.isNotBlank() } ?: "本地影视"
+            val seriesTitle = LibraryNameRules
+                .seriesTitleFromSegments(segs).ifBlank { folderTitle }
             val episodeLike = videos.count {
                 MobileWebDavScanner.isEpisodeLikeName(it.name.substringBeforeLast('.'))
             }
@@ -1064,14 +1432,17 @@ object MobileLocalScanner {
                 (videos.any { MobileWebDavScanner.seasonEpRegex.containsMatchIn(it.name) } ||
                     episodeLike * 2 >= videos.size)
             if (looksLikeSeries) {
-                val nfo = nfoFor(folderNfos[dirKey])
+                val nfo = nfoFor(
+                    folderNfos[dirKey] ?: ancestorBySegs(nfosBySegPath, segs)
+                )
                 result.add(
                     LibraryEntry(
                         id = "${mount.mountKey()}:local:$dirKey",
-                        title = nfo.title.ifBlank { MobileWebDavScanner.cleanTitle(folderTitle) },
+                        title = nfo.title.ifBlank { MobileWebDavScanner.cleanTitle(seriesTitle) },
                         playUrl = videos.first().uri,
-                        posterUrl = folderPosters[dirKey].orEmpty(),
-                        year = nfo.year.ifBlank { MobileWebDavScanner.extractYear(folderTitle) ?: "" },
+                        posterUrl = folderPosters[dirKey]
+                            ?: ancestorBySegs(postersBySegPath, segs).orEmpty(),
+                        year = nfo.year.ifBlank { MobileWebDavScanner.extractYear(seriesTitle) ?: "" },
                         ratingText = nfo.rating,
                         overview = nfo.plot,
                         subText = "共 ${videos.size} 集",
@@ -1079,7 +1450,10 @@ object MobileLocalScanner {
                         episodes = videos.map {
                             LibraryEpisode(
                                 MobileWebDavScanner.episodeLabel(it.name.substringBeforeLast('.')),
-                                it.uri
+                                it.uri, emptyMap(),
+                                localSubtitleFor(
+                                    dirKey, it.name.substringBeforeLast('.')
+                                )
                             )
                         },
                         updatedAt = videos.maxOfOrNull { it.modifiedMs }?.takeIf { it > 0L }
@@ -1102,11 +1476,12 @@ object MobileLocalScanner {
                         LibraryEntry(
                             id = "${mount.mountKey()}:local:${v.uri}",
                             title = nfo.title.ifBlank {
-                                MobileWebDavScanner.titleOrFolder(baseName, folderTitle, segs)
+                                MobileWebDavScanner.titleOrFolder(baseName, seriesTitle, segs)
                             },
                             playUrl = v.uri,
                             posterUrl = sameNamePosters[dirKey + "|" + baseName.lowercase()]
                                 ?: folderPosters[dirKey].orEmpty(),
+                            subtitleUrl = localSubtitleFor(dirKey, baseName),
                             year = nfo.year.ifBlank {
                                 MobileWebDavScanner.extractYear(baseName)
                                     ?: MobileWebDavScanner.extractYear(folderTitle) ?: ""

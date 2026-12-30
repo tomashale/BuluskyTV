@@ -347,7 +347,10 @@ public static class WebDavLibraryService
         foreach (var kv in folderVideos)
         {
             var dirUrl = kv.Key;
-            var videos = kv.Value.OrderBy(v => v.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            var videos = kv.Value
+                .Where(v => !IsPromoName(v.Name))
+                .OrderBy(v => v.Name, NaturalNameComparer.Instance).ToList();
+            if (videos.Count == 0) continue;
             folderPosters.TryGetValue(dirUrl, out var posterUrl);
             string? backdropUrl = null;
             folderBackdrops?.TryGetValue(dirUrl, out backdropUrl);
@@ -399,6 +402,9 @@ public static class WebDavLibraryService
                     idx++;
                 }
 
+                episodes = episodes
+                    .OrderBy(x => x.Season).ThenBy(x => x.Episode)
+                    .ThenBy(x => x.Name, NaturalNameComparer.Instance).ToList();
                 var seasons = episodes.Select(x => x.Season).Distinct().Count();
                 var year = ExtractYear(folderTitle) ?? ExtractYear(videos[0].Name) ?? "";
                 var cat = InferCategory(fullPathText, true);
@@ -440,7 +446,7 @@ public static class WebDavLibraryService
 
                     var newItem = new MediaCatalogItem
                     {
-                        Title = CleanTitle(baseName),
+                        Title = TitleOrFolder(CleanTitle(baseName), folderTitle),
                         Category = cat,
                         Genre = InferGenre(fullPathText + "/" + baseName),
                         Region = InferRegion(fullPathText + "/" + baseName),
@@ -630,6 +636,69 @@ public static class WebDavLibraryService
         return string.IsNullOrWhiteSpace(s) ? raw : s;
     }
 
+    // v21: conservative promo markers + junk/01 title fallback + natural
+    // episode order, same口径 as Linux LibraryLogic. Markers are phrases
+    // that are never a real work title; longer real names are untouched.
+    private static readonly string[] PromoMarkers =
+    {
+        "最新地址", "发布页", "防迷路", "永久地址", "备用地址", "回家地址",
+        "推广链接", "广告推广", "免费观看地址", "官网地址",
+    };
+
+    private static bool IsPromoName(string name) =>
+        PromoMarkers.Any(m => (name ?? "").Contains(m, StringComparison.Ordinal));
+
+    private static bool IsJunkTitle(string title)
+    {
+        var s = (title ?? "").Trim();
+        if (s.Length == 0 || IsPromoName(s)) return true;
+        if (s.All(c => char.IsDigit(c) || char.IsPunctuation(c) || char.IsWhiteSpace(c)))
+            return true;
+        return s is "来自链接分享" or "链接分享" or "电影和电视剧" or "未命名"
+            or "无标题" or "unknown" or "untitled" or "video" or "movie";
+    }
+
+    /// <summary>01/promo/junk file title falls back to the real parent
+    /// folder title; never fabricated metadata.</summary>
+    private static string TitleOrFolder(string cleaned, string folderTitle)
+    {
+        if (!IsJunkTitle(cleaned)) return cleaned;
+        var folder = CleanTitle(folderTitle ?? "");
+        return IsJunkTitle(folder) ? cleaned : folder;
+    }
+
+    /// <summary>Natural (numeric-aware) name comparer: 第2集 before 第10集,
+    /// S01E2 before S01E10. Digit runs compare by value.</summary>
+    private sealed class NaturalNameComparer : IComparer<string>
+    {
+        public static readonly NaturalNameComparer Instance = new();
+        public int Compare(string? x, string? y)
+        {
+            x ??= ""; y ??= "";
+            int i = 0, j = 0;
+            while (i < x.Length && j < y.Length)
+            {
+                if (char.IsDigit(x[i]) && char.IsDigit(y[j]))
+                {
+                    int si = i, sj = j;
+                    while (i < x.Length && char.IsDigit(x[i])) i++;
+                    while (j < y.Length && char.IsDigit(y[j])) j++;
+                    var nx = x[si..i].TrimStart('0');
+                    var ny = y[sj..j].TrimStart('0');
+                    if (nx.Length != ny.Length) return nx.Length.CompareTo(ny.Length);
+                    var byDigits = string.CompareOrdinal(nx, ny);
+                    if (byDigits != 0) return byDigits;
+                    continue;
+                }
+                var c = char.ToLowerInvariant(x[i]).CompareTo(char.ToLowerInvariant(y[j]));
+                if (c != 0) return c;
+                i++; j++;
+            }
+            var byLen = (x.Length - i).CompareTo(y.Length - j);
+            return byLen != 0 ? byLen : string.CompareOrdinal(x, y);
+        }
+    }
+
     private static string? ExtractYear(string text)
     {
         var m = YearRegex.Match(text);
@@ -782,7 +851,9 @@ public static class WebDavLibraryService
             List<(string Name, string Url)>? images = null;
             folderImages?.TryGetValue(kv.Key, out images);
             var folderName = Path.GetFileName(kv.Key.TrimEnd('\\', '/'));
-            foreach (var v in kv.Value)
+            foreach (var v in kv.Value
+                .Where(v => !IsPromoName(v.Name))
+                .OrderBy(v => v.Name, NaturalNameComparer.Instance))
             {
                 var baseName = Path.GetFileNameWithoutExtension(v.Name);
                 var year = ExtractYear(baseName) ?? ExtractYear(folderName) ?? "";
@@ -796,7 +867,7 @@ public static class WebDavLibraryService
                 if (string.IsNullOrWhiteSpace(ownBackdrop) && !string.IsNullOrWhiteSpace(ownMeta?.BackdropUrl)) ownBackdrop = ownMeta!.BackdropUrl;
                 var newItem = new MediaCatalogItem
                 {
-                    Title = CleanTitle(baseName),
+                    Title = TitleOrFolder(CleanTitle(baseName), folderName),
                     Category = InferCategory(kv.Key + "/" + baseName, SeasonEpRegex.IsMatch(baseName)),
                     Genre = InferGenre(kv.Key + "/" + baseName),
                     Region = InferRegion(kv.Key + "/" + baseName),

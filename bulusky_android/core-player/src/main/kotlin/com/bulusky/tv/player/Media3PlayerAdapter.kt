@@ -9,6 +9,7 @@ import android.os.Build
 import android.view.Display
 import android.view.WindowManager
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -353,6 +354,7 @@ class Media3PlayerAdapter(
     private var lastVerifyCert: Boolean = true
     private var lastDigestUsername: String = ""
     private var lastDigestPassword: String = ""
+    private var lastSubtitleUrl: String = ""
     // 黑屏有声分类去重键（代次+地址）：HLS onTracksChanged 高频触发，
     // 同一次播放只上报一次；视频轨恢复选中或切台后复位。
     private var lastVideoUnsupportedKey: String? = null
@@ -407,7 +409,16 @@ class Media3PlayerAdapter(
         exoPlayer?.let { applyStoredPreferencesTo(it) }
     }
     private var preferredPlaybackSpeed: Float = 1.0f
+    /**
+     * 杜比视界策略（v21 真接线，此前变量从未被消费）：OFF 或 HDR
+     * 直通关闭时轨道选择优先 HEVC/AVC（避开 DV 轨黑屏），
+     * AUTO/ON 时优先 DV 轨；只是轨道偏好排序，不造假输出。
+     */
     var dolbyVisionMode: DolbyVisionMode = DolbyVisionMode.AUTO
+        set(value) {
+            field = value
+            exoPlayer?.let { applyStoredPreferencesTo(it) }
+        }
     private var bufferMode: String = preferredBufferMode
 
     /**
@@ -439,7 +450,8 @@ class Media3PlayerAdapter(
         if (wasAdapterPlayback && resumeChannel != null) {
             playChannelInternal(
                 resumeChannel, lastUaOverride,
-                lastVerifyCert, lastDigestUsername, lastDigestPassword
+                lastVerifyCert, lastDigestUsername, lastDigestPassword,
+                lastSubtitleUrl
             )
             exoPlayer?.let { player ->
                 if (!resumeIsLive && resumePositionMs > 0L) {
@@ -465,6 +477,16 @@ class Media3PlayerAdapter(
             )
             .build()
             .also { player ->
+                // 音频焦点（v21）：来电/其他应用抢焦点时 Media3 按
+                // 策略暂停（transient）或降音（can-duck），焦点恢复
+                // 且此前在播时自动续播；用户手动暂停不被误恢复。
+                player.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build(),
+                    true
+                )
                 player.addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         // 成功起播后清掉该 URL 的软解重试标记，后续再失败可再次重试。
@@ -513,7 +535,7 @@ class Media3PlayerAdapter(
                                     playChannelInternal(
                                         ch, BROWSER_USER_AGENT,
                                         lastVerifyCert, lastDigestUsername,
-                                        lastDigestPassword
+                                        lastDigestPassword, lastSubtitleUrl
                                     )
                                 }
                             }
@@ -534,7 +556,7 @@ class Media3PlayerAdapter(
                                     playChannelInternal(
                                         ch, lastUaOverride,
                                         lastVerifyCert, lastDigestUsername,
-                                        lastDigestPassword
+                                        lastDigestPassword, lastSubtitleUrl
                                     )
                                 }
                             }
@@ -705,10 +727,19 @@ class Media3PlayerAdapter(
         builder.setPreferredTextLanguage(
             preferredTextLanguagePref.ifBlank { null }
         )
-        if (!hdrPassthroughEnabled) {
-            builder.setPreferredVideoMimeTypes("video/avc", "video/hevc")
+        if (!hdrPassthroughEnabled ||
+            dolbyVisionMode == DolbyVisionMode.OFF
+        ) {
+            // 关闭 DV/HDR 直通：优先 HEVC 基础层/AVC，避开 DV 轨。
+            builder.setPreferredVideoMimeTypes(
+                MimeTypes.VIDEO_H265, MimeTypes.VIDEO_H264
+            )
         } else {
-            builder.setPreferredVideoMimeTypes()
+            // AUTO/ON：DV 轨优先，其后 HEVC/AVC 兜底。
+            builder.setPreferredVideoMimeTypes(
+                MimeTypes.VIDEO_DOLBY_VISION,
+                MimeTypes.VIDEO_H265, MimeTypes.VIDEO_H264
+            )
         }
         builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, audioTrackDisabled)
         player.trackSelectionParameters = builder.build()
@@ -833,11 +864,14 @@ class Media3PlayerAdapter(
         rawChannel: Channel,
         verifyCert: Boolean = true,
         digestUsername: String = "",
-        digestPassword: String = ""
+        digestPassword: String = "",
+        // 外挂字幕地址（扫描同名真发现才传，空=无）；与视频共用
+        // 同一数据源工厂，鉴权头/证书/Digest 口径一致。
+        subtitleUrl: String = ""
     ) {
         playChannelInternal(
             rawChannel, uaOverride = null,
-            verifyCert, digestUsername, digestPassword
+            verifyCert, digestUsername, digestPassword, subtitleUrl
         )
     }
 
@@ -846,7 +880,8 @@ class Media3PlayerAdapter(
         uaOverride: String?,
         verifyCert: Boolean = true,
         digestUsername: String = "",
-        digestPassword: String = ""
+        digestPassword: String = "",
+        subtitleUrl: String = ""
     ) {
         // URL 注入拒绝（第十四节第 6 项）：file:// 等非播放 scheme、控制字符
         // 一律不交给播放引擎；content:// 本地 SAF 挂载放行。
@@ -885,6 +920,10 @@ class Media3PlayerAdapter(
         lastVerifyCert = verifyCert
         lastDigestUsername = effectiveDigestUser
         lastDigestPassword = effectiveDigestPass
+        // 重建恢复（缓冲改档/换 UA/软解）不丢外挂字幕：内部重试
+        // 传空时沿用上次字幕，新播放显式传空才清除由调用方决定——
+        // playChannel 公开入口恒传参，故此处直接赋值。
+        lastSubtitleUrl = subtitleUrl
         lastVideoUnsupportedKey = null
         val wantSoft = when (decodeMode()) {
             "software" -> true
@@ -923,14 +962,46 @@ class Media3PlayerAdapter(
         // 本地挂载条目因此能真播，不再把 content:// 塞给只支持 http 的 OkHttp。
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
+        val mediaItemBuilder = MediaItem.Builder()
+            .setUri(channel.streamUrl)
+        val subMime = subtitleMimeType(subtitleUrl)
+        if (subtitleUrl.isNotBlank() && subMime != null &&
+            PlaybackUrlSafety.validateStreamUrl(
+                subtitleUrl, allowLocalContent = true
+            ).ok
+        ) {
+            mediaItemBuilder.setSubtitleConfigurations(
+                listOf(
+                    MediaItem.SubtitleConfiguration.Builder(
+                        android.net.Uri.parse(subtitleUrl)
+                    )
+                        .setMimeType(subMime)
+                        .setLanguage("zh")
+                        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                        .build()
+                )
+            )
+        }
         val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
-            .createMediaSource(MediaItem.fromUri(channel.streamUrl))
+            .createMediaSource(mediaItemBuilder.build())
 
         player.stop()
         player.clearMediaItems()
         player.setMediaSource(mediaSource)
         player.prepare()
         player.playWhenReady = true
+    }
+
+    /** 外挂字幕 MIME（按扩展名，忽略查询串）；不支持返回 null 不挂载。 */
+    private fun subtitleMimeType(url: String): String? {
+        val path = url.substringBefore('?').lowercase()
+        return when {
+            path.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
+            path.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+            path.endsWith(".ass") || path.endsWith(".ssa") ->
+                MimeTypes.TEXT_SSA
+            else -> null
+        }
     }
 
     /**

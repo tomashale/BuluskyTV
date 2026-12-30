@@ -93,8 +93,8 @@ public struct MediaPosterWallView: View {
             q.isEmpty || BuluskyTitleFilter.displayTitle($0.title).lowercased().contains(q)
         }
         switch sortMode {
-        case .nameAsc: return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        case .nameDesc: return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedDescending }
+        case .nameAsc: return filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .nameDesc: return filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedDescending }
         case .yearDesc: return filtered.sorted { ($0.year ?? 0) > ($1.year ?? 0) }
         case .ratingDesc: return filtered.sorted { $0.rating > $1.rating }
         case .recentDesc: return filtered.sorted { $0.lastWatchedTs > $1.lastWatchedTs }

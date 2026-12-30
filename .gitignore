@@ -1,12 +1,60 @@
-*.p12
-*.jks
-*.keystore
-local.properties
-.gradle/
-build/
-*/build/
+# BuluskyTV .gitignore (v21: Gemini audit suggestion, corrected version)
+# Corrections vs the suggested fragment: unanchored workspace.xml /
+# deviceStreaming.xml dropped (already covered by .idea/), build/ and
+# **/build/ de-duplicated, .env.* gains !.env.example, *.pfx and
+# signing.properties added. NOTE: .gitignore only prevents future adds;
+# already-tracked dirty files still need `git rm --cached <path>`
+# (see local-script list in the v21 report). If a signing key was ever
+# committed to history, rm --cached is NOT enough: rotate the key.
+
+# --- IDE / local environment ---
 .idea/
 *.iml
+.vscode/settings.json
+
+# --- Gradle / Kotlin build output and compiler error logs ---
+.gradle/
+build/
+.kotlin/
+*.log
+
+# --- Temporary backups / recovery leftovers ---
+_backup_*.dll
+_recovered_*.cs
+*.bak
+*.bak_*
+*.orig
+*.rej
+*.tmp
+
+# --- Local credentials and signing keys (never commit) ---
+local.properties
+.env
+.env.*
+!.env.example
+signing.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.mobileprovision
+*.pem
+*.key
+
+# --- Client packaging output ---
+dist/
+dist_apple/
+dist_windows/
+build_apple/
+build_windows_out/
+release_assets/
+*.apk
+*.aab
+*.ipa
+bin/
+obj/
+
+# --- Pre-existing repository rules (kept) ---
 .DS_Store
 Thumbs.db
 _*.ps1

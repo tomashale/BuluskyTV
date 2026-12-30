@@ -7109,7 +7109,7 @@ public sealed partial class MainWindow : Window
                 double recentOffset = CaptureRowOffset(RecentAddedRow);
                 double catOffset = CaptureRowOffset(CategoryRow);
                 var visible = _allCatalogItems.Where(i => _p01PrivacySessionUnlocked || (!IsProtectedGroupName(i.Category) && !IsProtectedGroupName(i.FolderPath ?? "") && !IsProtectedGroupName(i.Title ?? ""))).ToList();
-                var recent = (_libraryScanning ? visible : visible.OrderByDescending(i => i.LastModified)).Take(20).ToList();
+                var recent = (_libraryScanning ? visible : visible.OrderByDescending(i => i.LastModified).ToList()).Take(20).ToList();
                 // v55: Continue Watching row removed from library home; watch history remains in Mine.
                 if (RecentAddedRow != null) RecentAddedRow.ItemsSource = recent;
                 if (RecentSection != null) RecentSection.Visibility = Visibility.Collapsed; // v59: replaced by HomeDetailSection

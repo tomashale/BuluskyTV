@@ -54,10 +54,15 @@ import kotlinx.coroutines.delay
 @Composable
 fun PosterImage(entry: LibraryEntry, glass: GlassState, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    var bitmap by remember(entry.posterUrl) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(entry.posterUrl) {
+    var bitmap by remember(entry.posterUrl, entry.posterVerifyCert) {
+        mutableStateOf<Bitmap?>(null)
+    }
+    LaunchedEffect(entry.posterUrl, entry.posterVerifyCert) {
         if (entry.posterUrl.isNotBlank()) {
-            bitmap = MobilePosterLoader.load(context, entry.posterUrl, entry.posterHeaders)
+            bitmap = MobilePosterLoader.load(
+                context, entry.posterUrl, entry.posterHeaders,
+                verifyCert = entry.posterVerifyCert
+            )
         }
     }
     Box(

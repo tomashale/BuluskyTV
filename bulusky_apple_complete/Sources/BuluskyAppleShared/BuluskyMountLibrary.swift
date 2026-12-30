@@ -293,9 +293,26 @@ public enum BuluskyTitleFilter {
         "untitled", "video", "movie", "film", "index", "default", "文件", "视频"
     ]
 
+    // Conservative promo markers (v21, same口径 as Windows/Linux): phrases
+    // that are never a real work title on their own.
+    private static let promoMarkers = [
+        "最新地址", "发布页", "防迷路", "永久地址", "备用地址", "回家地址",
+        "推广链接", "广告推广", "免费观看地址", "官网地址",
+    ]
+
+    public static func isPromoName(_ raw: String) -> Bool {
+        promoMarkers.contains { raw.contains($0) }
+    }
+
     public static func isMeaningless(_ raw: String) -> Bool {
         let cleaned = cleanedTitle(raw)
         if cleaned.isEmpty { return true }
+        if isPromoName(cleaned) { return true }
+        // 01 / pure-number titles carry no information (v21 01补名):
+        // displayTitle falls back to the real category, then 影片.
+        if cleaned.allSatisfy({ $0.isNumber || $0.isPunctuation || $0.isWhitespace }) {
+            return true
+        }
         return meaningless.contains(cleaned.lowercased())
     }
 
@@ -374,10 +391,21 @@ public enum BuluskyCrashLog {
     public static func write(category: String, detail: String, frames: [String]) {
         let stamp = ISO8601DateFormatter().string(from: Date())
         var lines = ["[\(stamp)] \(category) \(detail)"]
-        lines.append(contentsOf: frames.prefix(20).map { "  \($0)" })
+        // Frames only; drop anything URL-like so addresses/credentials
+        // can never ride into the log (same口径 as Windows/Linux).
+        lines.append(contentsOf: frames.prefix(20)
+            .filter { !$0.contains("://") }
+            .map { "  \($0)" })
         let text = lines.joined(separator: "\n") + "\n"
         let fm = FileManager.default
         try? fm.createDirectory(at: BuluskyConfigStore.directory, withIntermediateDirectories: true)
+        // Rotate at ~1 MB to bulusky_crash.log.1 (v21; was unbounded).
+        if let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber,
+           size.intValue > 1_000_000 {
+            let rotated = fileURL.appendingPathExtension("1")
+            try? fm.removeItem(at: rotated)
+            try? fm.moveItem(at: fileURL, to: rotated)
+        }
         if let handle = try? FileHandle(forWritingTo: fileURL) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
@@ -393,6 +421,7 @@ public enum BuluskyCrashLog {
 
     public static func clear() {
         try? FileManager.default.removeItem(at: fileURL)
+        try? FileManager.default.removeItem(at: fileURL.appendingPathExtension("1"))
     }
 }
 
@@ -619,7 +648,7 @@ public enum BuluskyMediaServerClient {
         let pageSize = 500
         var fetched = 0
         var total = -1
-        var episodes: [AppleLibraryEpisode] = []
+        var keyed: [(season: Int, index: Int, episode: AppleLibraryEpisode)] = []
         while true {
             let query = "UserId=\(mount.userId)&Fields=Overview&StartIndex=\(fetched)&Limit=\(pageSize)"
             guard let url = URL(string: "\(base)/Shows/\(seriesId)/Episodes?\(query)") else {
@@ -647,15 +676,21 @@ public enum BuluskyMediaServerClient {
                 if let season, let index {
                     label = "S\(season)E\(index) \(name)".trimmingCharacters(in: .whitespaces)
                 } else {
-                    label = name.isEmpty ? "第 \(episodes.count + 1) 集" : name
+                    label = name.isEmpty ? "第 \(keyed.count + 1) 集" : name
                 }
-                episodes.append(AppleLibraryEpisode(id: id, title: label, playRef: id))
+                keyed.append((season ?? Int.max, index ?? Int.max,
+                              AppleLibraryEpisode(id: id, title: label, playRef: id)))
             }
             if rows.count < pageSize { break }
             if total >= 0 && fetched >= total { break }
-            if episodes.count >= 2000 { break }
+            if keyed.count >= 2000 { break }
         }
-        return episodes
+        // Numeric season/episode order (v21): E2 before E10 regardless of
+        // server paging order; unnumbered entries keep server order last.
+        return keyed.enumerated()
+            .sorted { ($0.element.season, $0.element.index, $0.offset)
+                    < ($1.element.season, $1.element.index, $1.offset) }
+            .map { $0.element.episode }
     }
 
     private static func parseServerDate(_ raw: String?) -> Double? {

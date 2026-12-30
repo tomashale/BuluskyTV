@@ -106,13 +106,36 @@ public static class LibraryLogic
     {
         var name = Path.GetFileNameWithoutExtension(Uri.UnescapeDataString(fileName));
         var year = 0;
-        var yearMatch = Regex.Match(name, @"[\(\[\. ]((?:19|20)\d{2})[\)\]\. ]");
-        if (yearMatch.Success) int.TryParse(yearMatch.Groups[1].Value, out year);
+        // Year may sit at the very end of the stem (Movie.2024.mkv) too.
+        // Take the LAST qualifying year: a year inside the real title
+        // (2001 A Space Odyssey, released 1968) must not win over the
+        // release year. A bare year as the whole name (1917.mkv) is the
+        // title itself, not a release year.
+        foreach (Match m in Regex.Matches(name,
+                     @"(?:^|[\(\[\. ])((?:19|20)\d{2})(?:[\)\]\. ]|$)"))
+        {
+            if (name.Remove(m.Groups[1].Index, m.Groups[1].Length)
+                    .Any(c => char.IsLetter(c)))
+                int.TryParse(m.Groups[1].Value, out year);
+        }
         name = Regex.Replace(name, @"[\._]+", " ");
         name = Regex.Replace(name,
             @"\b(2160p|1080p|720p|480p|4k|uhd|hdr10?|dv|bluray|blu-ray|web-?dl|webrip|hdrip|dvdrip|x264|x265|h264|h265|hevc|avc|aac|dts|atmos|remux|proper|repack)\b.*$",
             "", RegexOptions.IgnoreCase);
         name = Regex.Replace(name, @"[\(\[]\s*(19|20)\d{2}\s*[\)\]]", "");
+        if (year > 0)
+        {
+            // The extracted year lives in the Year field; do not also leave
+            // it in the title (CI #165: "The Movie 2024" != "The Movie").
+            // Remove only the last standalone occurrence of that exact year
+            // so titles like "2001 A Space Odyssey" (1968) keep their 2001.
+            var yearTokens = Regex.Matches(name, @"\b" + year + @"\b");
+            if (yearTokens.Count > 0)
+            {
+                var last = yearTokens[^1];
+                name = name.Remove(last.Index, last.Length);
+            }
+        }
         name = Regex.Replace(name, @"\s+", " ").Trim(' ', '-', '.');
         return (name.Length > 0 ? name : fileName, year);
     }
@@ -141,10 +164,21 @@ public static class LibraryLogic
         "index", "default", "分享", "我的分享",
     };
 
+    // Conservative promo markers (v21): only phrases that are never a real
+    // work title on their own. A title merely containing 广告/推广 inside a
+    // longer real name is NOT filtered unless a marker below matches.
+    private static readonly string[] PromoMarkers =
+    {
+        "最新地址", "发布页", "防迷路", "永久地址", "备用地址", "回家地址",
+        "推广链接", "广告推广", "免费观看地址", "官网地址",
+    };
+
     public static bool IsJunkTitle(string title)
     {
         var t = (title ?? "").Trim();
         if (t.Length == 0) return true;
+        if (PromoMarkers.Any(m => t.Contains(m, StringComparison.Ordinal)))
+            return true;
         if (JunkTitles.Any(j => t.Equals(j, StringComparison.OrdinalIgnoreCase))) return true;
         if (t.StartsWith("来自", StringComparison.Ordinal) &&
             t.EndsWith("分享", StringComparison.Ordinal)) return true;
@@ -152,6 +186,12 @@ public static class LibraryLogic
             return true;
         return false;
     }
+
+    /// <summary>Promo-clip file/folder name (v21): scan entries whose own
+    /// name carries a promo marker are skipped, never shown as a work.
+    /// Conservative markers only; real titles are untouched.</summary>
+    public static bool IsPromoName(string name) =>
+        PromoMarkers.Any(m => (name ?? "").Contains(m, StringComparison.Ordinal));
 
     /// <summary>Card/hero/detail title: junk titles fall back to the real
     /// parent folder name from the item's own path, then the source name,
@@ -227,6 +267,40 @@ public static class LibraryLogic
             byKey[key] = item;
         }
         return order.Select(k => byKey[k]).ToList();
+    }
+
+    /// <summary>Natural (numeric-aware) name order so 第2集 sorts before
+    /// 第10集 and S01E2 before S01E10 (v21). Digit runs compare by value,
+    /// everything else case-insensitively; equal values fall back to the
+    /// raw string so ordering stays deterministic.</summary>
+    public sealed class NaturalNameComparer : IComparer<string>
+    {
+        public static readonly NaturalNameComparer Instance = new();
+        public int Compare(string? x, string? y)
+        {
+            x ??= ""; y ??= "";
+            int i = 0, j = 0;
+            while (i < x.Length && j < y.Length)
+            {
+                if (char.IsDigit(x[i]) && char.IsDigit(y[j]))
+                {
+                    int si = i, sj = j;
+                    while (i < x.Length && char.IsDigit(x[i])) i++;
+                    while (j < y.Length && char.IsDigit(y[j])) j++;
+                    var nx = x[si..i].TrimStart('0');
+                    var ny = y[sj..j].TrimStart('0');
+                    if (nx.Length != ny.Length) return nx.Length.CompareTo(ny.Length);
+                    var byDigits = string.CompareOrdinal(nx, ny);
+                    if (byDigits != 0) return byDigits;
+                    continue;
+                }
+                var c = char.ToLowerInvariant(x[i]).CompareTo(char.ToLowerInvariant(y[j]));
+                if (c != 0) return c;
+                i++; j++;
+            }
+            var byLen = (x.Length - i).CompareTo(y.Length - j);
+            return byLen != 0 ? byLen : string.CompareOrdinal(x, y);
+        }
     }
 }
 
@@ -340,6 +414,9 @@ public static class WebDavClient
                 complete = false;
                 continue;
             }
+            // Natural order per directory: 第2集 before 第10集 (v21).
+            entries.Sort((a, b) => LibraryLogic.NaturalNameComparer.Instance
+                .Compare(a.DisplayName, b.DisplayName));
             var files = entries.Where(e => !e.IsDirectory).ToList();
             var added = false;
             foreach (var entry in entries)
@@ -353,6 +430,7 @@ public static class WebDavClient
                     continue;
                 }
                 if (!LibraryLogic.IsVideo(entry.DisplayName)) continue;
+                if (LibraryLogic.IsPromoName(entry.DisplayName)) continue;
                 var (title, year) = LibraryLogic.CleanTitle(entry.DisplayName);
                 var item = new MediaItem
                 {
@@ -703,6 +781,7 @@ public static class LocalLibrary
                 ct.ThrowIfCancellationRequested();
                 var name = Path.GetFileName(file);
                 if (!LibraryLogic.IsVideo(name)) continue;
+                if (LibraryLogic.IsPromoName(name)) continue;
                 if (items.Count >= 20000) { complete = false; break; }
                 var (title, year) = LibraryLogic.CleanTitle(name);
                 var item = new MediaItem
@@ -758,8 +837,13 @@ public static class LibraryCache
     public sealed record Snapshot(List<MediaItem> Items, bool Complete,
         DateTime SavedAtUtc, DateTime LastCompleteUtc, bool HasMetadata);
 
-    private sealed class SnapshotFile
+    // Internal + explicit public ctor (v21 hardening): keeps
+    // System.Text.Json (de)serialization unambiguous across runtimes.
+    // NOTE: this was NOT the CI #165 failure (cache checks passed there);
+    // that was CleanTitle leaving the year in the title, fixed above.
+    internal sealed class SnapshotFile
     {
+        public SnapshotFile() { }
         public List<MediaItem> Items { get; set; } = new();
         public bool Complete { get; set; }
         public DateTime SavedAtUtc { get; set; }

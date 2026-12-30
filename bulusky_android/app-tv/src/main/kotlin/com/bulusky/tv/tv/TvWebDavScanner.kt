@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.LruCache
+import com.bulusky.tv.core.LibraryNameRules
 import com.bulusky.tv.core.PlaybackUrlSafety
 import com.bulusky.tv.data.EnhancedEpgEngine
 import kotlinx.coroutines.CancellationException
@@ -870,6 +871,10 @@ object TvWebDavScanner {
         val truncated = java.util.concurrent.atomic.AtomicBoolean(false)
         val firstFailure = java.util.concurrent.atomic.AtomicReference<TvWebDavDiagnostic?>(null)
         val allItems = java.util.Collections.synchronizedList(mutableListOf<TvMediaItem>())
+        // 父目录海报回退（v21）：季目录无海报时用剧名目录的 poster。
+        // BFS 按层扫描，父层先于子层落入此表；目录缓存命中的父层
+        // 不在此表（其条目已带海报），子层回退不到时保持原样。
+        val folderPosterByDir = ConcurrentHashMap<String, String>()
         // 目录 PROPFIND 与 NFO/strm 拉取共用同一并发门，总并发不叠加。
         val semaphore = Semaphore(concurrency)
 
@@ -1047,18 +1052,37 @@ object TvWebDavScanner {
                                 }
                             }
                             videoExtRegex.containsMatchIn(entry.name) -> {
-                                folderVideos.add(entry)
+                                // 推广垃圾过滤（保守规则同手机端）。
+                                if (!LibraryNameRules.isPromoJunkName(
+                                        entry.name.substringBeforeLast('.')
+                                    )
+                                ) {
+                                    folderVideos.add(entry)
+                                }
                             }
                         }
                     }
 
+                    if (folderPoster.isNotBlank()) {
+                        folderPosterByDir[dirUrl.trimEnd('/')] = folderPoster
+                    }
                     foundVideos.addAndGet(folderVideos.size)
                     val items = if (folderVideos.isEmpty()) {
                         emptyList()
                     } else {
+                        // 父目录海报：逐级向上查（季目录场景）。
+                        var parentPoster = ""
+                        var cur = dirUrl.trimEnd('/')
+                        while (parentPoster.isBlank()) {
+                            val idx = cur.lastIndexOf('/')
+                            if (idx <= "https://".length) break
+                            cur = cur.substring(0, idx)
+                            parentPoster = folderPosterByDir[cur].orEmpty()
+                        }
                         buildFolderItems(
                             cfg, session, dirUrl, folderVideos,
-                            folderPoster, sameNamePosters, folderNfo, sameNameNfos,
+                            folderPoster.ifBlank { parentPoster },
+                            sameNamePosters, folderNfo, sameNameNfos,
                             semaphore
                         )
                     }
@@ -2573,9 +2597,12 @@ object TvWebDavScanner {
             cleaned.matches(Regex("^(EP?|第)?\\s*\\d{1,3}[集话期]?$", RegexOption.IGNORE_CASE))
         if (!numericOnly) return cleaned
         val folderClean = cleanTitle(folderTitle)
-        if (folderClean.isNotBlank() && !folderClean.all { it.isDigit() }) return folderClean
-        val parent = segs.getOrNull(segs.size - 2)?.let { cleanTitle(it) }.orEmpty()
-        return parent.ifBlank { cleaned.ifBlank { baseName } }
+        if (folderClean.isNotBlank() &&
+            !LibraryNameRules.isNumericEpisodeTitle(folderClean) &&
+            !LibraryNameRules.isGenericDirName(folderClean)
+        ) return folderClean
+        val derived = LibraryNameRules.seriesTitleFromSegments(segs)
+        return derived.ifBlank { cleaned.ifBlank { baseName } }
     }
 
     /**
@@ -2593,11 +2620,16 @@ object TvWebDavScanner {
         sameNameNfos: Map<String, String>,
         fetchSemaphore: Semaphore
     ): List<TvMediaItem> {
-        val videos = folderVideos.sortedBy { it.name.lowercase() }
+        val videos = folderVideos.sortedWith(
+            compareBy(LibraryNameRules.naturalComparator) { it.name }
+        )
         val segs = runCatching { URI(dirUrl).rawPath }.getOrDefault("")
             .trim('/').split('/').filter { it.isNotBlank() }
             .map { TvWebDavConfig.percentDecode(it) }
         val folderTitle = segs.lastOrNull() ?: "影视资源"
+        // 真实剧名：跳季目录/通用目录（Season 1 不是片名，01 补名）。
+        val seriesTitle = LibraryNameRules.seriesTitleFromSegments(segs)
+            .ifBlank { folderTitle }
 
         // 本目录需要的 NFO 并行拉取，但纳入全扫描共享并发门（与 PROPFIND
         // 同一信号量），多目录叠加也不超限；取消周期检查，不吞取消。
@@ -2654,7 +2686,7 @@ object TvWebDavScanner {
         if (looksLikeSeries) {
             val nfo = nfoFor(folderNfo)
             val year = nfo.year.ifBlank {
-                extractYear(folderTitle) ?: extractYear(videos.first().name) ?: ""
+                extractYear(seriesTitle) ?: extractYear(videos.first().name) ?: ""
             }
             val episodePairs = mutableListOf<Pair<String, Pair<String, Map<String, String>>>>()
             for (v in videos) {
@@ -2664,7 +2696,7 @@ object TvWebDavScanner {
             return listOf(
                 TvMediaItem(
                     id = dirUrl,
-                    title = nfo.title.ifBlank { cleanTitle(folderTitle) },
+                    title = nfo.title.ifBlank { cleanTitle(seriesTitle) },
                     // 分类/类型/地区只填 NFO 真实字段；按路径名推断的
                     // 动漫/综艺/地区不进筛选维度，无 NFO 留空。
                     category = nfo.mediaType,
@@ -2687,13 +2719,13 @@ object TvWebDavScanner {
             val baseName = v.name.substringBeforeLast('.')
             val nfo = nfoFor(sameNameNfos[baseName.lowercase()] ?: folderNfo)
             val year = nfo.year.ifBlank {
-                extractYear(baseName) ?: extractYear(folderTitle) ?: ""
+                extractYear(baseName) ?: extractYear(seriesTitle) ?: ""
             }
             val quality = inferQuality(baseName)
             val (playUrl, headers) = playableUrl(v)
             resultItems.add(TvMediaItem(
                 id = v.fullUrl,
-                title = nfo.title.ifBlank { titleOrFolder(baseName, folderTitle, segs) },
+                title = nfo.title.ifBlank { titleOrFolder(baseName, seriesTitle, segs) },
                 category = nfo.mediaType,
                 genre = nfo.genre,
                 region = nfo.region,

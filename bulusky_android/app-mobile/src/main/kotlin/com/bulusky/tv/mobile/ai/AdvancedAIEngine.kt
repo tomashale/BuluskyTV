@@ -9,24 +9,50 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * AI 预设（自带 Key / 自定义 Base URL）：均为 OpenAI 兼容 chat/completions 接口。
- * Gemini 走官方 OpenAI 兼容端点；Ollama 为本机服务可免 Key。
+ * AI 预设定版五预设（v21）：豆包/DeepSeek/ChatGPT/Gemini/Muse，
+ * 均为 OpenAI 兼容 chat/completions，用户自填 Key 加密存本机。
+ * 豆包（火山方舟）模型填推理接入点 ID 或模型名，预设不写死；
+ * Claude 走 Anthropic 官方 OpenAI 兼容端点；Gemini 走官方兼容端点。
+ * 旧预设（OpenAI/Ollama 本机/自定义）已存配置迁移不丢：见 load()。
  */
 data class BuluskyAIPreset(
     val name: String,
     val baseUrl: String,
     val model: String,
-    val needsKey: Boolean = true
+    val needsKey: Boolean = true,
+    val hint: String = ""
 )
 
 object BuluskyAIPresets {
     val all: List<BuluskyAIPreset> = listOf(
-        BuluskyAIPreset("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
-        BuluskyAIPreset("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
-        BuluskyAIPreset("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
-        BuluskyAIPreset("Ollama 本机", "http://127.0.0.1:11434/v1", "qwen2.5:7b", needsKey = false),
-        BuluskyAIPreset("自定义", "", "")
+        BuluskyAIPreset(
+            "豆包", "https://ark.cn-beijing.volces.com/api/v3", "",
+            hint = "模型填火山方舟推理接入点 ID 或豆包模型名"
+        ),
+        BuluskyAIPreset(
+            "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"
+        ),
+        BuluskyAIPreset(
+            "ChatGPT", "https://api.openai.com/v1", "gpt-4o-mini"
+        ),
+        BuluskyAIPreset(
+            "Gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-2.5-flash"
+        ),
+        BuluskyAIPreset(
+            "Muse", "https://api.anthropic.com/v1", "claude-sonnet-4-5"
+        )
     )
+
+    /** 旧预设名迁移：OpenAI 改名 ChatGPT；其余旧名原样保留不丢配置。 */
+    fun migratePresetName(stored: String): String = when (stored) {
+        "OpenAI" -> "ChatGPT"
+        else -> stored
+    }
+
+    fun isCurrentPreset(name: String): Boolean =
+        all.any { it.name == name }
 }
 
 /**
@@ -35,7 +61,7 @@ object BuluskyAIPresets {
  */
 data class BuluskyAIConfig(
     val enabled: Boolean = false,
-    val preset: String = "OpenAI",
+    val preset: String = "ChatGPT",
     val baseUrl: String = "https://api.openai.com/v1",
     val apiKey: String = "",
     val model: String = "gpt-4o-mini"
@@ -59,7 +85,9 @@ data class BuluskyAIConfig(
             val legacyKey = sp.getString("apiKey", "") ?: ""
             return BuluskyAIConfig(
                 enabled = sp.getBoolean("enabled", false),
-                preset = sp.getString("preset", "OpenAI") ?: "OpenAI",
+                preset = BuluskyAIPresets.migratePresetName(
+                    sp.getString("preset", "ChatGPT") ?: "ChatGPT"
+                ),
                 baseUrl = sp.getString("baseUrl", "https://api.openai.com/v1") ?: "https://api.openai.com/v1",
                 apiKey = encKey.ifBlank { legacyKey },
                 model = sp.getString("model", "gpt-4o-mini") ?: "gpt-4o-mini"

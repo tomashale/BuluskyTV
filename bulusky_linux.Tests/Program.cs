@@ -192,6 +192,13 @@ Check("locked favorites hide protected",
 // ---- Library parsing ----
 var (cleanTitle, cleanYear) = LibraryLogic.CleanTitle("The.Movie.2024.2160p.WEB-DL.x265.mkv");
 Check("title cleaned with year", cleanTitle == "The Movie" && cleanYear == 2024);
+Check("year at stem end extracted and stripped",
+    LibraryLogic.CleanTitle("Movie.2024.mkv") == ("Movie", 2024));
+Check("bare-year title kept as title",
+    LibraryLogic.CleanTitle("1917.mkv") == ("1917", 0));
+Check("year inside real title kept, release year stripped",
+    LibraryLogic.CleanTitle("2001.A.Space.Odyssey.1968.1080p.mkv")
+        == ("2001 A Space Odyssey", 1968));
 var nfo = NfoParser.Parse(
     "<movie><title>真实片名</title><plot>简介</plot><year>2023</year>" +
     "<thumb aspect=\"poster\">http://img/p.jpg</thumb></movie>");
@@ -306,7 +313,9 @@ var cacheItems = new List<MediaItem>
             PosterUrl = "https://emby.example/Items/1/Images/Primary?api_key=SECRET" },
 };
 LibraryCache.SaveSnapshot(cacheItems, complete: false, DateTime.MinValue);
-var cacheText = File.ReadAllText(Path.Combine(cfg, "Bulusky", "library-cache.json"));
+var cachePath = Path.Combine(cfg, "Bulusky", "library-cache.json");
+Check("cache file actually written", File.Exists(cachePath));
+var cacheText = File.Exists(cachePath) ? File.ReadAllText(cachePath) : "SECRET";
 Check("cache on disk holds no token", !cacheText.Contains("SECRET"));
 var snapshot = LibraryCache.LoadSnapshot();
 Check("partial snapshot marked incomplete",
@@ -355,6 +364,26 @@ SettingsStore.Save(recovered);
 Check("good backup survives save after recovery",
     File.ReadAllText(settingsFile + ".bak").Contains("41")
     && SettingsStore.Load().Volume == 41);
+
+// ---- Episode natural sort + promo/01 titles (v21) ----
+Check("natural sort puts ep2 before ep10",
+    new[] { "第10集.mkv", "第2集.mkv", "第1集.mkv" }
+        .OrderBy(n => n, LibraryLogic.NaturalNameComparer.Instance)
+        .SequenceEqual(new[] { "第1集.mkv", "第2集.mkv", "第10集.mkv" }));
+Check("01 title falls back to folder name",
+    LibraryLogic.DisplayTitle(new MediaItem
+    {
+        Title = "01", SourceName = "NAS",
+        Url = "https://dav.example/dav/星际穿越/01.mkv",
+    }) == "星际穿越");
+Check("promo title falls back to folder name",
+    LibraryLogic.DisplayTitle(new MediaItem
+    {
+        Title = "最新地址发布页防迷路", SourceName = "NAS",
+        Url = "https://dav.example/dav/星际穿越/movie.mkv",
+    }) == "星际穿越");
+Check("real title containing 广告 as work name kept only if not promo marker",
+    !LibraryLogic.IsJunkTitle("星际穿越"));
 
 Console.WriteLine($"RESULT: {passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

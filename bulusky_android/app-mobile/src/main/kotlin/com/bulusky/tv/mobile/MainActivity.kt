@@ -133,6 +133,7 @@ import com.bulusky.tv.mobile.ui.rememberGlassState
 import com.bulusky.tv.player.Media3PlayerAdapter
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -227,7 +228,8 @@ private data class NowPlaying(
     val refId: String = "",
     val posterUrl: String = "",
     val resumePositionMs: Long = 0L,
-    val episodeIndex: Int = -1
+    val episodeIndex: Int = -1,
+    val subtitleUrl: String = ""
 )
 
 private enum class PasswordPurpose { UNLOCK, SET, CHANGE, CLEAR }
@@ -369,6 +371,10 @@ private fun MobileAppShell() {
 
     // ---- 播放器单例：布局切换只换 PlayerView 挂载点，不释放、不重播 ----
     var playRouteRef: ((MobileChannel, MergedChannel, Boolean) -> Unit)? = null
+    // 直链过期重拉续播入口（定义在 scanLibrary 之后，此处先声明引用）
+    var libraryExpiryRetryRef: ((NowPlaying, Long) -> Unit)? = null
+    val expiryRetriedKeys = remember { mutableSetOf<String>() }
+    val rejectedCountByUrl = remember { mutableMapOf<String, Int>() }
     val playerAdapter = remember {
         Media3PlayerAdapter(context, Platform.ANDROID_MOBILE) { rawError ->
             mainHandler.post {
@@ -399,6 +405,32 @@ private fun MobileAppShell() {
         }
     }
     DisposableEffect(Unit) { onDispose { playerAdapter.release() } }
+    // 直链过期判定（结构化分类）：401/410 立即重拉；403/428 先让
+    // 适配器换 UA 重试，第二次被拒才判定直链过期重拉，避免双重试打架。
+    playerAdapter.onPlaybackErrorInfo = { info ->
+        mainHandler.post {
+            val playing = nowPlaying
+            if (playing != null && playing.kind == "library") {
+                val expired = when {
+                    info.httpStatus == 401 || info.httpStatus == 410 -> true
+                    info.kind ==
+                        com.bulusky.tv.core.PlaybackErrorKind.REQUEST_REJECTED -> {
+                        val count =
+                            (rejectedCountByUrl[playing.url] ?: 0) + 1
+                        rejectedCountByUrl[playing.url] = count
+                        count >= 2
+                    }
+                    else -> false
+                }
+                if (expired) {
+                    val position = runCatching {
+                        playerAdapter.getOrCreatePlayer().currentPosition
+                    }.getOrDefault(0L)
+                    libraryExpiryRetryRef?.invoke(playing, position)
+                }
+            }
+        }
+    }
 
     // 播放与画质/声音与字幕设置真下发播放器（画质只约束真实轨道、缓冲真 LoadControl）
     fun applyPlaybackSettings() {
@@ -429,7 +461,8 @@ private fun MobileAppShell() {
         playingRouteUrl = playing.url
         runCatching {
             playerAdapter.playChannel(
-                Channel(
+                subtitleUrl = playing.subtitleUrl,
+                rawChannel = Channel(
                     id = playing.channelKey.ifBlank { playing.title.hashCode().toString() },
                     channelKey = playing.channelKey.ifBlank { playing.title },
                     subscriptionId = "mobile",
@@ -497,12 +530,17 @@ private fun MobileAppShell() {
             libraryDetailOpen = !isDualLayout
             tabName = MobileTab.LIBRARY.name
         }
+        val episode = entry?.episodes?.firstOrNull { it.url == url }
         startPlayback(
             NowPlaying(
                 title = title, url = url, headers = headers, kind = "library",
                 refId = entry?.id.orEmpty(), posterUrl = entry?.posterUrl.orEmpty(),
                 resumePositionMs = resumePositionMs,
-                episodeIndex = entry?.episodes?.indexOfFirst { it.url == url } ?: -1
+                episodeIndex = entry?.episodes?.indexOfFirst { it.url == url } ?: -1,
+                // 外挂字幕：选集同名优先，单片条目次之（扫描真发现才有）
+                subtitleUrl = episode?.subtitleUrl?.ifBlank {
+                    entry?.subtitleUrl.orEmpty()
+                } ?: entry?.subtitleUrl.orEmpty()
             )
         )
         recordHistory(
@@ -754,13 +792,29 @@ private fun MobileAppShell() {
         }
     }
 
-    fun scanLibrary(silent: Boolean = false) {
-        if (scanningLibrary) return
+    /**
+     * 影视库扫描（v21 对齐 TV 口径）：增量合并数量不回退——
+     * 单挂载完整成功才整表替换该挂载（真删除才撤下），partial/
+     * 失败/取消只按 id 合并保留旧墙；partial 节流落盘标未完成，
+     * 崩溃/退出下次显示已扫部分如实标注；手动刷新与自动增量
+     * 同走合并路径，区别在启动 12h 策略（见 LaunchedEffect）。
+     * 手机端无目录级 ETag 缓存，增量指墙面合并+partial 落盘，
+     * 不冒充 TV 的目录增量校验。
+     */
+    fun scanLibrary(
+        silent: Boolean = false,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        if (scanningLibrary) {
+            onComplete(false)
+            return
+        }
         val webDavMounts = store.allWebDavMounts()
         val mediaServers = store.allMediaServers().filter { it.token.isNotBlank() }
         val localMounts = store.allLocalMounts()
         if (webDavMounts.isEmpty() && mediaServers.isEmpty() && localMounts.isEmpty()) {
             if (!silent) notice = "尚未挂载资源，请在设置中配置或扫码导入"
+            onComplete(false)
             return
         }
         scanningLibrary = true
@@ -771,78 +825,159 @@ private fun MobileAppShell() {
             val errors = mutableListOf<String>()
             // 有条目但不完整（如媒体服务器分页触顶）的诚实提示，与失败分开报
             val notes = mutableListOf<String>()
-            // 多挂载逐个扫描：单挂载失败保留其旧条目，不拖垮其他来源
-            webDavMounts.forEachIndexed { index, mount ->
-                val label = webDavSourceLabel(mount, isPrimary = index == 0 && mount == store.webDav)
+            var cancelled = false
+            var lastPartialSaveMs = 0L
+            var partialSaveJob: Job? = null
+
+            // 增量合并：complete 才整表替换；否则新条目按 id 覆盖、
+            // 旧条目保留，墙面数量不回退从头涨。
+            fun mergeMount(
+                label: String, items: List<LibraryEntry>, complete: Boolean
+            ) {
+                val mapped = items.map { it.copy(sourceLabel = label) }
+                if (complete) {
+                    library.removeAll { it.sourceLabel == label }
+                    library.addAll(mapped)
+                } else {
+                    val byId = LinkedHashMap<String, LibraryEntry>()
+                    library.filter { it.sourceLabel == label }
+                        .forEach { byId[it.id] = it }
+                    mapped.forEach { byId[it.id] = it }
+                    library.removeAll { it.sourceLabel == label }
+                    library.addAll(byId.values)
+                }
+            }
+
+            // partial 节流落盘（8 秒）：complete=false 如实标注未完成。
+            fun partialSave() {
+                val now = System.currentTimeMillis()
+                if (now - lastPartialSaveMs < 8_000L) return
+                if (library.isEmpty()) return
+                lastPartialSaveMs = now
+                val snapshot = library.toList()
+                partialSaveJob = scope.launch(Dispatchers.IO) {
+                    store.saveLibrarySnapshot(snapshot, complete = false)
+                }
+            }
+
+            fun applyMountResult(
+                label: String, items: List<LibraryEntry>, error: String?
+            ) {
+                when {
+                    items.isNotEmpty() -> {
+                        mergeMount(label, items, complete = error == null)
+                        if (error != null) notes.add(error)
+                    }
+                    error != null -> errors.add(error) // 失败保留旧墙
+                    else -> mergeMount(label, emptyList(), complete = true)
+                }
+                partialSave()
+            }
+
+            for ((index, mount) in webDavMounts.withIndex()) {
+                if (scanCancelRequested) { cancelled = true; break }
+                val label = webDavSourceLabel(
+                    mount, isPrimary = index == 0 && mount == store.webDav
+                )
                 val (items, error) = MobileWebDavScanner.scan(
                     mount,
                     onProgress = { found ->
                         mainHandler.post {
-                            scanProgressText = "正在扫描 ${mount.name.ifBlank { "WebDAV" }}，已发现 $found 部…"
+                            scanProgressText =
+                                "正在扫描 ${mount.name.ifBlank { "WebDAV" }}，" +
+                                    "已发现 $found 部…"
                         }
                     },
-                    isCancelled = { scanCancelRequested }
-                )
-                if (items.isNotEmpty()) {
-                    library.removeAll { it.sourceLabel == label }
-                    library.addAll(items.map { it.copy(sourceLabel = label) })
-                    if (error != null) notes.add(error)
-                } else if (error != null) errors.add(error)
-            }
-            localMounts.forEach { mount ->
-                val label = localSourceLabel(mount)
-                val (items, error) = MobileLocalScanner.scan(context, mount)
-                if (items.isNotEmpty()) {
-                    library.removeAll { it.sourceLabel == label }
-                    library.addAll(items.map { it.copy(sourceLabel = label) })
-                    if (error != null) notes.add(error)
-                } else if (error != null) errors.add(error)
-            }
-            mediaServers.forEachIndexed { index, mount ->
-                val label = mediaServerSourceLabel(mount, isPrimary = index == 0 && mount == store.mediaServer)
-                var (items, error) = MobileMediaServerClient.fetchLibrary(mount)
-                // token 过期自动用已存密码重登一次并回写，条目不靠旧快照硬撑
-                if (items.isEmpty() && error?.contains("登录已失效") == true &&
-                    mount.password.isNotBlank()
-                ) {
-                    val (relogged, _) = MobileMediaServerClient.login(mount)
-                    if (relogged != null) {
-                        if (index == 0 && mount == store.mediaServer) {
-                            store.mediaServer = relogged
-                        } else {
-                            val extraIndex = store.extraMediaServers.indexOfFirst {
-                                it.serverUrl == mount.serverUrl && it.username == mount.username
+                    isCancelled = { scanCancelRequested },
+                    onPartial = { partial ->
+                        mainHandler.post {
+                            if (scanningLibrary) {
+                                mergeMount(label, partial, complete = false)
+                                partialSave()
                             }
-                            if (extraIndex >= 0) store.extraMediaServers[extraIndex] = relogged
                         }
-                        persist()
-                        val retry = MobileMediaServerClient.fetchLibrary(relogged)
-                        items = retry.first
-                        error = retry.second
                     }
+                )
+                if (scanCancelRequested) cancelled = true
+                applyMountResult(label, items, error)
+            }
+            if (!cancelled) {
+                for (mount in localMounts) {
+                    if (scanCancelRequested) { cancelled = true; break }
+                    val label = localSourceLabel(mount)
+                    val (items, error) = MobileLocalScanner.scan(context, mount)
+                    applyMountResult(label, items, error)
                 }
-                if (items.isNotEmpty()) {
-                    library.removeAll { it.sourceLabel == label }
-                    library.addAll(items.map { it.copy(sourceLabel = label) })
-                    if (error != null) notes.add(error)
-                } else if (error != null) errors.add(error)
+            }
+            if (!cancelled) {
+                for ((index, mount) in mediaServers.withIndex()) {
+                    if (scanCancelRequested) { cancelled = true; break }
+                    val label = mediaServerSourceLabel(
+                        mount,
+                        isPrimary = index == 0 && mount == store.mediaServer
+                    )
+                    var (items, error) =
+                        MobileMediaServerClient.fetchLibrary(mount)
+                    // token 过期自动用已存密码重登一次并回写
+                    if (items.isEmpty() &&
+                        error?.contains("登录已失效") == true &&
+                        mount.password.isNotBlank()
+                    ) {
+                        val (relogged, _) =
+                            MobileMediaServerClient.login(mount)
+                        if (relogged != null) {
+                            if (index == 0 && mount == store.mediaServer) {
+                                store.mediaServer = relogged
+                            } else {
+                                val extraIndex =
+                                    store.extraMediaServers.indexOfFirst {
+                                        it.serverUrl == mount.serverUrl &&
+                                            it.username == mount.username
+                                    }
+                                if (extraIndex >= 0) {
+                                    store.extraMediaServers[extraIndex] =
+                                        relogged
+                                }
+                            }
+                            persist()
+                            val retry =
+                                MobileMediaServerClient.fetchLibrary(relogged)
+                            items = retry.first
+                            error = retry.second
+                        }
+                    }
+                    applyMountResult(label, items, error)
+                }
             }
             // 旧版喜欢 id（无挂载前缀）迁移到新 id，收藏不丢
             var likedMigrated = false
             for (i in likedIds.indices) {
                 val stored = likedIds[i]
                 if (library.none { it.id == stored }) {
-                    library.firstOrNull { libraryIdMatches(it.id, stored) }?.let { match ->
-                        likedIds[i] = match.id
-                        likedMigrated = true
-                    }
+                    library.firstOrNull { libraryIdMatches(it.id, stored) }
+                        ?.let { match ->
+                            likedIds[i] = match.id
+                            likedMigrated = true
+                        }
                 }
             }
             if (likedMigrated) persist()
             scanningLibrary = false
             scanProgressText = null
-            if (library.isNotEmpty() && !store.saveLibrarySnapshot(library.toList())) {
+            val completeOverall =
+                !cancelled && errors.isEmpty() && notes.isEmpty()
+            // 等在途 partial 落盘，避免其迟到覆盖 complete 标记。
+            partialSaveJob?.join()
+            // 结果必落盘：完整成功标 complete；partial/失败/取消保存
+            // 已合并墙面标未完成，下次打开续显不重扫。真空库完整
+            // 扫描清快照；partial 空不覆盖旧快照（store 内守卫）。
+            val saved = store.saveLibrarySnapshot(
+                library.toList(), complete = completeOverall
+            )
+            if (!saved && library.isNotEmpty()) {
                 notice = store.lastSaveError ?: "影视快照保存失败，已保留旧快照"
+            } else if (cancelled) {
+                notice = "扫描已取消，已显示 ${library.size} 部（未完成）"
             } else if (!silent) {
                 notice = when {
                     errors.isNotEmpty() && library.isEmpty() -> errors.first()
@@ -853,7 +988,45 @@ private fun MobileAppShell() {
             } else if (errors.isNotEmpty() && library.isEmpty()) {
                 notice = errors.first()
             }
+            onComplete(completeOverall || library.isNotEmpty())
         }
+    }
+
+    /**
+     * 直链过期重拉续播（v21）：重扫影视库拿新直链/新令牌头，
+     * 按条目 id + 集序号找回同一集，从出错位置续播；每条直链
+     * 只重试一次，失败如实提示不循环。媒体服务器 token 过期
+     * 由扫描内的自动重登刷新；WebDAV 地址稳定时以新鉴权头重播。
+     */
+    fun retryLibraryAfterExpiry(playing: NowPlaying, positionMs: Long) {
+        val key = playing.refId + "|" + playing.episodeIndex + "|" +
+            playing.url.hashCode()
+        if (!expiryRetriedKeys.add(key)) return
+        notice = "播放地址可能已过期，正在重新获取并续播…"
+        scanLibrary(silent = true) { ok ->
+            val entry = library.firstOrNull {
+                libraryIdMatches(it.id, playing.refId)
+            }
+            if (!ok || entry == null) {
+                notice = "重新获取播放地址失败，请手动刷新影视库后重试"
+                return@scanLibrary
+            }
+            val episode = entry.episodes.getOrNull(playing.episodeIndex)
+            val freshUrl = episode?.url ?: entry.playUrl
+            val freshHeaders = episode?.headers ?: entry.headers
+            if (freshUrl.isBlank()) {
+                notice = "重新获取播放地址失败，请手动刷新影视库后重试"
+                return@scanLibrary
+            }
+            notice = "已重新获取播放地址，正在续播"
+            playLibrary(
+                freshUrl, playing.title, freshHeaders, entry,
+                resumePositionMs = positionMs
+            )
+        }
+    }
+    libraryExpiryRetryRef = { playing, position ->
+        retryLibraryAfterExpiry(playing, position)
     }
 
     fun pushSync(target: BuluskySyncTarget, confirm: Boolean = true) {
@@ -946,8 +1119,25 @@ private fun MobileAppShell() {
         if (subscriptions.any { it.enabled } && (stale || snapshot.isEmpty())) {
             reloadSubscriptions(silent = snapshot.isNotEmpty())
         }
-        // 启动自动重扫自愈：有快照也后台校验重扫（快照先展示），条目失效自动修复
-        if (store.mountCount() > 0) scanLibrary(silent = true)
+        // 启动扫描策略（v21 对齐 TV 12h）：快照完整且距上次完整
+        // 扫描 <12h 不自动重扫（先显示缓存）；未完成如实标注并
+        // 后台增量续扫；超 12h 后台增量检查。手动刷新才全量。
+        if (store.mountCount() > 0) {
+            val staleMs = 12L * 60 * 60 * 1000
+            val lastComplete = store.libraryLastCompleteAtMs
+            when {
+                library.isEmpty() -> scanLibrary(silent = true)
+                !store.libraryCacheComplete -> {
+                    notice = "上次扫描未完成，已显示 ${library.size} 部，" +
+                        "正在后台增量续扫…"
+                    scanLibrary(silent = true)
+                }
+                lastComplete == 0L ||
+                    System.currentTimeMillis() - lastComplete >= staleMs ->
+                    scanLibrary(silent = true)
+                else -> Unit // 完整且新鲜：不自动重扫
+            }
+        }
         if (store.epgUrl.isNotBlank()) refreshEpg()
     }
     LaunchedEffect(subscriptions.size, store.subAutoUpdate, store.subIntervalHours) {
@@ -4184,7 +4374,7 @@ private fun AiSettingsSection(glass: GlassState, aiContext: String, onNotice: (S
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("启用 AI", color = glass.textPrimary, fontSize = 14.sp)
-                Text("Key 只加密存本机；Ollama 本机服务可免 Key。",
+                Text("Key 只加密存本机；豆包/DeepSeek/ChatGPT/Gemini/Muse 均为 OpenAI 兼容接口。",
                     color = glass.textSecondary, fontSize = 12.sp)
             }
             Switch(checked = enabled, onCheckedChange = { enabled = it })
@@ -4202,6 +4392,17 @@ private fun AiSettingsSection(glass: GlassState, aiContext: String, onNotice: (S
                 )
             }
         }
+        if (!BuluskyAIPresets.isCurrentPreset(preset)) {
+            Text(
+                "旧预设「$preset」配置已保留（地址/模型/Key 不变），" +
+                    "点选上方预设将切换。",
+                color = glass.textSecondary, fontSize = 12.sp
+            )
+        }
+        BuluskyAIPresets.all.firstOrNull { it.name == preset }
+            ?.hint?.takeIf { it.isNotBlank() }?.let { hint ->
+                Text(hint, color = glass.textSecondary, fontSize = 12.sp)
+            }
         OutlinedTextField(baseUrl, { baseUrl = it }, label = { Text("接口地址（Base URL）") },
             singleLine = true, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(model, { model = it }, label = { Text("模型") },

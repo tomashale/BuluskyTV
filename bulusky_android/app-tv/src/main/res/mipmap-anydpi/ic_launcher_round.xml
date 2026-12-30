@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- API 24-25 fallback launcher icon (v21). The adaptive icon lives in
+     mipmap-anydpi-v26 and is picked automatically on API 26+; below that
+     this layer-list (same background vector + same foreground PNG as the
+     adaptive icon) is used, so old TV boxes no longer get the default
+     Android icon. Text/vector only, no new binary asset. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/ic_cinema_bg" />
+    <item
+        android:drawable="@drawable/ic_launcher_foreground"
+        android:left="18dp"
+        android:top="18dp"
+        android:right="18dp"
+        android:bottom="18dp" />
+</layer-list>
