@@ -49,6 +49,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -209,7 +212,8 @@ private data class NowPlaying(
     val group: String = "",
     val refId: String = "",
     val posterUrl: String = "",
-    val resumePositionMs: Long = 0L
+    val resumePositionMs: Long = 0L,
+    val episodeIndex: Int = -1
 )
 
 private enum class PasswordPurpose { UNLOCK, SET, CHANGE, CLEAR }
@@ -273,6 +277,12 @@ private fun MobileAppShell() {
     var showSplash by remember { mutableStateOf(true) }
     var scanOpen by remember { mutableStateOf(false) }
     var pendingMount by remember { mutableStateOf<ParsedMount?>(null) }
+    var pendingCrossScreen by remember {
+        mutableStateOf<MountImportParser.CrossScreenTarget?>(null)
+    }
+    var scanProgressText by remember { mutableStateOf<String?>(null) }
+    var scanCancelRequested by remember { mutableStateOf(false) }
+    var resizeModeName by rememberSaveable { mutableStateOf(store.resizeModeName) }
     var pendingSync by remember { mutableStateOf<BuluskySyncTarget?>(null) }
     var syncBusy by remember { mutableStateOf(false) }
     var syncResult by remember { mutableStateOf<String?>(null) }
@@ -376,6 +386,22 @@ private fun MobileAppShell() {
     }
     DisposableEffect(Unit) { onDispose { playerAdapter.release() } }
 
+    // 播放与画质/声音与字幕设置真下发播放器（画质只约束真实轨道、缓冲真 LoadControl）
+    fun applyPlaybackSettings() {
+        playerAdapter.applyPlaybackPreferences(
+            playbackSpeed = 1f,
+            maxResolution = store.qualityTier,
+            autoSkipIntroOutro = false,
+            bufferMode = store.bufferMode
+        )
+        playerAdapter.setAudioSubtitlePreferences(
+            subtitleEnabled = store.subtitleEnabled,
+            audioLanguage = store.preferredAudioLanguage,
+            textLanguage = store.preferredTextLanguage
+        )
+    }
+    LaunchedEffect(Unit) { applyPlaybackSettings() }
+
     fun recordHistory(entry: HistoryEntry, protectedContent: Boolean) {
         if (protectedContent) return
         history.removeAll { it.url == entry.url && it.kind == entry.kind }
@@ -429,7 +455,13 @@ private fun MobileAppShell() {
     playRouteRef = { route, merged, failover -> playRoute(route, merged, failover) }
 
     fun playMerged(merged: MergedChannel) {
-        val route = merged.routes.firstOrNull { !store.isRoutePruned(it.url) } ?: merged.routes.firstOrNull()
+        // 记住每频道上次成功线路优先播（存 URL 哈希不落明文），失败由自动换线顺序回退
+        val lastHash = store.lastRouteHashByChannel[merged.key]
+        val route = merged.routes.firstOrNull {
+            lastHash != null && MobileCrypto.sha256Hex(it.url) == lastHash &&
+                !store.isRoutePruned(it.url)
+        } ?: merged.routes.firstOrNull { !store.isRoutePruned(it.url) }
+            ?: merged.routes.firstOrNull()
         if (route == null) {
             notice = "该频道暂无可用线路"
             return
@@ -455,7 +487,8 @@ private fun MobileAppShell() {
             NowPlaying(
                 title = title, url = url, headers = headers, kind = "library",
                 refId = entry?.id.orEmpty(), posterUrl = entry?.posterUrl.orEmpty(),
-                resumePositionMs = resumePositionMs
+                resumePositionMs = resumePositionMs,
+                episodeIndex = entry?.episodes?.indexOfFirst { it.url == url } ?: -1
             )
         )
         recordHistory(
@@ -467,6 +500,82 @@ private fun MobileAppShell() {
             protectedContent = false
         )
         notice = "正在播放：$title"
+    }
+
+    fun currentLibraryEntry(): LibraryEntry? =
+        nowPlaying?.takeIf { it.kind == "library" }?.let { playing ->
+            library.firstOrNull { libraryIdMatches(it.id, playing.refId) }
+        }
+
+    fun playEpisodeAt(index: Int) {
+        val entry = currentLibraryEntry() ?: return
+        val episode = entry.episodes.getOrNull(index) ?: return
+        playLibrary(episode.url, "${entry.title} ${episode.title}", episode.headers, entry)
+    }
+
+    fun cycleResizeMode() {
+        resizeModeName = when (resizeModeName) {
+            "填充" -> "适应"
+            "适应" -> "拉伸"
+            else -> "填充"
+        }
+        store.resizeModeName = resizeModeName
+        persist()
+        notice = "画面模式：$resizeModeName"
+    }
+
+    fun enterManualPip() {
+        val activity = context as? Activity
+        if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            notice = "当前系统不支持画中画"
+            return
+        }
+        val exo = runCatching { playerAdapter.getOrCreatePlayer() }.getOrNull()
+        val w = exo?.videoSize?.width?.takeIf { it > 0 } ?: 16
+        val h = exo?.videoSize?.height?.takeIf { it > 0 } ?: 9
+        val ratio = (w.toFloat() / h.toFloat()).coerceIn(1f / 2.39f, 2.39f)
+        val params = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
+            .build()
+        val entered = runCatching { activity.enterPictureInPictureMode(params) }.getOrDefault(false)
+        if (!entered) notice = "画中画启动失败，请确认系统已允许"
+    }
+
+    fun toggleCurrentFavorite() {
+        val playing = nowPlaying ?: return
+        when (playing.kind) {
+            "live" -> {
+                val merged = mergedChannels.firstOrNull { it.key == playing.channelKey } ?: return
+                if (isProtectedGroup(merged.group)) {
+                    notice = "受保护频道不进入喜欢"
+                } else {
+                    if (favoriteKeys.contains(merged.key)) favoriteKeys.remove(merged.key)
+                    else favoriteKeys.add(merged.key)
+                    persist()
+                    notice = if (favoriteKeys.contains(merged.key)) "已收藏频道" else "已取消收藏"
+                }
+            }
+            "library" -> {
+                val entry = currentLibraryEntry() ?: return
+                if (libraryEntryLiked(entry, likedIds)) {
+                    likedIds.removeAll { libraryIdMatches(entry.id, it) }
+                    notice = "已取消收藏"
+                } else {
+                    likedIds.add(entry.id)
+                    notice = "已收藏影片"
+                }
+                persist()
+            }
+        }
+    }
+
+    fun currentIsFavorite(): Boolean {
+        val playing = nowPlaying ?: return false
+        return when (playing.kind) {
+            "live" -> favoriteKeys.contains(playing.channelKey)
+            "library" -> currentLibraryEntry()?.let { libraryEntryLiked(it, likedIds) } ?: false
+            else -> false
+        }
     }
 
     // 轮询真实播放状态：成功清死线路、记录续播位置、卡顿看门狗自动重试
@@ -487,6 +596,13 @@ private fun MobileAppShell() {
             MobilePipState.videoHeight = exo.videoSize.height
             if (exo.isPlaying) {
                 store.markRouteSuccess(playing.url)
+                if (playing.kind == "live" && playing.channelKey.isNotBlank()) {
+                    val hash = MobileCrypto.sha256Hex(playing.url)
+                    if (store.lastRouteHashByChannel[playing.channelKey] != hash) {
+                        store.lastRouteHashByChannel[playing.channelKey] = hash
+                        persist()
+                    }
+                }
                 bufferingSince = 0L
                 stallRetried = false
                 // 点播续播位置写入历史（同步载荷带 positionMs），变化超 4 秒才落盘
@@ -499,6 +615,17 @@ private fun MobileAppShell() {
                         )
                         persist()
                     }
+                }
+            } else if (exo.playbackState == androidx.media3.common.Player.STATE_ENDED &&
+                playing.kind == "library" && store.autoPlayNext
+            ) {
+                // 自动播放下一集真接线：按当前条目选集顺序续下一集，无下一集不动作
+                val entry = library.firstOrNull { libraryIdMatches(it.id, playing.refId) }
+                val nextIndex = playing.episodeIndex + 1
+                val next = entry?.episodes?.getOrNull(nextIndex)
+                if (entry != null && next != null) {
+                    notice = "自动播放下一集：${next.title}"
+                    playLibrary(next.url, "${entry.title} ${next.title}", next.headers, entry)
                 }
             } else if (exo.playbackState == androidx.media3.common.Player.STATE_BUFFERING) {
                 val now = System.currentTimeMillis()
@@ -559,14 +686,21 @@ private fun MobileAppShell() {
         refreshingSubs = true
         if (!silent) notice = "正在更新订阅…"
         scope.launch {
+            val oldBySource = channels.groupBy { it.sourceId }
+            var failedSources = 0
             val (collected, foundEpgUrls) = withContext(Dispatchers.IO) {
                 val all = mutableListOf<MobileChannel>()
                 val epgUrls = mutableListOf<String>()
                 for (sub in active) {
-                    runCatching { MobilePlaylist.loadSubscription(sub) }
+                    runCatching { MobilePlaylist.loadSubscription(sub, store.mirrorEnabled) }
                         .onSuccess { load ->
                             all.addAll(load.channels)
                             epgUrls.addAll(load.epgUrls)
+                        }
+                        .onFailure {
+                            // 按源保留：单源失败保留该源旧频道，不静默撤下（原子刷新）
+                            failedSources++
+                            oldBySource[sub.id]?.let { all.addAll(it) }
                         }
                 }
                 all to epgUrls.distinct()
@@ -598,7 +732,11 @@ private fun MobileAppShell() {
             persist()
             // 快照不存受保护频道
             store.saveChannelsSnapshot(collected.filter { !isProtectedGroup(it.group) })
-            if (!silent) notice = "已加载 ${collected.size} 个频道"
+            if (!silent) notice = if (failedSources > 0) {
+                "已加载 ${collected.size} 个频道，$failedSources 个订阅源更新失败，已保留其原有频道"
+            } else {
+                "已加载 ${collected.size} 个频道"
+            }
         }
     }
 
@@ -612,6 +750,8 @@ private fun MobileAppShell() {
             return
         }
         scanningLibrary = true
+        scanCancelRequested = false
+        scanProgressText = "正在扫描影视库…"
         if (!silent) notice = "正在扫描影视库…"
         scope.launch {
             val errors = mutableListOf<String>()
@@ -620,7 +760,15 @@ private fun MobileAppShell() {
             // 多挂载逐个扫描：单挂载失败保留其旧条目，不拖垮其他来源
             webDavMounts.forEachIndexed { index, mount ->
                 val label = webDavSourceLabel(mount, isPrimary = index == 0 && mount == store.webDav)
-                val (items, error) = MobileWebDavScanner.scan(mount)
+                val (items, error) = MobileWebDavScanner.scan(
+                    mount,
+                    onProgress = { found ->
+                        mainHandler.post {
+                            scanProgressText = "正在扫描 ${mount.name.ifBlank { "WebDAV" }}，已发现 $found 部…"
+                        }
+                    },
+                    isCancelled = { scanCancelRequested }
+                )
                 if (items.isNotEmpty()) {
                     library.removeAll { it.sourceLabel == label }
                     library.addAll(items.map { it.copy(sourceLabel = label) })
@@ -638,7 +786,27 @@ private fun MobileAppShell() {
             }
             mediaServers.forEachIndexed { index, mount ->
                 val label = mediaServerSourceLabel(mount, isPrimary = index == 0 && mount == store.mediaServer)
-                val (items, error) = MobileMediaServerClient.fetchLibrary(mount)
+                var (items, error) = MobileMediaServerClient.fetchLibrary(mount)
+                // token 过期自动用已存密码重登一次并回写，条目不靠旧快照硬撑
+                if (items.isEmpty() && error?.contains("登录已失效") == true &&
+                    mount.password.isNotBlank()
+                ) {
+                    val (relogged, _) = MobileMediaServerClient.login(mount)
+                    if (relogged != null) {
+                        if (index == 0 && mount == store.mediaServer) {
+                            store.mediaServer = relogged
+                        } else {
+                            val extraIndex = store.extraMediaServers.indexOfFirst {
+                                it.serverUrl == mount.serverUrl && it.username == mount.username
+                            }
+                            if (extraIndex >= 0) store.extraMediaServers[extraIndex] = relogged
+                        }
+                        persist()
+                        val retry = MobileMediaServerClient.fetchLibrary(relogged)
+                        items = retry.first
+                        error = retry.second
+                    }
+                }
                 if (items.isNotEmpty()) {
                     library.removeAll { it.sourceLabel == label }
                     library.addAll(items.map { it.copy(sourceLabel = label) })
@@ -658,6 +826,7 @@ private fun MobileAppShell() {
             }
             if (likedMigrated) persist()
             scanningLibrary = false
+            scanProgressText = null
             if (library.isNotEmpty() && !store.saveLibrarySnapshot(library.toList())) {
                 notice = store.lastSaveError ?: "影视快照保存失败，已保留旧快照"
             } else if (!silent) {
@@ -708,6 +877,12 @@ private fun MobileAppShell() {
     // ---- 扫码结果分发：Bulusky 同步码 -> 确认页；其余 -> 挂载导入预览 ----
     fun onScanResult(text: String) {
         scanOpen = false
+        // 跨屏输入码优先识别：手机填写回传 TV 当前输入框
+        val crossScreen = MountImportParser.parseCrossScreenTarget(text)
+        if (crossScreen != null) {
+            pendingCrossScreen = crossScreen
+            return
+        }
         val syncTarget = MountImportParser.parseSyncTarget(text)
         if (syncTarget != null) {
             syncResult = null
@@ -753,7 +928,7 @@ private fun MobileAppShell() {
         context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE)
             .edit().putString("pref_decode_mode", store.decodeMode).apply()
         val stale = System.currentTimeMillis() - store.lastSubscriptionRefreshTs >=
-            store.subIntervalHours.coerceIn(1, 24) * 3600_000L
+            store.subIntervalHours.coerceIn(1, 168) * 3600_000L
         if (subscriptions.any { it.enabled } && (stale || snapshot.isEmpty())) {
             reloadSubscriptions(silent = snapshot.isNotEmpty())
         }
@@ -763,7 +938,7 @@ private fun MobileAppShell() {
     }
     LaunchedEffect(subscriptions.size, store.subAutoUpdate, store.subIntervalHours) {
         while (true) {
-            delay(store.subIntervalHours.coerceIn(1, 24) * 3600_000L)
+            delay(store.subIntervalHours.coerceIn(1, 168) * 3600_000L)
             if (store.subAutoUpdate && subscriptions.any { it.enabled }) {
                 reloadSubscriptions(silent = true)
             }
@@ -851,19 +1026,27 @@ private fun MobileAppShell() {
                 if (inPip && nowPlaying != null) {
                     // 画中画小窗只渲染画面，不缩排整套 UI
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                        PlayerSurface(playerAdapter, Modifier.fillMaxSize())
+                        PlayerSurface(playerAdapter, Modifier.fillMaxSize(), resizeModeName)
                     }
                 } else if (immersive && nowPlaying != null) {
                     // ---- 沉浸全屏：点按唤出/隐藏，闲置 4 秒自动隐藏，顶栏不出现 ----
                     Box(
                         modifier = Modifier.fillMaxSize().background(Color.Black)
                     ) {
-                        PlayerSurface(playerAdapter, Modifier.fillMaxSize())
+                        PlayerSurface(playerAdapter, Modifier.fillMaxSize(), resizeModeName)
                         PlayerControlsOverlay(
                             adapter = playerAdapter,
                             isLiveHint = nowPlaying!!.kind == "live",
                             onNotice = { notice = it },
                             glass = glass,
+                            episodes = currentLibraryEntry()?.episodes.orEmpty(),
+                            currentEpisodeIndex = nowPlaying!!.episodeIndex,
+                            onPlayEpisode = { index -> playEpisodeAt(index) },
+                            isFavorite = currentIsFavorite(),
+                            onToggleFavorite = { toggleCurrentFavorite() },
+                            onPip = { enterManualPip() },
+                            resizeModeName = resizeModeName,
+                            onCycleResizeMode = { cycleResizeMode() },
                             onTapChrome = {
                                 chromeVisible = !chromeVisible
                                 lastChromeTapAt = System.currentTimeMillis()
@@ -938,6 +1121,24 @@ private fun MobileAppShell() {
                                         selectedLibraryId = entry.id
                                         libraryDetailOpen = !dual
                                         tabName = MobileTab.LIBRARY.name
+                                    },
+                                    searchHistory = store.searchHistory.toList(),
+                                    onRecordSearch = { term ->
+                                        val clean = term.trim()
+                                        if (clean.isNotBlank()) {
+                                            store.searchHistory.removeAll { it.equals(clean, true) }
+                                            store.searchHistory.add(0, clean)
+                                            while (store.searchHistory.size > 20) {
+                                                store.searchHistory.removeAt(store.searchHistory.lastIndex)
+                                            }
+                                            persist()
+                                            settingsTick++
+                                        }
+                                    },
+                                    onClearSearchHistory = {
+                                        store.searchHistory.clear()
+                                        persist()
+                                        settingsTick++
                                     }
                                 )
                                 tab == MobileTab.FAVORITES -> FavoritesTab(
@@ -959,6 +1160,14 @@ private fun MobileAppShell() {
                                         libraryDetailOpen = !dual
                                         tabName = MobileTab.LIBRARY.name
                                     },
+                                    onToggleFavoriteLive = { merged ->
+                                        if (favoriteKeys.contains(merged.key)) favoriteKeys.remove(merged.key)
+                                        else favoriteKeys.add(merged.key)
+                                        persist()
+                                    },
+                                    onShowRoutes = { merged -> routeDialogKey = merged.key },
+                                    onGoLive = { tabName = MobileTab.LIVE.name },
+                                    onGoLibrary = { tabName = MobileTab.LIBRARY.name },
                                     onPlayHistory = { entry ->
                                         val merged = mergedChannels.firstOrNull { it.key == entry.refId }
                                         val route = merged?.routes?.firstOrNull { it.url == entry.url }
@@ -1024,7 +1233,12 @@ private fun MobileAppShell() {
                                     epgProgressOf = { merged ->
                                         epgTick.let { epg.nowProgress(merged.tvgId, merged.name) }
                                     },
-                                    onNotice = { notice = it }
+                                    onNotice = { notice = it },
+                                    resizeModeName = resizeModeName,
+                                    onCycleResizeMode = { cycleResizeMode() },
+                                    onPip = { enterManualPip() },
+                                    isCurrentFavorite = currentIsFavorite(),
+                                    onToggleCurrentFavorite = { toggleCurrentFavorite() }
                                 )
                                 tab == MobileTab.LIBRARY -> LibraryTab(
                                     glass = glass,
@@ -1061,7 +1275,36 @@ private fun MobileAppShell() {
                                     playerAdapter = playerAdapter,
                                     nowPlaying = nowPlaying,
                                     onFullscreen = { manualImmersive = true; immersive = true },
-                                    onNotice = { notice = it }
+                                    onNotice = { notice = it },
+                                    resizeModeName = resizeModeName,
+                                    onCycleResizeMode = { cycleResizeMode() },
+                                    onPip = { enterManualPip() },
+                                    episodes = currentLibraryEntry()?.episodes.orEmpty(),
+                                    currentEpisodeIndex = nowPlaying?.episodeIndex ?: -1,
+                                    onPlayEpisode = { index -> playEpisodeAt(index) },
+                                    isCurrentFavorite = currentIsFavorite(),
+                                    onToggleCurrentFavorite = { toggleCurrentFavorite() },
+                                    scanProgressText = scanProgressText,
+                                    onCancelScan = {
+                                        scanCancelRequested = true
+                                        notice = "正在停止扫描，已发现的资源会保留显示"
+                                    },
+                                    resumePositionMs = selectedLibrary?.let { entry ->
+                                        history.firstOrNull {
+                                            it.kind == "library" && libraryIdMatches(entry.id, it.refId)
+                                        }?.positionMs ?: 0L
+                                    } ?: 0L,
+                                    related = selectedLibrary?.let { entry ->
+                                        library.filter { other ->
+                                            other.id != entry.id && (
+                                                (entry.mediaType.isNotBlank() && other.mediaType == entry.mediaType) ||
+                                                    other.genres.any { it in entry.genres }
+                                                )
+                                        }.sortedByDescending { it.updatedAt }.take(8)
+                                    }.orEmpty(),
+                                    onPlayFromStart = { url, title, headers ->
+                                        playLibrary(url, title, headers, selectedLibrary, 0L)
+                                    }
                                 )
                                 tab == MobileTab.SETTINGS -> SettingsTab(
                                     glass = glass,
@@ -1210,6 +1453,25 @@ private fun MobileAppShell() {
                                         if (subscriptions.none { it.enabled }) { channels.clear(); channelsVersion++ } else reloadSubscriptions()
                                     },
                                     onRefreshSubscriptions = { reloadSubscriptions() },
+                                    onUpdateSubscription = { updated ->
+                                        val idx = subscriptions.indexOfFirst { it.id == updated.id }
+                                        if (idx >= 0) {
+                                            subscriptions[idx] = updated
+                                            persist()
+                                            reloadSubscriptions()
+                                        }
+                                    },
+                                    onMoveSubscription = { sub, delta ->
+                                        val idx = subscriptions.indexOfFirst { it.id == sub.id }
+                                        val target = idx + delta
+                                        if (idx >= 0 && target in subscriptions.indices) {
+                                            val moved = subscriptions.removeAt(idx)
+                                            subscriptions.add(target, moved)
+                                            persist()
+                                            settingsTick++
+                                            notice = "订阅顺序已调整，靠前来源线路优先"
+                                        }
+                                    },
                                     store = store,
                                     scanning = scanningLibrary,
                                     onScanLibrary = { scanLibrary() },
@@ -1258,6 +1520,12 @@ private fun MobileAppShell() {
                                     onResetConfig = {
                                         persist(force = true)
                                         notice = "配置已按当前内容重新保存"
+                                    },
+                                    onPlaybackSettingsChanged = { applyPlaybackSettings() },
+                                    scanProgressText = scanProgressText,
+                                    onCancelScan = {
+                                        scanCancelRequested = true
+                                        notice = "正在停止扫描，已发现的资源会保留显示"
                                     }
                                 )
                             }
@@ -1445,6 +1713,14 @@ private fun MobileAppShell() {
             }
         )
     }
+    pendingCrossScreen?.let { target ->
+        CrossScreenInputDialog(
+            glass = glass,
+            target = target,
+            onDismiss = { pendingCrossScreen = null },
+            onNotice = { notice = it }
+        )
+    }
     pendingSync?.let { target ->
         SyncConfirmDialog(
             glass = glass,
@@ -1542,18 +1818,30 @@ private fun SplashOverlay(onFinished: () -> Unit) {
 }
 
 @Composable
-private fun PlayerSurface(adapter: Media3PlayerAdapter, modifier: Modifier = Modifier) {
+private fun PlayerSurface(
+    adapter: Media3PlayerAdapter,
+    modifier: Modifier = Modifier,
+    resizeModeName: String = "填充"
+) {
     AndroidView(
         modifier = modifier.background(Color.Black),
         factory = { ctx ->
             PlayerView(ctx).apply {
                 useController = false
-                // 画面铺满（裁切填充），不再默认 fit 黑边（v16 组D）
-                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                resizeMode = when (resizeModeName) {
+                    "适应" -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    "拉伸" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    else -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                }
                 player = adapter.getOrCreatePlayer()
             }
         },
         update = { view ->
+            view.resizeMode = when (resizeModeName) {
+                "适应" -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                "拉伸" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                else -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            }
             val current = adapter.getOrCreatePlayer()
             if (view.player != current) view.player = current
         },
@@ -1769,7 +2057,12 @@ private fun LiveTab(
     onFullscreen: () -> Unit,
     epgTextOf: (MergedChannel) -> String = { "" },
     epgProgressOf: (MergedChannel) -> Float? = { null },
-    onNotice: (String) -> Unit = {}
+    onNotice: (String) -> Unit = {},
+    resizeModeName: String = "填充",
+    onCycleResizeMode: (() -> Unit)? = null,
+    onPip: (() -> Unit)? = null,
+    isCurrentFavorite: Boolean = false,
+    onToggleCurrentFavorite: (() -> Unit)? = null
 ) {
     val categoryRow: @Composable () -> Unit = {
         LazyRow(
@@ -1863,13 +2156,18 @@ private fun LiveTab(
                     .background(Color.Black)
             ) {
                 if (nowPlaying != null) {
-                    PlayerSurface(playerAdapter, Modifier.fillMaxSize())
+                    PlayerSurface(playerAdapter, Modifier.fillMaxSize(), resizeModeName)
                     PlayerControlsOverlay(
                         adapter = playerAdapter,
                         isLiveHint = nowPlaying.kind == "live",
                         onFullscreen = onFullscreen,
                         onNotice = onNotice,
-                        glass = glass
+                        glass = glass,
+                        isFavorite = isCurrentFavorite,
+                        onToggleFavorite = onToggleCurrentFavorite,
+                        onPip = onPip,
+                        resizeModeName = resizeModeName,
+                        onCycleResizeMode = onCycleResizeMode
                     )
                 } else {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1954,7 +2252,20 @@ private fun LibraryTab(
     playerAdapter: Media3PlayerAdapter,
     nowPlaying: NowPlaying?,
     onFullscreen: () -> Unit,
-    onNotice: (String) -> Unit = {}
+    onNotice: (String) -> Unit = {},
+    resizeModeName: String = "填充",
+    onCycleResizeMode: (() -> Unit)? = null,
+    onPip: (() -> Unit)? = null,
+    episodes: List<LibraryEpisode> = emptyList(),
+    currentEpisodeIndex: Int = -1,
+    onPlayEpisode: ((Int) -> Unit)? = null,
+    isCurrentFavorite: Boolean = false,
+    onToggleCurrentFavorite: (() -> Unit)? = null,
+    scanProgressText: String? = null,
+    onCancelScan: (() -> Unit)? = null,
+    resumePositionMs: Long = 0L,
+    related: List<LibraryEntry> = emptyList(),
+    onPlayFromStart: ((String, String, Map<String, String>) -> Unit)? = null
 ) {
     val sources = remember(items) {
         listOf("全部") + items.map { it.sourceLabel }.filter { it.isNotBlank() }.distinct()
@@ -1968,13 +2279,21 @@ private fun LibraryTab(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
                         .aspectRatio(16f / 9f).background(Color.Black)
                 ) {
-                    PlayerSurface(playerAdapter, Modifier.fillMaxSize())
+                    PlayerSurface(playerAdapter, Modifier.fillMaxSize(), resizeModeName)
                     PlayerControlsOverlay(
                         adapter = playerAdapter,
                         isLiveHint = false,
                         onFullscreen = onFullscreen,
                         onNotice = onNotice,
-                        glass = glass
+                        glass = glass,
+                        episodes = episodes,
+                        currentEpisodeIndex = currentEpisodeIndex,
+                        onPlayEpisode = onPlayEpisode,
+                        isFavorite = isCurrentFavorite,
+                        onToggleFavorite = onToggleCurrentFavorite,
+                        onPip = onPip,
+                        resizeModeName = resizeModeName,
+                        onCycleResizeMode = onCycleResizeMode
                     )
                 }
             }
@@ -1983,7 +2302,11 @@ private fun LibraryTab(
                 liked = libraryEntryLiked(selected, likedIds),
                 onToggleLike = { onToggleLike(selected) },
                 onPlay = onPlay, onClose = onCloseDetail,
-                modifier = Modifier.weight(1f).fillMaxWidth()
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                resumePositionMs = resumePositionMs,
+                onPlayFromStart = onPlayFromStart,
+                related = related,
+                onSelectRelated = onSelect
             )
         }
         return
@@ -2015,6 +2338,20 @@ private fun LibraryTab(
                 item {
                     TextButton(onClick = onGoSettings) {
                         Text("添加挂载", color = glass.accent)
+                    }
+                }
+            }
+            if (scanning && scanProgressText != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(scanProgressText, color = glass.accent, fontSize = 13.sp,
+                        modifier = Modifier.weight(1f))
+                    if (onCancelScan != null) {
+                        TextButton(onClick = onCancelScan) {
+                            Text("停止扫描", color = Color(0xFFF28B82))
+                        }
                     }
                 }
             }
@@ -2062,13 +2399,21 @@ private fun LibraryTab(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
                                     .aspectRatio(16f / 9f).background(Color.Black)
                             ) {
-                                PlayerSurface(playerAdapter, Modifier.fillMaxSize())
+                                PlayerSurface(playerAdapter, Modifier.fillMaxSize(), resizeModeName)
                                 PlayerControlsOverlay(
                                     adapter = playerAdapter,
                                     isLiveHint = false,
                                     onFullscreen = onFullscreen,
                                     onNotice = onNotice,
-                                    glass = glass
+                                    glass = glass,
+                                    episodes = episodes,
+                                    currentEpisodeIndex = currentEpisodeIndex,
+                                    onPlayEpisode = onPlayEpisode,
+                                    isFavorite = isCurrentFavorite,
+                                    onToggleFavorite = onToggleCurrentFavorite,
+                                    onPip = onPip,
+                                    resizeModeName = resizeModeName,
+                                    onCycleResizeMode = onCycleResizeMode
                                 )
                             }
                         }
@@ -2077,7 +2422,11 @@ private fun LibraryTab(
                             liked = libraryEntryLiked(selected, likedIds),
                             onToggleLike = { onToggleLike(selected) },
                             onPlay = onPlay, onClose = null,
-                            modifier = Modifier.weight(1f).fillMaxWidth()
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            resumePositionMs = resumePositionMs,
+                            onPlayFromStart = onPlayFromStart,
+                            related = related,
+                            onSelectRelated = onSelect
                         )
                     }
                 } else {
@@ -2107,11 +2456,27 @@ private fun FavoritesTab(
     onDeleteHistory: (HistoryEntry) -> Unit = {},
     onPlayLive: (MergedChannel) -> Unit,
     onOpenLibrary: (LibraryEntry) -> Unit,
+    onToggleFavoriteLive: ((MergedChannel) -> Unit)? = null,
+    onShowRoutes: ((MergedChannel) -> Unit)? = null,
+    onGoLive: (() -> Unit)? = null,
+    onGoLibrary: (() -> Unit)? = null,
     onPlayHistory: (HistoryEntry) -> Unit
 ) {
     if (history.isEmpty() && favoriteLive.isEmpty() && likedLibrary.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Text("暂无收藏与历史，播放或点喜欢后将在这里显示", color = glass.textSecondary, fontSize = 15.sp)
+            Column(horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("暂无收藏与历史", color = glass.textPrimary, fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold)
+                Text("播放频道或影片、点喜欢后，将在这里继续观看",
+                    color = glass.textSecondary, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onGoLive != null) Button(onClick = onGoLive) { Text("去看直播") }
+                    if (onGoLibrary != null) {
+                        TextButton(onClick = onGoLibrary) { Text("去影视库", color = glass.accent) }
+                    }
+                }
+            }
         }
         return
     }
@@ -2184,7 +2549,9 @@ private fun FavoritesTab(
             item { SectionTitle("喜欢的频道", glass) }
             items(favoriteLive, key = { it.key }) { merged ->
                 ChannelRow(merged, glass, selected = false, favorite = true,
-                    onPlay = { onPlayLive(merged) }, onToggleFavorite = null, onShowRoutes = null)
+                    onPlay = { onPlayLive(merged) },
+                    onToggleFavorite = onToggleFavoriteLive?.let { toggle -> { toggle(merged) } },
+                    onShowRoutes = onShowRoutes?.let { show -> { show(merged) } })
             }
         }
         if (likedLibrary.isNotEmpty()) {
@@ -2224,7 +2591,10 @@ private fun SearchTab(
     live: List<MergedChannel>,
     library: List<LibraryEntry>,
     onPlayLive: (MergedChannel) -> Unit,
-    onOpenLibrary: (LibraryEntry) -> Unit
+    onOpenLibrary: (LibraryEntry) -> Unit,
+    searchHistory: List<String> = emptyList(),
+    onRecordSearch: ((String) -> Unit)? = null,
+    onClearSearchHistory: (() -> Unit)? = null
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var mediaType by rememberSaveable { mutableStateOf("全部") }
@@ -2246,7 +2616,14 @@ private fun SearchTab(
     }
 
     val q = query.trim()
-    val liveHits = if (q.isBlank() || mediaType != "全部") emptyList()
+    LaunchedEffect(q) {
+        if (q.length >= 2) {
+            delay(1200L)
+            onRecordSearch?.invoke(q)
+        }
+    }
+    // 直播命中不因影视分类筛选消失：分类只筛影视，频道始终按关键词显示
+    val liveHits = if (q.isBlank()) emptyList()
     else live.filter { it.name.contains(q, true) || it.group.contains(q, true) }
     val libraryHits = library.filter { entry ->
         (q.isBlank() || entry.title.contains(q, true) || entry.overview.contains(q, true) ||
@@ -2274,6 +2651,29 @@ private fun SearchTab(
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
         )
+        if (query.isBlank() && searchHistory.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("最近搜索", color = glass.textSecondary, fontSize = 12.sp)
+                Spacer(Modifier.width(8.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    items(searchHistory, key = { it }) { term ->
+                        BuluskyGlassCapsule(glass = glass, selected = false,
+                            onClick = { query = term }, label = term)
+                    }
+                }
+                if (onClearSearchHistory != null) {
+                    TextButton(onClick = onClearSearchHistory) {
+                        Text("清空", color = glass.textSecondary, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
         @Composable
         fun filterRow(options: List<String>, selected: String, onSelect: (String) -> Unit) {
             LazyRow(
@@ -2315,14 +2715,16 @@ private fun SearchTab(
             }
             if (libraryHits.isNotEmpty()) {
                 item { SectionTitle("影视", glass) }
-                item {
-                    // 海报网格嵌在列表内：按列数分行，评分/季数在海报角标（真实值才显示）
-                    val columns = posterColumnsFor(widthDp, dual).coerceAtLeast(2)
+                // 按行懒渲染：几万条命中也只组合可见行，不再整表 chunked 一次全画
+                val columns = posterColumnsFor(widthDp, dual).coerceAtLeast(2)
+                items(
+                    libraryHits.chunked(columns),
+                    key = { rowItems -> rowItems.firstOrNull()?.id ?: "empty" }
+                ) { rowItems ->
                     Column(
-                        modifier = Modifier.padding(horizontal = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                     ) {
-                        libraryHits.chunked(columns).forEach { rowItems ->
+                        run {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 rowItems.forEach { entry ->
                                     Column(
@@ -2403,6 +2805,8 @@ private fun SettingsTab(
     onToggleSubscription: (MobileSubscription) -> Unit,
     onDeleteSubscription: (MobileSubscription) -> Unit,
     onRefreshSubscriptions: () -> Unit,
+    onUpdateSubscription: (MobileSubscription) -> Unit = {},
+    onMoveSubscription: (MobileSubscription, Int) -> Unit = { _, _ -> },
     store: MobileStore,
     scanning: Boolean,
     onScanLibrary: () -> Unit,
@@ -2420,7 +2824,10 @@ private fun SettingsTab(
     onPasswordAction: (PasswordPurpose) -> Unit,
     onUnlockDirect: () -> Unit,
     onLock: () -> Unit,
-    onResetConfig: () -> Unit
+    onResetConfig: () -> Unit,
+    onPlaybackSettingsChanged: () -> Unit = {},
+    scanProgressText: String? = null,
+    onCancelScan: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2428,11 +2835,26 @@ private fun SettingsTab(
 
     var subName by remember { mutableStateOf("") }
     var subUrl by remember { mutableStateOf("") }
+    var editingSubscriptionId by remember { mutableStateOf<String?>(null) }
+    var subIntervalInput by remember(store.subIntervalHours) {
+        mutableStateOf(store.subIntervalHours.toString())
+    }
+    var settingsCategory by rememberSaveable { mutableStateOf("播放与画质") }
+    var cacheSizeBytes by remember { mutableLongStateOf(-1L) }
+    LaunchedEffect(settingsCategory) {
+        if (settingsCategory == "网络与缓存") {
+            cacheSizeBytes = withContext(Dispatchers.IO) {
+                context.cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            }
+        }
+    }
     // 表单随 store 变化刷新：扫码导入改了挂载后显示导入值，保存不覆盖导入挂载
+    var davName by remember(store.webDav.name) { mutableStateOf(store.webDav.name) }
     var davUrl by remember(store.webDav.serverUrl) { mutableStateOf(store.webDav.serverUrl) }
     var davPath by remember(store.webDav.path) { mutableStateOf(store.webDav.path) }
     var davUser by remember(store.webDav.username) { mutableStateOf(store.webDav.username) }
     var davPass by remember(store.webDav.password) { mutableStateOf(store.webDav.password) }
+    var serverName by remember(store.mediaServer.name) { mutableStateOf(store.mediaServer.name) }
     var serverType by remember(store.mediaServer.type) { mutableStateOf(store.mediaServer.type) }
     var serverUrl by remember(store.mediaServer.serverUrl) { mutableStateOf(store.mediaServer.serverUrl) }
     var serverUser by remember(store.mediaServer.username) { mutableStateOf(store.mediaServer.username) }
@@ -2510,7 +2932,26 @@ private fun SettingsTab(
 
     LazyColumn(modifier = Modifier.fillMaxSize()) {
         item {
-            SettingsSection(glass, "直播订阅") {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                items(
+                    listOf(
+                        "播放与画质", "订阅与节目单", "影视库与网盘", "声音与字幕",
+                        "主题", "网络与缓存", "更新与关于", "支持与打赏"
+                    ),
+                    key = { it }
+                ) { category ->
+                    BuluskyGlassCapsule(glass = glass, selected = settingsCategory == category,
+                        onClick = { settingsCategory = category }, label = category)
+                }
+            }
+        }
+
+        if (settingsCategory == "订阅与节目单") {
+item {
+            SettingsSection(glass, "订阅与节目单") {
                 Text(
                     "支持 M3U、TXT、JSON 与 Xtream，多源同名频道自动合并为多线路，失败保留原列表。当前共 $channelCount 个频道。",
                     color = glass.textSecondary, fontSize = 13.sp
@@ -2522,13 +2963,39 @@ private fun SettingsTab(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
                         val url = subUrl.trim()
-                        if (url.isBlank()) {
-                            onNotice("请输入订阅地址")
-                        } else {
-                            onAddSubscription(subName.trim().ifBlank { "直播源 ${subscriptions.size + 1}" }, url)
-                            subName = ""; subUrl = ""
+                        val editingId = editingSubscriptionId
+                        when {
+                            url.isBlank() -> onNotice("请输入订阅地址")
+                            subscriptions.any {
+                                it.url.equals(url, true) && it.id != editingId
+                            } -> onNotice("该订阅地址已存在，未重复添加；如需修改请点原订阅的编辑")
+                            editingId != null -> {
+                                val old = subscriptions.firstOrNull { it.id == editingId }
+                                if (old != null) {
+                                    onUpdateSubscription(
+                                        old.copy(
+                                            name = subName.trim().ifBlank { old.name },
+                                            url = url
+                                        )
+                                    )
+                                    onNotice("订阅已保存，正在更新…")
+                                }
+                                editingSubscriptionId = null
+                                subName = ""; subUrl = ""
+                            }
+                            else -> {
+                                onAddSubscription(
+                                    subName.trim().ifBlank { "直播源 ${subscriptions.size + 1}" }, url
+                                )
+                                subName = ""; subUrl = ""
+                            }
                         }
-                    }) { Text("添加订阅") }
+                    }) { Text(if (editingSubscriptionId != null) "保存订阅" else "添加订阅") }
+                    if (editingSubscriptionId != null) {
+                        TextButton(onClick = {
+                            editingSubscriptionId = null; subName = ""; subUrl = ""
+                        }) { Text("取消编辑", color = glass.textSecondary) }
+                    }
                     TextButton(onClick = onRefreshSubscriptions) {
                         Text(if (refreshing) "更新中…" else "立即更新", color = glass.accent)
                     }
@@ -2545,6 +3012,17 @@ private fun SettingsTab(
                             )
                         }
                         Switch(checked = sub.enabled, onCheckedChange = { onToggleSubscription(sub) })
+                        TextButton(onClick = {
+                            editingSubscriptionId = sub.id
+                            subName = sub.name
+                            subUrl = sub.url
+                        }) { Text("编辑", color = glass.accent) }
+                        TextButton(onClick = { onMoveSubscription(sub, -1) }) {
+                            Text("上移", color = glass.textSecondary)
+                        }
+                        TextButton(onClick = { onMoveSubscription(sub, 1) }) {
+                            Text("下移", color = glass.textSecondary)
+                        }
                         TextButton(onClick = { onDeleteSubscription(sub) }) {
                             Text("删除", color = Color(0xFFF28B82))
                         }
@@ -2564,25 +3042,41 @@ private fun SettingsTab(
                         onSettingsChanged()
                     })
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    listOf(1, 3, 6, 12, 24).forEach { hours ->
-                        BuluskyGlassCapsule(glass = glass, 
-                            selected = store.subIntervalHours == hours,
-                            onClick = {
-                                store.subIntervalHours = hours
-                                onPersist()
-                                onSettingsChanged()
-                            },
-                            label = "${hours} 小时"
-                        )
-                    }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("每", color = glass.textSecondary, fontSize = 13.sp)
+                    OutlinedTextField(
+                        subIntervalInput,
+                        { input -> subIntervalInput = input.filter { it.isDigit() }.take(3) },
+                        singleLine = true,
+                        modifier = Modifier.width(96.dp)
+                    )
+                    Text("小时自动更新（1–168）", color = glass.textSecondary, fontSize = 13.sp)
+                    TextButton(onClick = {
+                        val hours = subIntervalInput.toIntOrNull()
+                        if (hours == null || hours !in 1..168) {
+                            onNotice("请输入 1–168 之间的小时数")
+                        } else {
+                            store.subIntervalHours = hours
+                            onPersist()
+                            onSettingsChanged()
+                            onNotice("自动更新间隔已保存")
+                        }
+                    }) { Text("保存", color = glass.accent) }
                 }
             }
         }
-        item {
-            SettingsSection(glass, "影视挂载 · WebDAV") {
+        }
+
+        if (settingsCategory == "影视库与网盘") {
+item {
+            SettingsSection(glass, "影视库与网盘 · WebDAV") {
                 Text("扫描挂载目录生成海报墙，优先读取 NFO 刮削信息，海报与目录离线缓存。账号密码只加密存本机。",
                     color = glass.textSecondary, fontSize = 13.sp)
+                OutlinedTextField(davName, { davName = it }, label = { Text("挂载名称（可不填）") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(davUrl, { davUrl = it }, label = { Text("服务器地址") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(davPath, { davPath = it }, label = { Text("挂载路径") },
@@ -2594,12 +3088,12 @@ private fun SettingsTab(
                     modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
-                        store.webDav = WebDavMount(davUrl.trim(), davPath.trim().ifBlank { "/dav" }, davUser.trim(), davPass)
+                        store.webDav = WebDavMount(davUrl.trim(), davPath.trim().ifBlank { "/dav" }, davUser.trim(), davPass, davName.trim(), store.webDav.enabled)
                         onPersist()
                         onScanLibrary()
                     }) { Text(if (scanning) "扫描中…" else "保存并扫描") }
                     TextButton(onClick = {
-                        val mount = WebDavMount(davUrl.trim(), davPath.trim().ifBlank { "/dav" }, davUser.trim(), davPass)
+                        val mount = WebDavMount(davUrl.trim(), davPath.trim().ifBlank { "/dav" }, davUser.trim(), davPass, davName.trim(), store.webDav.enabled)
                         scope.launch {
                             val (ok, message) = MobileWebDavScanner.testConnection(mount)
                             onNotice(message)
@@ -2610,16 +3104,40 @@ private fun SettingsTab(
                         }
                     }) { Text("测试连接", color = glass.accent) }
                 }
+                if (store.webDav.serverUrl.isNotBlank()) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("启用此挂载", color = glass.textPrimary, fontSize = 14.sp,
+                            modifier = Modifier.weight(1f))
+                        Switch(checked = store.webDav.enabled, onCheckedChange = { enabled ->
+                            store.webDav = store.webDav.copy(enabled = enabled)
+                            onPersist(); onSettingsChanged()
+                            if (enabled) onScanLibrary()
+                        })
+                        TextButton(onClick = {
+                            store.webDav = WebDavMount()
+                            davName = ""; davUrl = ""; davUser = ""; davPass = ""
+                            onPersist(); onSettingsChanged()
+                            onNotice("主 WebDAV 挂载已删除，重新扫描后条目将移除")
+                        }) { Text("删除", color = Color(0xFFF28B82)) }
+                    }
+                }
             }
         }
-        item {
-            SettingsSection(glass, "影视挂载 · Emby / Jellyfin") {
+        }
+
+        if (settingsCategory == "影视库与网盘") {
+item {
+            SettingsSection(glass, "影视挂载 · Emby / Jellyfin / NAS 影视") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("Emby", "Jellyfin").forEach { type ->
+                    listOf("Emby", "Jellyfin", "飞牛影视", "极空间影视", "绿联云").forEach { type ->
                         BuluskyGlassCapsule(glass = glass, selected = serverType == type, onClick = { serverType = type },
                             label = type)
                     }
                 }
+                Text("飞牛默认 HTTP 8005、极空间 HTTP 8021、绿联云 HTTPS 9443；地址只填主机时请带端口。NAS 影视走媒体服务登录，未经真机验证的机型可能不兼容。",
+                    color = glass.textSecondary, fontSize = 12.sp)
+                OutlinedTextField(serverName, { serverName = it }, label = { Text("挂载名称（可不填）") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(serverUrl, { serverUrl = it }, label = { Text("服务器地址") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(serverUser, { serverUser = it }, label = { Text("账号") },
@@ -2628,7 +3146,10 @@ private fun SettingsTab(
                     singleLine = true, visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth())
                 Button(onClick = {
-                    val mount = MediaServerMount(serverType, serverUrl.trim(), serverUser.trim(), serverPass)
+                    val mount = MediaServerMount(
+                        serverType, serverUrl.trim(), serverUser.trim(), serverPass,
+                        name = serverName.trim(), enabled = store.mediaServer.enabled
+                    )
                     scope.launch {
                         val (loggedIn, message) = MobileMediaServerClient.login(mount)
                         onNotice(message)
@@ -2643,15 +3164,49 @@ private fun SettingsTab(
                     Text("已登录 ${store.mediaServer.type}，可直接刷新扫描影视库。",
                         color = glass.textSecondary, fontSize = 13.sp)
                 }
+                if (store.mediaServer.serverUrl.isNotBlank()) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("启用此挂载", color = glass.textPrimary, fontSize = 14.sp,
+                            modifier = Modifier.weight(1f))
+                        Switch(checked = store.mediaServer.enabled, onCheckedChange = { enabled ->
+                            store.mediaServer = store.mediaServer.copy(enabled = enabled)
+                            onPersist(); onSettingsChanged()
+                            if (enabled) onScanLibrary()
+                        })
+                        TextButton(onClick = {
+                            store.mediaServer = MediaServerMount()
+                            serverName = ""; serverUrl = ""; serverUser = ""; serverPass = ""
+                            onPersist(); onSettingsChanged()
+                            onNotice("主媒体服务器挂载已删除，重新扫描后条目将移除")
+                        }) { Text("删除", color = Color(0xFFF28B82)) }
+                    }
+                }
             }
         }
-        item {
+        }
+
+        if (settingsCategory == "影视库与网盘") {
+item {
             SettingsSection(glass, "添加挂载") {
-                Text("手动新增任意挂载（主挂载之外可加多个）；本地文件夹走系统授权，只读本机文件。",
+                Text("手动新增任意挂载（可加多个）；本地影片走系统授权。SMB 尚未接通，不提供假入口，可在设备上开启 WebDAV 替代。",
                     color = glass.textSecondary, fontSize = 13.sp)
+                if (scanning && scanProgressText != null) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(scanProgressText, color = glass.accent, fontSize = 13.sp,
+                            modifier = Modifier.weight(1f))
+                        if (onCancelScan != null) {
+                            TextButton(onClick = onCancelScan) {
+                                Text("停止扫描", color = Color(0xFFF28B82))
+                            }
+                        }
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    listOf("WebDAV", "Emby", "Jellyfin", "本地文件夹").forEach { type ->
+                    listOf(
+                        "WebDAV", "Emby", "飞牛影视", "本地影片",
+                        "Jellyfin", "绿联云", "极空间影视", "SMB"
+                    ).forEach { type ->
                         BuluskyGlassCapsule(glass = glass, selected = addMountType == type,
                             onClick = { addMountType = type }, label = type)
                     }
@@ -2659,7 +3214,11 @@ private fun SettingsTab(
                 OutlinedTextField(addMountName, { addMountName = it },
                     label = { Text("挂载名称（可不填）") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
-                if (addMountType != "本地文件夹") {
+                if (addMountType == "SMB") {
+                    Text("SMB 尚未接通（待引入 SMB 客户端依赖后实现），当前不能保存。请在 NAS/电脑上开启 WebDAV 后用 WebDAV 挂载。",
+                        color = Color(0xFFF28B82), fontSize = 13.sp)
+                }
+                if (addMountType != "本地影片" && addMountType != "SMB") {
                     OutlinedTextField(addMountUrl, { addMountUrl = it }, label = { Text("服务器地址") },
                         singleLine = true, modifier = Modifier.fillMaxWidth())
                     if (addMountType == "WebDAV") {
@@ -2674,7 +3233,7 @@ private fun SettingsTab(
                 }
                 Button(onClick = {
                     when (addMountType) {
-                        "本地文件夹" -> {
+                        "本地影片" -> {
                             // 打开系统选文件夹期间抑制 PiP，避免播放中误进画中画
                             MobilePipState.suppress = true
                             runCatching { localTreeLauncher.launch(null) }
@@ -2683,6 +3242,7 @@ private fun SettingsTab(
                                     onNotice("无法打开文件夹选择器")
                                 }
                         }
+                        "SMB" -> onNotice("SMB 尚未接通，不能保存；请改用 WebDAV 挂载")
                         "WebDAV" -> {
                             if (addMountUrl.isBlank()) {
                                 onNotice("请输入服务器地址")
@@ -2728,7 +3288,11 @@ private fun SettingsTab(
                         }
                     }
                 }) {
-                    Text(if (addMountType == "本地文件夹") "选择本地文件夹" else "添加挂载")
+                    Text(when (addMountType) {
+                        "本地影片" -> "选择本地文件夹"
+                        "SMB" -> "SMB 未接通"
+                        else -> "添加挂载"
+                    })
                 }
                 if (store.localMounts.isNotEmpty()) {
                     Text("本地挂载", color = glass.textPrimary, fontSize = 14.sp,
@@ -2760,8 +3324,11 @@ private fun SettingsTab(
                 }
             }
         }
-        item {
-            SettingsSection(glass, "外观") {
+        }
+
+        if (settingsCategory == "主题") {
+item {
+            SettingsSection(glass, "主题") {
                 Text("液态玻璃为真实背景模糊；正常为实心；跟随系统随系统深浅切换。",
                     color = glass.textSecondary, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
@@ -2783,9 +3350,23 @@ private fun SettingsTab(
                     valueRange = 0f..1f,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Text("Logo 风格", color = glass.textPrimary, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BuluskyGlassCapsule(glass = glass, selected = true,
+                        onClick = { onNotice("当前使用经典版 Logo") }, label = "经典版（当前）")
+                    BuluskyGlassCapsule(glass = glass, selected = false,
+                        onClick = {
+                            onNotice("星空版素材尚未随手机包上传，暂不可选；上传后即可切换")
+                        }, label = "星空版（待素材）")
+                }
+                Text("手机包当前只有经典版 Logo 素材，星空版不做假切换。",
+                    color = glass.textSecondary, fontSize = 12.sp)
             }
         }
-        item {
+        }
+
+        if (settingsCategory == "影视库与网盘") {
+item {
             SettingsSection(glass, "扫码导入 / 同步到其他设备") {
                 Text(
                     "手机已配好后，扫其他 Bulusky 设备主页二维码，即可同步直播源、影视挂载、观看记录、收藏与设置（首次需在手机确认，加密传输）；" +
@@ -2856,17 +3437,34 @@ private fun SettingsTab(
                 }
             }
         }
-        item {
+        }
+
+        if (settingsCategory == "更新与关于") {
+item {
             AiSettingsSection(glass = glass, aiContext = aiContext, onNotice = onNotice)
         }
-        item {
-            SettingsSection(glass, "播放") {
-                Text("解码模式（下次播放生效）", color = glass.textPrimary, fontSize = 14.sp)
+        }
+
+        if (settingsCategory == "播放与画质") {
+item {
+            SettingsSection(glass, "播放与画质") {
+                Text("画质（只选真实线路/轨道，不假升分辨率）", color = glass.textPrimary, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf("720", "1080", "2K", "4K HDR").forEach { tier ->
+                        BuluskyGlassCapsule(glass = glass, selected = store.qualityTier == tier,
+                            onClick = {
+                                store.qualityTier = tier
+                                onPersist(); onSettingsChanged(); onPlaybackSettingsChanged()
+                            }, label = tier)
+                    }
+                }
+                Text("解码方式", color = glass.textPrimary, fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     listOf(
-                        "smart" to "智能（硬解优先）",
-                        "hardware" to "只硬解",
-                        "software" to "只软解"
+                        "smart" to "智能",
+                        "hardware" to "硬解",
+                        "software" to "软解"
                     ).forEach { (mode, label) ->
                         BuluskyGlassCapsule(glass = glass, 
                             selected = store.decodeMode == mode,
@@ -2881,57 +3479,32 @@ private fun SettingsTab(
                         )
                     }
                 }
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("同名频道合并多线路", color = glass.textPrimary, fontSize = 14.sp)
-                        Text("关闭后每条线路单独成行", color = glass.textSecondary, fontSize = 12.sp)
-                    }
-                    Switch(checked = mergeChannels, onCheckedChange = onMergeChannels)
-                }
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("线路失败自动切换备用线路", color = glass.textPrimary, fontSize = 14.sp)
-                    }
-                    Switch(checked = store.autoFailover, onCheckedChange = { enabled ->
-                        store.autoFailover = enabled
-                        onPersist()
-                        onSettingsChanged()
-                    })
-                }
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("死线路自动剔除", color = glass.textPrimary, fontSize = 14.sp)
-                        Text("连续失败 3 次剔除 7 天，当前已剔除 " +
-                            store.deadRoutes.count { it.value[0] >= 3 } + " 条",
-                            color = glass.textSecondary, fontSize = 12.sp)
-                    }
-                    Switch(checked = store.deadRoutePrune, onCheckedChange = { enabled ->
-                        store.deadRoutePrune = enabled
-                        onPersist()
-                        onSettingsChanged()
-                    })
-                }
+                Text("播放缓冲", color = glass.textPrimary, fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = {
-                        store.deadRoutes.clear()
-                        onPersist()
-                        onSettingsChanged()
-                        onNotice("死线路记录已清除")
-                    }) { Text("清除死线路记录", color = glass.accent) }
-                    TextButton(onClick = {
-                        context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE)
-                            .edit().remove("pref_decode_mode").apply()
-                        // 只清逐频道软解记忆，保留解码模式
-                        val prefs = context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE)
-                        val editor = prefs.edit()
-                        prefs.all.keys.filter { it.startsWith("soft_") }.forEach { editor.remove(it) }
-                        editor.putString("pref_decode_mode", store.decodeMode).apply()
-                        onNotice("解码记忆已清除")
-                    }) { Text("清除解码记忆", color = glass.accent) }
+                    listOf("低延迟", "均衡", "流畅").forEach { mode ->
+                        BuluskyGlassCapsule(glass = glass, selected = store.bufferMode == mode,
+                            onClick = {
+                                store.bufferMode = mode
+                                onPersist(); onSettingsChanged(); onPlaybackSettingsChanged()
+                            }, label = mode)
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("自动播放下一集", color = glass.textPrimary, fontSize = 14.sp)
+                        Text("剧集播完后自动续下一集", color = glass.textSecondary, fontSize = 12.sp)
+                    }
+                    Switch(checked = store.autoPlayNext, onCheckedChange = { enabled ->
+                        store.autoPlayNext = enabled
+                        onPersist(); onSettingsChanged()
+                    })
                 }
             }
         }
-        item {
+        }
+
+        if (settingsCategory == "网络与缓存") {
+item {
             SettingsSection(glass, "局域网同步") {
                 Text("无云端：另一台设备扫二维码或打开地址，输入配对码即可推送订阅到本机；也可从对方设备拉取订阅。",
                     color = glass.textSecondary, fontSize = 13.sp)
@@ -2990,7 +3563,9 @@ private fun SettingsTab(
                 }
             }
         }
-        if (securityRevealed) {
+        }
+
+if (securityRevealed) {
             item {
                 SettingsSection(glass, "安全与隐私") {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -3037,7 +3612,9 @@ private fun SettingsTab(
                 }
             }
         }
-        item {
+
+        if (settingsCategory == "订阅与节目单") {
+item {
             SettingsSection(glass, "节目单 EPG") {
                 Text("订阅声明的 EPG 地址会自动填入；也可手动填写 XMLTV 地址。直播列表显示当前与下一档节目。",
                     color = glass.textSecondary, fontSize = 13.sp)
@@ -3060,10 +3637,16 @@ private fun SettingsTab(
                 Text(epgInfo, color = glass.textSecondary, fontSize = 13.sp)
             }
         }
-        item {
+        }
+
+        if (settingsCategory == "更新与关于") {
+item {
             OtaSettingsSection(glass = glass, currentVersion = versionName, onNotice = onNotice)
         }
-        item {
+        }
+
+        if (settingsCategory == "更新与关于") {
+item {
             SettingsSection(glass, "关于") {
                 Row(
                     modifier = Modifier.fillMaxWidth()
@@ -3097,8 +3680,119 @@ private fun SettingsTab(
                 }
             }
         }
-        item { Spacer(Modifier.height(18.dp)) }
-    }
+        }
+
+        if (settingsCategory == "声音与字幕") {
+item {
+            SettingsSection(glass, "声音与字幕") {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("显示字幕", color = glass.textPrimary, fontSize = 14.sp)
+                        Text("关闭后播放器不渲染字幕轨", color = glass.textSecondary, fontSize = 12.sp)
+                    }
+                    Switch(checked = store.subtitleEnabled, onCheckedChange = { enabled ->
+                        store.subtitleEnabled = enabled
+                        onPersist(); onSettingsChanged(); onPlaybackSettingsChanged()
+                    })
+                }
+                Text("偏好音轨语言", color = glass.textPrimary, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf("" to "自动", "zh" to "中文", "en" to "英文", "ja" to "日文", "ko" to "韩文")
+                        .forEach { (code, label) ->
+                            BuluskyGlassCapsule(glass = glass,
+                                selected = store.preferredAudioLanguage == code,
+                                onClick = {
+                                    store.preferredAudioLanguage = code
+                                    onPersist(); onSettingsChanged(); onPlaybackSettingsChanged()
+                                }, label = label)
+                        }
+                }
+                Text("偏好字幕语言", color = glass.textPrimary, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf("" to "自动", "zh" to "中文", "en" to "英文", "ja" to "日文", "ko" to "韩文")
+                        .forEach { (code, label) ->
+                            BuluskyGlassCapsule(glass = glass,
+                                selected = store.preferredTextLanguage == code,
+                                onClick = {
+                                    store.preferredTextLanguage = code
+                                    onPersist(); onSettingsChanged(); onPlaybackSettingsChanged()
+                                }, label = label)
+                        }
+                }
+                Text("语言偏好只在影片存在对应音轨/字幕轨时生效，不生成假字幕。",
+                    color = glass.textSecondary, fontSize = 12.sp)
+            }
+        }
+        }
+
+        if (settingsCategory == "网络与缓存") {
+item {
+            SettingsSection(glass, "网络与缓存") {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("订阅拉取镜像加速（GitHub 源）", color = glass.textPrimary, fontSize = 14.sp)
+                        Text("仅对 GitHub 托管订阅生效；拉取失败时可关闭改直连",
+                            color = glass.textSecondary, fontSize = 12.sp)
+                    }
+                    Switch(checked = store.mirrorEnabled, onCheckedChange = { enabled ->
+                        store.mirrorEnabled = enabled
+                        onPersist(); onSettingsChanged()
+                    })
+                }
+                Text(
+                    if (cacheSizeBytes < 0L) "缓存大小计算中…"
+                    else "缓存占用约 " + (cacheSizeBytes / 1024 / 1024) + " MB（节目单/图片等临时缓存）",
+                    color = glass.textSecondary, fontSize = 13.sp
+                )
+                TextButton(onClick = {
+                    scope.launch {
+                        val cleared = withContext(Dispatchers.IO) {
+                            runCatching {
+                                context.cacheDir.listFiles()?.forEach { child ->
+                                    child.deleteRecursively()
+                                }
+                                true
+                            }.getOrDefault(false)
+                        }
+                        cacheSizeBytes = withContext(Dispatchers.IO) {
+                            context.cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                        }
+                        onNotice(
+                            if (cleared) "缓存已清除，订阅、挂载与观看记录不受影响"
+                            else "缓存清除失败，请稍后重试"
+                        )
+                    }
+                }) { Text("清除缓存", color = glass.accent) }
+            }
+        }
+        }
+
+        if (settingsCategory == "支持与打赏") {
+item {
+            SettingsSection(glass, "支持与打赏") {
+                Text("感谢使用 Bulusky。打赏完全自愿，不解锁任何功能，也不影响播放。",
+                    color = glass.textSecondary, fontSize = 13.sp)
+                Text("打赏二维码尚未配置，配置后将在此显示；当前不提供假二维码或收款链接。",
+                    color = glass.textSecondary, fontSize = 13.sp)
+            }
+        }
+        }
+
+        if (settingsCategory == "更新与关于") {
+item {
+            SettingsSection(glass, "海报与元数据") {
+                Text("海报优先使用挂载内的 NFO/海报文件与媒体服务器真实元数据；无真实海报时只显示片名占位，不生成假海报或假评分。",
+                    color = glass.textSecondary, fontSize = 13.sp)
+                Text("手机端暂无内置 TMDB 刮削槽：电影海报依赖挂载元数据；电视端刮削与手机端互不冒充。",
+                    color = glass.textSecondary, fontSize = 13.sp)
+            }
+        }
+        }
+
+item { Spacer(Modifier.height(18.dp)) }
+}
 
     // 编辑额外挂载（地址/账号/密码可改，保存后重新扫描）
     editingExtra?.let { (index, isWebDav) ->
@@ -3237,6 +3931,10 @@ private fun OtaSettingsSection(glass: GlassState, currentVersion: String, onNoti
     var expectedSha by remember { mutableStateOf<String?>(null) }
     var releaseNotes by remember { mutableStateOf("") }
     var downloading by remember { mutableStateOf(false) }
+    var downloadCancelRequested by remember { mutableStateOf(false) }
+    var assetName by remember { mutableStateOf("") }
+    var assetSizeBytes by remember { mutableLongStateOf(0L) }
+    var assetMissing by remember { mutableStateOf(false) }
     var downloadPercent by remember { mutableIntStateOf(0) }
     var statusText by remember { mutableStateOf<String?>(null) }
 
@@ -3282,17 +3980,24 @@ private fun OtaSettingsSection(glass: GlassState, currentVersion: String, onNoti
                 checking = true
                 statusText = null
                 scope.launch {
-                    val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+                    val abis = Build.SUPPORTED_ABIS.toList()
                     val result = withContext(Dispatchers.IO) {
                         UpdateChecker.checkLatestRelease(
                             currentVersion = currentVersion,
-                            preferredAbi = abi,
-                            preferTvApk = false
+                            preferredAbi = abis.firstOrNull().orEmpty(),
+                            preferTvApk = false,
+                            supportedAbis = abis
                         )
                     }
                     checking = false
                     val updateError = result.errorMessage
-                    if (updateError != null) {
+                    if (result.noRelease) {
+                        latestVersion = null
+                        hasUpdate = false
+                        downloadUrl = ""
+                        assetMissing = false
+                        statusText = "暂无正式版发布，正式版发布后可在此更新"
+                    } else if (updateError != null) {
                         statusText = updateError
                         onNotice(updateError)
                     } else {
@@ -3303,15 +4008,24 @@ private fun OtaSettingsSection(glass: GlassState, currentVersion: String, onNoti
                         downloadUrl = result.downloadUrl
                         expectedSha = result.expectedSha256
                         releaseNotes = result.releaseNotes
-                        statusText = if (hasUpdate) "发现新版本 ${result.latestVersion}"
-                        else "已是最新版本"
+                        assetName = result.assetName
+                        assetSizeBytes = result.assetSizeBytes
+                        assetMissing = result.assetMissing ||
+                            (hasUpdate && result.downloadUrl.isBlank())
+                        statusText = when {
+                            assetMissing ->
+                                "发现新版本 ${result.latestVersion}，但暂无匹配本机架构的手机安装包，已拒绝用其它包替代"
+                            hasUpdate -> "发现新版本 ${result.latestVersion}"
+                            else -> "已是最新版本"
+                        }
                     }
                 }
             }) { Text(if (checking) "检查中…" else "检查更新") }
-            if (hasUpdate && downloadUrl.endsWith(".apk", true)) {
+            if (hasUpdate && !assetMissing && downloadUrl.endsWith(".apk", true)) {
                 Button(onClick = {
                     if (downloading) return@Button
                     downloading = true
+                    downloadCancelRequested = false
                     downloadPercent = 0
                     statusText = "正在下载更新…"
                     scope.launch {
@@ -3326,7 +4040,9 @@ private fun OtaSettingsSection(glass: GlassState, currentVersion: String, onNoti
                                 expectedSha256 = expectedSha,
                                 onProgress = { percent, _, _ ->
                                     downloadPercent = percent
-                                }
+                                },
+                                expectedSizeBytes = assetSizeBytes,
+                                isCancelled = { downloadCancelRequested }
                             )
                         }
                         downloading = false
@@ -3334,18 +4050,32 @@ private fun OtaSettingsSection(glass: GlassState, currentVersion: String, onNoti
                             statusText = "下载完成，正在打开安装器…"
                             installApk(file)
                         }.onFailure { error ->
-                            statusText = "下载失败：" + (error.message ?: "网络异常") +
-                                "，请检查网络后重试"
+                            statusText = if (downloadCancelRequested) {
+                                "已取消下载"
+                            } else {
+                                "下载失败：" + (error.message ?: "网络异常") +
+                                    "，请检查网络后重试"
+                            }
                             onNotice(statusText!!)
                         }
                     }
                 }) {
                     Text(if (downloading) "下载中 $downloadPercent%" else "下载并安装")
                 }
+                if (downloading) {
+                    TextButton(onClick = { downloadCancelRequested = true }) {
+                        Text("取消下载", color = Color(0xFFF28B82))
+                    }
+                }
             }
         }
-        if (hasUpdate && !downloadUrl.endsWith(".apk", true) && latestVersion != null) {
-            Text("最新版本暂无可直接安装的 APK，请稍后再试。",
+        if (assetName.isNotBlank()) {
+            Text("安装包：$assetName" +
+                if (assetSizeBytes > 0L) "（约 ${assetSizeBytes / 1024 / 1024} MB）" else "",
+                color = glass.textSecondary, fontSize = 12.sp)
+        }
+        if (assetMissing) {
+            Text("已按手机包与本机架构精确匹配，未找到对应安装包时不会下载电视包或其它架构包。",
                 color = glass.textSecondary, fontSize = 13.sp)
         }
         statusText?.let { Text(it, color = glass.textSecondary, fontSize = 13.sp) }

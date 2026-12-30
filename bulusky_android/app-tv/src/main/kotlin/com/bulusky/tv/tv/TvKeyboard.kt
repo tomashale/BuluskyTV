@@ -690,20 +690,20 @@ private fun TvKeyboardSheet(
     val pwCancelFocus = remember { FocusRequester() }
     val pwConfirmFocus = remember { FocusRequester() }
 
-    // v18 紧凑自适应：覆盖层约占屏高一半，宽度显式按屏宽钳制
-    // （Dialog wrap 测量下 fillMaxWidth 会把键行撑出屏外，右侧键被切）。
+    // v19：整张键盘（含标题行与内边距）压到屏高约 40% 以内：
+    // 按屏高预算反推键高，跨屏卡与二维码同步缩小，字符完整不裁切。
     // 每行权重合计 12（数字行 3），键宽由权重均分，10 列完整不溢出。
-    val keyHeight = when {
-        configuration.screenHeightDp < 500 -> 34.dp
-        configuration.screenHeightDp < 620 -> 36.dp
-        configuration.screenHeightDp < 800 -> 40.dp
-        else -> 44.dp
-    }
-    val keyGap = 5.dp
-    val keysAreaHeight = keyHeight * layout.size + keyGap * (layout.size - 1)
-    val crossWidth = if (configuration.screenWidthDp < 900) 150.dp else 168.dp
-    val sheetWidth = minOf(configuration.screenWidthDp - 48, 920).dp
-    val qrSize = (keysAreaHeight - 8.dp).coerceIn(140.dp, 220.dp)
+    val keyGap = 4.dp
+    val rows = layout.size.coerceAtLeast(1)
+    val sheetBudgetDp = configuration.screenHeightDp * 0.40f
+    val headerAndPaddingDp = 74f
+    val keyHeightDp = ((sheetBudgetDp - headerAndPaddingDp -
+        keyGap.value * (rows - 1)) / rows).coerceIn(25f, 38f)
+    val keyHeight = keyHeightDp.dp
+    val keysAreaHeight = keyHeight * rows + keyGap * (rows - 1)
+    val crossWidth = if (configuration.screenWidthDp < 900) 122.dp else 138.dp
+    val sheetWidth = minOf(configuration.screenWidthDp - 48, 880).dp
+    val qrSize = (keysAreaHeight - 8.dp).coerceIn(104.dp, 168.dp)
 
     val cursorTransition = rememberInfiniteTransition(label = "kbCursor")
     val cursorAlpha by cursorTransition.animateFloat(
@@ -1042,7 +1042,7 @@ private fun TvKeyboardSheet(
                                 }
                             }
                         }
-                        .padding(horizontal = 18.dp, vertical = 12.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     // 顶部：标签 + 当前输入内容（密码掩码，长文本自动滚到尾部）+ 状态
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1070,7 +1070,7 @@ private fun TvKeyboardSheet(
                                     Text(
                                         text = displayText,
                                         color = if (draft.isEmpty()) KbTextMuted else KbTextPrimary,
-                                        fontSize = 19.sp,
+                                        fontSize = 17.sp,
                                         maxLines = 1,
                                         softWrap = false
                                     )
@@ -1100,7 +1100,7 @@ private fun TvKeyboardSheet(
                             maxLines = 1
                         )
                     }
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(6.dp))
                     when {
                         pending != null -> {
                             Column(
@@ -1518,19 +1518,19 @@ private fun KbCrossCard(
             .hoverable(interaction)
             .kbActivationKeys(onActivate = onActivate)
             .clickable(interactionSource = interaction, indication = null, onClick = onActivate)
-            .padding(12.dp),
+            .padding(8.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             KbQrGlyph(
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(28.dp),
                 tint = if (providerAvailable) KbCyan else KbTextMuted
             )
             Spacer(Modifier.height(8.dp))
             Text(
                 text = "跨屏输入",
                 color = KbTextPrimary,
-                fontSize = 19.sp,
+                fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1
             )

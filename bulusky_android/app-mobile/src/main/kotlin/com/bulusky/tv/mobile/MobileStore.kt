@@ -245,6 +245,26 @@ class MobileStore(context: Context) {
     var autoFailover: Boolean = true
     /** 解码模式 smart/hardware/software，与播放器 bulusky_decode prefs 同步。 */
     var decodeMode: String = "smart"
+    /** 画质档位（播放与画质定版）：720 / 1080 / 2K / 4K HDR，只约束真实线路/轨道，不假升。 */
+    var qualityTier: String = "1080"
+    /** 播放缓冲档位：低延迟 / 均衡 / 流畅，真下发播放器 LoadControl。 */
+    var bufferMode: String = "均衡"
+    /** 自动播放下一集（点播剧集播完自动续下一集）。 */
+    var autoPlayNext: Boolean = true
+    /** Logo 风格：星空版 / 经典版（应用内顶栏/启动/关于；桌面图标系统固定）。 */
+    var logoStyle: String = "星空版"
+    /** 声音与字幕：默认字幕开关与偏好语言（空=跟随内容），真下发轨道选择参数。 */
+    var subtitleEnabled: Boolean = true
+    var preferredAudioLanguage: String = ""
+    var preferredTextLanguage: String = ""
+    /** 每频道上次成功线路：channelKey -> url 哈希（不落明文地址），下次优先播。 */
+    var lastRouteHashByChannel: MutableMap<String, String> = mutableMapOf()
+    /** 搜索历史（仅本机，最多 20 条）。 */
+    var searchHistory: MutableList<String> = mutableListOf()
+    /** 订阅拉取镜像加速（GitHub 源）；关闭后直连。 */
+    var mirrorEnabled: Boolean = true
+    /** 画面缩放：适应 / 填充 / 拉伸（播放控制层切换）。 */
+    var resizeModeName: String = "填充"
     /** 最近一次保存失败原因（加密失败等），UI 据此报错不报成功。 */
     var lastSaveError: String? = null
         private set
@@ -366,12 +386,35 @@ class MobileStore(context: Context) {
         epgUrl = MobileCrypto.decryptField(root.optString("epgUrlEnc").ifBlank { root.optString("epgUrl") })
         epgLastRefreshTs = root.optLong("epgLastRefreshTs", 0L)
         subAutoUpdate = root.optBoolean("subAutoUpdate", true)
-        subIntervalHours = root.optInt("subIntervalHours", 6).coerceIn(1, 24)
+        subIntervalHours = root.optInt("subIntervalHours", 6).coerceIn(1, 168)
         mergeChannels = root.optBoolean("mergeChannels", true)
         deadRoutePrune = root.optBoolean("deadRoutePrune", true)
         autoFailover = root.optBoolean("autoFailover", true)
         decodeMode = root.optString("decodeMode", "smart")
             .takeIf { it in listOf("smart", "hardware", "software") } ?: "smart"
+        qualityTier = root.optString("qualityTier", "1080")
+            .takeIf { it in listOf("720", "1080", "2K", "4K HDR") } ?: "1080"
+        bufferMode = root.optString("bufferMode", "均衡")
+            .takeIf { it in listOf("低延迟", "均衡", "流畅") } ?: "均衡"
+        autoPlayNext = root.optBoolean("autoPlayNext", true)
+        logoStyle = root.optString("logoStyle", "星空版")
+            .takeIf { it in listOf("星空版", "经典版") } ?: "星空版"
+        subtitleEnabled = root.optBoolean("subtitleEnabled", true)
+        preferredAudioLanguage = root.optString("preferredAudioLanguage", "")
+        preferredTextLanguage = root.optString("preferredTextLanguage", "")
+        lastRouteHashByChannel = mutableMapOf()
+        root.optJSONObject("lastRouteHashByChannel")?.let { obj ->
+            obj.keys().forEach { k -> obj.optString(k).takeIf { it.isNotBlank() }
+                ?.let { lastRouteHashByChannel[k] = it } }
+        }
+        searchHistory = mutableListOf()
+        root.optJSONArray("searchHistory")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }
+                ?.let { searchHistory.add(it) }
+        }
+        mirrorEnabled = root.optBoolean("mirrorEnabled", true)
+        resizeModeName = root.optString("resizeModeName", "填充")
+            .takeIf { it in listOf("适应", "填充", "拉伸") } ?: "填充"
     }
 
     private fun parseWebDav(o: JSONObject): WebDavMount = WebDavMount(
@@ -460,13 +503,24 @@ class MobileStore(context: Context) {
         root.put("deadRoutePrune", deadRoutePrune)
         root.put("autoFailover", autoFailover)
         root.put("decodeMode", decodeMode)
+        root.put("qualityTier", qualityTier)
+        root.put("bufferMode", bufferMode)
+        root.put("autoPlayNext", autoPlayNext)
+        root.put("logoStyle", logoStyle)
+        root.put("subtitleEnabled", subtitleEnabled)
+        root.put("preferredAudioLanguage", preferredAudioLanguage)
+        root.put("preferredTextLanguage", preferredTextLanguage)
+        root.put("lastRouteHashByChannel", JSONObject(lastRouteHashByChannel as Map<*, *>))
+        root.put("searchHistory", JSONArray(searchHistory.take(20)))
+        root.put("mirrorEnabled", mirrorEnabled)
+        root.put("resizeModeName", resizeModeName)
         return root
     }
 
     /** 原子写：先写临时文件，旧文件复制为备份，再改名替换。 */
     private fun atomicWrite(target: File, text: String): Boolean {
         return runCatching {
-            val tmp = File(dir, target.name + ".tmp")
+            val tmp = File(dir, target.name + "." + Thread.currentThread().id + ".tmp")
             tmp.writeText(text, Charsets.UTF_8)
             if (target.exists() && target.length() > 0) {
                 runCatching { target.copyTo(File(dir, target.name + ".bak"), overwrite = true) }

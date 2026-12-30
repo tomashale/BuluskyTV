@@ -183,7 +183,12 @@ fun LibraryDetailPane(
     onToggleLike: () -> Unit,
     onPlay: (url: String, title: String, headers: Map<String, String>) -> Unit,
     onClose: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // v19：续播位置真实显示 + 重新开始分开；相关推荐只用同库真实条目
+    resumePositionMs: Long = 0L,
+    onPlayFromStart: ((url: String, title: String, headers: Map<String, String>) -> Unit)? = null,
+    related: List<LibraryEntry> = emptyList(),
+    onSelectRelated: ((LibraryEntry) -> Unit)? = null
 ) {
     LazyColumn(modifier = modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
@@ -207,7 +212,19 @@ fun LibraryDetailPane(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (entry.playUrl.isNotBlank()) {
                             Button(onClick = { onPlay(entry.playUrl, entry.title, entry.headers) }) {
-                                Text(if (entry.episodes.isNotEmpty()) "播放第一集" else "播放")
+                                Text(
+                                    when {
+                                        resumePositionMs > 5_000L ->
+                                            "继续播放 ${resumePositionMs / 60000} 分钟处"
+                                        entry.episodes.isNotEmpty() -> "播放第一集"
+                                        else -> "播放"
+                                    }
+                                )
+                            }
+                            if (resumePositionMs > 5_000L && onPlayFromStart != null) {
+                                TextButton(onClick = {
+                                    onPlayFromStart(entry.playUrl, entry.title, entry.headers)
+                                }) { Text("重新开始", color = glass.accent) }
                             }
                         }
                         TextButton(onClick = onToggleLike) {
@@ -238,6 +255,31 @@ fun LibraryDetailPane(
                         .padding(horizontal = 14.dp, vertical = 12.dp)
                 ) {
                     Text(episode.title, color = glass.textPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        if (related.isNotEmpty() && onSelectRelated != null) {
+            item { Text("相关推荐", color = glass.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+            item {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    related.take(4).forEach { rel ->
+                        Column(
+                            modifier = Modifier.weight(1f).clickable { onSelectRelated(rel) }
+                        ) {
+                            PosterImage(
+                                entry = rel, glass = glass,
+                                modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f)
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                rel.title, color = glass.textPrimary, fontSize = 12.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
         }

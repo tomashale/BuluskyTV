@@ -106,11 +106,11 @@ object MobilePlaylist {
         return trimmed
     }
 
-    fun fetchText(url: String, userAgent: String = ""): String {
+    fun fetchText(url: String, userAgent: String = "", mirrorEnabled: Boolean = true): String {
         val mirrors = listOf("https://ghfast.top/", "https://gh-proxy.com/")
         val isGithub = url.contains("github", ignoreCase = true) &&
             !url.contains("password=", ignoreCase = true) && !url.contains("username=", ignoreCase = true)
-        if (isGithub && userAgent.isBlank()) {
+        if (mirrorEnabled && isGithub && userAgent.isBlank()) {
             return GithubMirrorFetcher.fetchTextWithMirrors(url, mirrors).first
         }
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -233,20 +233,20 @@ object MobilePlaylist {
     data class SubscriptionLoad(val channels: List<MobileChannel>, val epgUrls: List<String>)
 
     /** 拉取一个订阅（含 JSON 引用一层跟进），失败抛异常由调用方保留旧列表。 */
-    fun loadSubscription(sub: MobileSubscription): SubscriptionLoad {
+    fun loadSubscription(sub: MobileSubscription, mirrorEnabled: Boolean = true): SubscriptionLoad {
         val url = normalizeXtreamUrl(sub.url)
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
             // 直接粘贴的列表文本
             val parsed = parseContent(url, sub.id)
             return SubscriptionLoad(parsed.channels, parsed.epgUrls)
         }
-        val body = fetchText(url)
+        val body = fetchText(url, mirrorEnabled = mirrorEnabled)
         val parsed = parseContent(body, sub.id)
         val all = parsed.channels.toMutableList()
         val epgUrls = parsed.epgUrls.toMutableList()
         for ((_, refUrl, refUa) in parsed.refs) {
             runCatching {
-                val refBody = fetchText(normalizeXtreamUrl(refUrl), refUa)
+                val refBody = fetchText(normalizeXtreamUrl(refUrl), refUa, mirrorEnabled)
                 val refParsed = parseContent(refBody, sub.id)
                 all.addAll(refParsed.channels)
                 epgUrls.addAll(refParsed.epgUrls)

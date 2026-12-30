@@ -361,6 +361,9 @@ fun MountImportPreviewDialog(
                         ImportKind.WEBDAV to "WebDAV",
                         ImportKind.EMBY to "Emby",
                         ImportKind.JELLYFIN to "Jellyfin",
+                        ImportKind.FNOS to "飞牛影视",
+                        ImportKind.ZSPACE to "极空间影视",
+                        ImportKind.UGREEN to "绿联云",
                         ImportKind.SUBSCRIPTION to "直播订阅"
                     ).forEach { (k, label) ->
                         BuluskyGlassCapsule(glass = glass, selected = kind == k,
@@ -420,7 +423,10 @@ fun MountImportPreviewDialog(
                                 }
                             }
                         }
-                        ImportKind.EMBY, ImportKind.JELLYFIN -> {
+                        ImportKind.SMB -> errorText =
+                            "SMB 尚未接通，暂不能保存；可改用该设备的 WebDAV 方式挂载"
+                        ImportKind.EMBY, ImportKind.JELLYFIN,
+                        ImportKind.FNOS, ImportKind.ZSPACE, ImportKind.UGREEN -> {
                             when {
                                 serverUrl.isBlank() -> errorText = "请填写服务器地址"
                                 username.isBlank() -> errorText = "请补填账号，登录验证通过后才能保存"
@@ -428,7 +434,13 @@ fun MountImportPreviewDialog(
                                 else -> {
                                     busy = true
                                     scope.launch {
-                                        val type = if (kind == ImportKind.EMBY) "Emby" else "Jellyfin"
+                                        val type = when (kind) {
+                                            ImportKind.EMBY -> "Emby"
+                                            ImportKind.JELLYFIN -> "Jellyfin"
+                                            ImportKind.FNOS -> "飞牛影视"
+                                            ImportKind.ZSPACE -> "极空间影视"
+                                            else -> "绿联云"
+                                        }
                                         val mount = MediaServerMount(type, serverUrl.trim(),
                                             username.trim(), password, name = name.trim())
                                         val (loggedIn, message) = MobileMediaServerClient.login(mount)
@@ -445,7 +457,8 @@ fun MountImportPreviewDialog(
             ) {
                 Text(when {
                     busy -> "验证中…"
-                    kind == ImportKind.EMBY || kind == ImportKind.JELLYFIN -> "登录验证并保存"
+                    kind in listOf(ImportKind.EMBY, ImportKind.JELLYFIN, ImportKind.FNOS,
+                        ImportKind.ZSPACE, ImportKind.UGREEN) -> "登录验证并保存"
                     kind == ImportKind.WEBDAV -> "测试并保存"
                     else -> "保存"
                 })
@@ -501,6 +514,74 @@ fun SyncConfirmDialog(
             Button(onClick = onConfirm, enabled = !busy) {
                 Text(if (busy) "同步中…" else "确认同步")
             }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }
+        }
+    )
+}
+
+/**
+ * 跨屏输入（手机发送端）：扫 TV 内置键盘的一次性二维码后在此填写，
+ * 提交到 TV /input/submit，令牌一次性消费；内容不在本机落盘。
+ * 密码字段由 TV 端确认，手机端提供掩码显示切换。
+ */
+@Composable
+fun CrossScreenInputDialog(
+    glass: GlassState,
+    target: MountImportParser.CrossScreenTarget,
+    onDismiss: () -> Unit,
+    onNotice: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var text by remember(target) { mutableStateOf("") }
+    var masked by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        containerColor = if (glass.dark) Color(0xFF1C2331) else Color.White,
+        titleContentColor = glass.textPrimary,
+        textContentColor = glass.textPrimary,
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("跨屏输入") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "在手机上填写，发送后电视自动填入当前输入框。链接一次性有效，过期请在电视上重新生成。",
+                    color = glass.textSecondary, fontSize = 13.sp
+                )
+                OutlinedTextField(
+                    text, { text = it },
+                    label = { Text("输入内容") },
+                    singleLine = false,
+                    visualTransformation = if (masked) PasswordVisualTransformation()
+                    else androidx.compose.ui.text.input.VisualTransformation.None,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                TextButton(onClick = { masked = !masked }) {
+                    Text(if (masked) "显示内容" else "掩码显示（密码用）", color = glass.accent)
+                }
+                errorText?.let { Text(it, color = Color(0xFFF28B82), fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    errorText = null
+                    scope.launch {
+                        val (ok, message) = MountImportParser.submitCrossScreen(target, text)
+                        busy = false
+                        if (ok) {
+                            onNotice(message)
+                            onDismiss()
+                        } else {
+                            errorText = message
+                        }
+                    }
+                }
+            ) { Text(if (busy) "发送中…" else "发送到电视") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }

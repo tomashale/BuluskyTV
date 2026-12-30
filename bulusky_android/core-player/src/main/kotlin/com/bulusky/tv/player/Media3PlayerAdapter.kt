@@ -391,6 +391,21 @@ class Media3PlayerAdapter(
     private var hdrPassthroughEnabled: Boolean = true
     private var onAutoSkipNextCallback: (() -> Unit)? = null
     private var preferredMaxResolution: String = "自动"
+    private var subtitleEnabledPref: Boolean = true
+    private var preferredAudioLanguagePref: String = ""
+    private var preferredTextLanguagePref: String = ""
+
+    /** 声音与字幕设置真消费：立即应用到现有播放器，后续重建也保留。 */
+    fun setAudioSubtitlePreferences(
+        subtitleEnabled: Boolean,
+        audioLanguage: String,
+        textLanguage: String
+    ) {
+        subtitleEnabledPref = subtitleEnabled
+        preferredAudioLanguagePref = audioLanguage.trim()
+        preferredTextLanguagePref = textLanguage.trim()
+        exoPlayer?.let { applyStoredPreferencesTo(it) }
+    }
     private var preferredPlaybackSpeed: Float = 1.0f
     var dolbyVisionMode: DolbyVisionMode = DolbyVisionMode.AUTO
     private var bufferMode: String = preferredBufferMode
@@ -673,13 +688,23 @@ class Media3PlayerAdapter(
     private fun applyStoredPreferencesTo(player: ExoPlayer) {
         player.setPlaybackSpeed(preferredPlaybackSpeed)
         val builder = player.trackSelectionParameters.buildUpon()
+        // 画质档位只约束真实轨道上限（选最接近的真实线路/版本），绝不假升分辨率。
         when (preferredMaxResolution) {
-            "480P" -> builder.setMaxVideoSize(854, 480)
-            "720P" -> builder.setMaxVideoSize(1280, 720)
-            "1080P" -> builder.setMaxVideoSize(1920, 1080)
-            "4K" -> builder.setMaxVideoSize(3840, 2160)
+            "480P", "480" -> builder.setMaxVideoSize(854, 480)
+            "720P", "720" -> builder.setMaxVideoSize(1280, 720)
+            "1080P", "1080" -> builder.setMaxVideoSize(1920, 1080)
+            "2K" -> builder.setMaxVideoSize(2560, 1440)
+            "4K", "4K HDR" -> builder.setMaxVideoSize(3840, 2160)
             else -> builder.clearVideoSizeConstraints()
         }
+        // 声音与字幕偏好真下发：默认字幕开关 + 偏好语言（空=不强制）。
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitleEnabledPref)
+        builder.setPreferredAudioLanguage(
+            preferredAudioLanguagePref.ifBlank { null }
+        )
+        builder.setPreferredTextLanguage(
+            preferredTextLanguagePref.ifBlank { null }
+        )
         if (!hdrPassthroughEnabled) {
             builder.setPreferredVideoMimeTypes("video/avc", "video/hevc")
         } else {

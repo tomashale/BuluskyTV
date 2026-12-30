@@ -73,6 +73,25 @@ data class WebImportSessionInfo(
  * 独立路径（/input）与独立一次性令牌，互不影响。[qrContent] 仅在服务
  * 监听+健康检查通过后非空；未就绪时为空且 [ready] 为 false，禁止先显示二维码。
  */
+/** 手机填写挂载信息（电视挂载页扫码添加专用，与订阅推送完全隔离）。 */
+data class MountImportRequest(
+    val type: String,
+    val name: String,
+    val address: String,
+    val path: String,
+    val username: String,
+    val password: String,
+    val verifyCert: Boolean
+)
+
+data class MountImportSessionInfo(
+    val qrContent: String,
+    val expiresAtMs: Long,
+    val ready: Boolean,
+    val errorText: String?,
+    val virtualAddressWarning: String? = null
+)
+
 data class CrossScreenSessionInfo(
     val qrContent: String,
     val expiresAtMs: Long,
@@ -237,6 +256,15 @@ class QrSubscriptionServer private constructor(
     private val crossScreenLock = Any()
     @Volatile
     private var crossScreenSession: CrossScreenSession? = null
+
+    private class MountImportSession(
+        val token: String,
+        val expiresAtMs: Long,
+        val onMount: (MountImportRequest) -> String?
+    )
+    private val mountImportLock = Any()
+    @Volatile
+    private var mountImportSession: MountImportSession? = null
 
     private val secureRandom = SecureRandom()
 
@@ -691,6 +719,61 @@ class QrSubscriptionServer private constructor(
     }
 
     /**
+     * 当前局域网地址是否像模拟器/虚拟网段：手机大概率连不上，必须明示，
+     * 不能让用户对着扫不通的二维码猜。10.0.2.x 为安卓模拟器宿主网段，
+     * 172.16-31 中常见虚拟机网段也提示核对（真机局域网同网段时可忽略）。
+     */
+    fun virtualAddressWarning(): String? {
+        val ip = getLocalIpAddress() ?: return null
+        return when {
+            ip.startsWith("10.0.2.") || ip.startsWith("10.0.3.") ->
+                "当前地址像模拟器虚拟网段，手机通常连不上；请在真机电视上扫码，或确认手机与电视同一局域网"
+            ip.startsWith("169.254.") ->
+                "当前地址为链路本地地址，手机通常连不上；请检查电视网络连接"
+            else -> null
+        }
+    }
+
+    /**
+     * 创建挂载扫码添加会话：手机扫码打开 /mount 表单填写挂载信息，
+     * 提交后回调 [onMount] 真保存，返回 true 才回成功且会话一次性失效。
+     * 与订阅推送/跨屏输入隔离，独立令牌与路径。
+     */
+    fun createMountImportSession(
+        onMount: (MountImportRequest) -> String?
+    ): MountImportSessionInfo {
+        if (!isReady()) start()
+        if (!isReady()) {
+            return MountImportSessionInfo(
+                "", 0L, false, status().errorText ?: "扫码服务未就绪",
+                virtualAddressWarning()
+            )
+        }
+        val ip = getLocalIpAddress()
+            ?: return MountImportSessionInfo(
+                "", 0L, false, "未获取到电视局域网地址，请检查电视网络连接",
+                virtualAddressWarning()
+            )
+        val token = generateHexToken()
+        val expiresAt = System.currentTimeMillis() + CROSS_SCREEN_TTL_MS
+        synchronized(mountImportLock) {
+            mountImportSession = MountImportSession(token, expiresAt, onMount)
+        }
+        return MountImportSessionInfo(
+            qrContent = "http://$ip:${effectivePort()}/mount?t=" +
+                URLEncoder.encode(token, "UTF-8"),
+            expiresAtMs = expiresAt,
+            ready = true,
+            errorText = null,
+            virtualAddressWarning = virtualAddressWarning()
+        )
+    }
+
+    fun cancelMountImportSession() {
+        synchronized(mountImportLock) { mountImportSession = null }
+    }
+
+    /**
      * 二维码 URL：同时含 token 与 pairing（当前快照配对码），手机扫码后据此 POST /sync。
      * token 过期后调用本函数即轮换出新 token/配对码，旧二维码失效；
      * 调用方应周期性刷新展示的二维码（见 TvMainActivity 定时刷新）。
@@ -863,7 +946,7 @@ class QrSubscriptionServer private constructor(
                             .toByteArray(Charsets.UTF_8).size
                     )
                     "/submit", "/sync", "/api/pair", "/api/push",
-                    "/input", "/input/submit" -> sendRawResponse(
+                    "/input", "/input/submit", "/mount", "/mount/submit" -> sendRawResponse(
                         conn, 405, "Method Not Allowed",
                         "text/html; charset=utf-8", ByteArray(0),
                         declaredLength = errorHtml(
@@ -1037,6 +1120,14 @@ class QrSubscriptionServer private constructor(
                 handleCrossScreenSubmit(conn, body)
                 return
             }
+            if (method == "GET" && path == "/mount") {
+                handleMountImportPage(conn, rawPath)
+                return
+            }
+            if (method == "POST" && path == "/mount/submit") {
+                handleMountImportSubmit(conn, body)
+                return
+            }
 
             // 浏览器打开根路径：不认 URL query token（二维码 token 只供 Bulusky 扫码解析，
             // 永不作为请求凭据），一律手输电视屏幕 6 位配对码。
@@ -1049,7 +1140,8 @@ class QrSubscriptionServer private constructor(
 
             // 未知路径/方法返回正常错误页，不再把表单页冒充任意路径的响应。
             if (path in listOf("/", "/index.html", "/submit", "/sync",
-                    "/api/pair", "/api/push", "/input", "/input/submit", "/health")
+                    "/api/pair", "/api/push", "/input", "/input/submit",
+                    "/mount", "/mount/submit", "/health")
             ) {
                 val html = errorHtml("请求方式不正确", "该页面不支持当前请求方式，请返回重试。")
                 sendRawResponse(conn, 405, "Method Not Allowed",
@@ -1144,6 +1236,143 @@ class QrSubscriptionServer private constructor(
         val html = errorHtml("已发送", "内容已发送到电视，可以关闭此页面。")
         sendRawResponse(conn, 200, "OK",
             "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun mountSessionOrError(
+        conn: ClientConn, token: String
+    ): MountImportSession? {
+        val session = synchronized(mountImportLock) { mountImportSession }
+        if (session == null || token.isEmpty() ||
+            !constantTimeEquals(token, session.token)
+        ) {
+            val html = errorHtml("链接已失效", "挂载添加链接无效或已被使用，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 403, "Forbidden",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return null
+        }
+        if (System.currentTimeMillis() > session.expiresAtMs) {
+            cancelMountImportSession()
+            val html = errorHtml("链接已过期", "挂载添加链接已过期，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 410, "Gone",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return null
+        }
+        return session
+    }
+
+    private fun handleMountImportPage(conn: ClientConn, rawPath: String) {
+        val token = parseFormUrlEncoded(rawPath.substringAfter("?", ""))["t"].orEmpty()
+        mountSessionOrError(conn, token) ?: return
+        val html = mountImportHtml(token, null)
+        sendRawResponse(conn, 200, "OK",
+            "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleMountImportSubmit(conn: ClientConn, body: String) {
+        val params = parseFormUrlEncoded(body)
+        val token = params["token"].orEmpty()
+        val session = mountSessionOrError(conn, token) ?: return
+        val type = params["type"].orEmpty().trim().uppercase()
+        val address = params["address"].orEmpty().trim()
+        val request = MountImportRequest(
+            type = type,
+            name = params["name"].orEmpty().trim().take(64),
+            address = address,
+            path = params["path"].orEmpty().trim().take(512),
+            username = params["username"].orEmpty().trim().take(128),
+            password = params["password"].orEmpty().take(256),
+            verifyCert = params["verifyCert"] != "0"
+        )
+        val error = when {
+            type !in setOf("WEBDAV", "EMBY", "JELLYFIN", "FEINIU", "ZSPACE", "UGREEN", "SMB") ->
+                "请选择挂载类型"
+            type == "SMB" ->
+                "SMB 尚未接通，不能保存；请在设备上开启 WebDAV 后改用 WebDAV 挂载"
+            address.isBlank() -> "请填写服务器地址"
+            !PlaybackUrlSafety.isHttpUrl(address) ->
+                "服务器地址须为 http/https 地址（可带端口），请核对后重试"
+            else -> null
+        }
+        if (error != null) {
+            val html = mountImportHtml(token, error)
+            sendRawResponse(conn, 200, "OK",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        val saveError = runCatching { session.onMount(request) }
+            .getOrElse { "电视保存挂载失败，旧挂载已保留，请检查后重试" }
+        if (saveError != null) {
+            val html = mountImportHtml(token, saveError)
+            sendRawResponse(conn, 200, "OK",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        synchronized(mountImportLock) {
+            if (mountImportSession === session) mountImportSession = null
+        }
+        val html = errorHtml("挂载已添加", "电视已保存挂载并开始扫描，可以关闭此页面。")
+        sendRawResponse(conn, 200, "OK",
+            "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun mountImportHtml(token: String, notice: String?): String {
+        val noticeHtml = if (!notice.isNullOrBlank()) {
+            "<div class=\"msg err\">${escapeHtml(notice)}</div>"
+        } else ""
+        return """
+            <!doctype html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1" />
+              <title>Bulusky 添加挂载</title>
+              <style>
+                body{margin:0;padding:24px;background:#141820;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+                .card{max-width:520px;margin:0 auto;background:#232833;border-radius:16px;padding:22px;border:1px solid rgba(255,255,255,.12)}
+                h1{margin:0 0 8px;font-size:20px;color:#6ee7b7}
+                p{margin:0 0 18px;font-size:14px;color:#cbd5e1;line-height:1.6}
+                label{display:block;font-size:13px;margin:12px 0 6px;color:#94a3b8}
+                input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #3b4456;background:#151922;color:#fff;font-size:16px}
+                button{margin-top:16px;width:100%;padding:13px;border:0;border-radius:999px;background:#6ee7b7;color:#0f172a;font-weight:700;font-size:16px}
+                .msg{margin-bottom:14px;padding:12px;border-radius:10px;background:rgba(248,113,113,.15);border:1px solid #f87171;color:#fecaca;font-size:14px}
+                .check{display:flex;align-items:center;gap:8px;color:#e2e8f0;font-size:14px}
+                .check input{width:18px;height:18px}
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <h1>Bulusky 添加挂载</h1>
+                <p>在手机上填写挂载信息，提交后电视自动保存并扫描。飞牛默认端口 8005、极空间 8021、绿联云 HTTPS 9443，地址请带端口。</p>
+                $noticeHtml
+                <form method="POST" action="/mount/submit" accept-charset="UTF-8">
+                  <input type="hidden" name="token" value="${escapeHtml(token)}" />
+                  <label>挂载类型</label>
+                  <select name="type">
+                    <option value="WEBDAV">WebDAV</option>
+                    <option value="EMBY">Emby</option>
+                    <option value="JELLYFIN">Jellyfin</option>
+                    <option value="FEINIU">飞牛影视</option>
+                    <option value="ZSPACE">极空间影视</option>
+                    <option value="UGREEN">绿联云</option>
+                    <option value="SMB">SMB（未接通）</option>
+                  </select>
+                  <label>名称（可不填）</label>
+                  <input name="name" autocomplete="off" placeholder="例如：家里 NAS" />
+                  <label>服务器地址</label>
+                  <input name="address" required autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="http://192.168.1.10:8096" />
+                  <label>挂载路径（仅 WebDAV，可不填）</label>
+                  <input name="path" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="/dav" />
+                  <label>账号</label>
+                  <input name="username" autocomplete="off" autocapitalize="off" autocorrect="off" />
+                  <label>密码</label>
+                  <input name="password" type="password" autocomplete="off" />
+                  <label class="check"><input type="checkbox" name="verifyCert" value="0" />不校验 HTTPS 证书（自签名证书时勾选）</label>
+                  <button type="submit">保存到电视并扫描</button>
+                </form>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
     }
 
     /**

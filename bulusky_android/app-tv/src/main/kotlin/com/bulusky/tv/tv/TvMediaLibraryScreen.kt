@@ -998,9 +998,9 @@ fun TvMediaLibraryScreen(
             modifier = Modifier.fillMaxSize().background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF0B0E14).copy(alpha = 0.55f),
-                        Color(0xFF0B0E14).copy(alpha = 0.18f),
-                        Color(0xFF0B0E14).copy(alpha = 0.88f)
+                        Color(0xFF0B0E14).copy(alpha = 0.62f),
+                        Color(0xFF0B0E14).copy(alpha = 0.45f),
+                        Color(0xFF0B0E14).copy(alpha = 0.90f)
                     )
                 )
             )
@@ -1008,7 +1008,7 @@ fun TvMediaLibraryScreen(
 
         Column(
             modifier = Modifier.fillMaxSize()
-                .padding(horizontal = 36.dp, vertical = 18.dp)
+                .padding(horizontal = 32.dp, vertical = 12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1022,7 +1022,10 @@ fun TvMediaLibraryScreen(
                     )
                     Spacer(modifier = Modifier.width(14.dp))
                     Text(
-                        tvSanitizeStatus(null, statusText),
+                        tvSanitizeStatus(null, statusText) +
+                            if (!isScanning && visibleItems.isNotEmpty()) {
+                                " · " + TvMetadataScraper.statusText(context)
+                            } else "",
                         color = Color(0xB3FFFFFF), fontSize = 13.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(bottom = 3.dp).widthIn(max = 560.dp)
@@ -1045,10 +1048,14 @@ fun TvMediaLibraryScreen(
             }
 
             if (selectedItem != null) {
-                Spacer(modifier = Modifier.height(14.dp))
-                Column(modifier = Modifier.fillMaxWidth(0.72f)) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier.fillMaxWidth(0.72f)
+                        .heightIn(max = 148.dp)
+                ) {
                     Text(
-                        selectedItem.title, color = Color.White, fontSize = 34.sp,
+                        tvDisplayTitle(selectedItem), color = Color.White,
+                        fontSize = 30.sp,
                         fontWeight = FontWeight.Bold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.clickable { detailItem = selectedItem }
@@ -1067,7 +1074,7 @@ fun TvMediaLibraryScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TvActionCapsule("立即播放", accent = true) {
                             playDirect(selectedItem)
@@ -1082,7 +1089,7 @@ fun TvMediaLibraryScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             if (visibleItems.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1115,7 +1122,7 @@ fun TvMediaLibraryScreen(
                     state = gridState,
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp),
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxWidth().weight(1f)
                 ) {
                     items(visibleItems, key = { it.id }) { item ->
                         TvPosterCard(
@@ -1516,6 +1523,18 @@ internal fun TvLibraryPoster(
             contentScale = contentScale,
             modifier = modifier
         )
+    } else if (maxWidth <= 640) {
+        // 海报未到/加载失败：首字占位，不留空格子冒充无海报。
+        Box(
+            modifier = modifier.background(Color(0xFF1A2130)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                tvDisplayTitle(item).take(1).ifBlank { "影" },
+                color = Color(0x8CFFFFFF), fontSize = 28.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 
@@ -1836,7 +1855,7 @@ internal fun TvMediaDetailOverlay(
             modifier = Modifier.fillMaxSize().background(
                 Brush.horizontalGradient(
                     colors = listOf(
-                        Color(0xFF0B0E14).copy(alpha = 0.88f),
+                        Color(0xFF0B0E14).copy(alpha = 0.90f),
                         Color(0xFF0B0E14).copy(alpha = 0.45f),
                         Color.Transparent
                     )
@@ -3011,4 +3030,15 @@ private fun TvMountFormOverlay(
             }
         }
     }
+}
+
+
+private fun tvDisplayTitle(item: TvMediaItem): String {
+    val title = item.title.trim()
+    // 无信息标题（如分享链接默认名）不展示，改用真实分类/类型兜底。
+    return if (title.isBlank() || title.contains("链接分享") ||
+        title.contains("来自分享")
+    ) {
+        item.category.ifBlank { item.genre }.ifBlank { "影片" }
+    } else title
 }

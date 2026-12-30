@@ -16,6 +16,7 @@ import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -64,6 +65,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.lazy.LazyRow
@@ -395,6 +397,23 @@ class TvMainActivity : ComponentActivity() {
         }, "BuluskyWebImportCancel").start()
     }
 
+    /** 挂载扫码添加会话（后台创建，避免阻塞主线程启动服务）。 */
+    private fun beginMountImport(
+        onMount: (MountImportRequest) -> String?,
+        onResult: (MountImportSessionInfo) -> Unit
+    ) {
+        Thread({
+            val info = qrSubscriptionServer.createMountImportSession(onMount)
+            mainHandler.post { onResult(info) }
+        }, "BuluskyMountImportBegin").start()
+    }
+
+    private fun cancelMountImport() {
+        Thread({
+            qrSubscriptionServer.cancelMountImportSession()
+        }, "BuluskyMountImportCancel").start()
+    }
+
     // 进程内单例：Activity 重建/叠加共用同一扫码服务，不再多实例抢端口；
     // onDestroy 走 release(owner) 计数释放。回调随最新 Activity 重绑。
     private val qrSubscriptionServer = QrSubscriptionServer.acquire(
@@ -509,6 +528,10 @@ class TvMainActivity : ComponentActivity() {
                             qrServerError = qrServerErrorState,
                             onBeginWebImport = { beginWebImport() },
                             onCancelWebImport = { cancelWebImport() },
+                            onBeginMountImport = { onMount, onResult ->
+                                beginMountImport(onMount, onResult)
+                            },
+                            onCancelMountImport = { cancelMountImport() },
                             trustedDevicesProvider = { qrSubscriptionServer.trustedSyncDevices() },
                             onRevokeTrustedDevice = { deviceId ->
                                 qrSubscriptionServer.revokeTrustedDevice(deviceId)
@@ -773,6 +796,11 @@ private fun TvLiveExperienceScreen(
     qrServerError: String? = null,
     onBeginWebImport: () -> Unit = {},
     onCancelWebImport: () -> Unit = {},
+    onBeginMountImport: (
+        (MountImportRequest) -> String?,
+        (MountImportSessionInfo) -> Unit
+    ) -> Unit = { _, _ -> },
+    onCancelMountImport: () -> Unit = {},
     trustedDevicesProvider: () -> List<TrustedSyncDevice> = { emptyList() },
     onRevokeTrustedDevice: (String) -> Boolean = { false },
     pairingCodeProvider: () -> Pair<String, Long> = { "------" to 0L },
@@ -1006,6 +1034,7 @@ private fun TvLiveExperienceScreen(
     var settingsLocateTick by remember { mutableIntStateOf(0) }
     var suppressMountFallbackUntil by remember { mutableLongStateOf(0L) }
     var webImportActive by remember { mutableStateOf(false) }
+    var mountImportActive by remember { mutableStateOf(false) }
     // 频道管理条目 id -> 稳定键（回调定位覆盖记录）；停用源的频道数据缓存。
     val channelEntryKeyMap = remember { mutableMapOf<String, String>() }
     var channelOverridesCache by remember {
@@ -2755,10 +2784,55 @@ private fun TvLiveExperienceScreen(
         activeTab = TvTopTab.SETTINGS
     }
 
-    /** 挂载扫码添加：走网页导入会话（手机同步挂载），抑制挂载管理兜底。 */
+    /**
+     * 挂载扫码添加：挂载专用页，手机填写挂载信息、电视真保存并扫描；
+     * 不再跳订阅扫码页。抑制挂载管理兜底，返回回到影视库挂载管理。
+     */
     fun openMountScanImport() {
         suppressMountFallbackUntil = System.currentTimeMillis() + 1_000L
-        openQrImport()
+        mountImportActive = true
+    }
+
+    fun closeMountImport() {
+        onCancelMountImport()
+        mountImportActive = false
+        refreshMountEntries()
+        mountManagerRequested = true
+        showMediaLibrary = true
+    }
+
+    /** 手机提交挂载：校验类型/重复后真保存，成功即触发该挂载扫描。 */
+    fun saveMountFromPhone(request: MountImportRequest): String? {
+        val type = TvMountType.values().firstOrNull { it.name == request.type }
+            ?: return "挂载类型不支持，请重新选择"
+        if (type == TvMountType.LOCAL || type == TvMountType.SMB) {
+            return "该类型不能扫码添加，请在电视上手动添加"
+        }
+        val current = TvMountStore.load(context)
+        val duplicate = current.any {
+            it.type == type &&
+                it.serverUrl.trimEnd('/') == request.address.trimEnd('/') &&
+                it.username == request.username
+        }
+        if (duplicate) return "该挂载已存在，无需重复添加"
+        val mount = TvMount(
+            type = type,
+            name = request.name,
+            serverUrl = request.address,
+            path = request.path.ifBlank { "/dav" },
+            username = request.username,
+            password = request.password,
+            verifyCert = request.verifyCert
+        )
+        if (!TvMountStore.save(context, current + mount)) {
+            return "电视保存挂载失败，旧挂载已保留，请检查后重试"
+        }
+        uiHandler.post {
+            refreshMountEntries()
+            statusNotice = "挂载已添加：${mount.displayName()}，正在扫描"
+            scanMountsMain(onlyMountId = mount.id, notify = true)
+        }
+        return null
     }
 
     /** 点播统一入口：记历史、设直播放守卫、续播 seek 排队、真切流。 */
@@ -3790,6 +3864,9 @@ private fun TvLiveExperienceScreen(
             // TvMountStore.importMountsJson，不再在本处猜类型或明文保存。
             val result = TvMountStore.importMountsJson(context, incomingMounts)
             addedMounts = result.added + result.updated
+            if (addedMounts > 0) {
+                uiHandler.post { scanMountsMain(notify = true) }
+            }
             // 导入的本地挂载 SAF 授权不随同步迁移：无持久授权的标需重新选择。
             val importedLocal = result.mounts.filter {
                 it.type == TvMountType.LOCAL
@@ -7732,6 +7809,17 @@ private fun TvLiveExperienceScreen(
                     TvBgPrimary.copy(alpha = 0.68f)
                 ))))
             when {
+                mountImportActive -> {
+                    TvMountQrImportScreen(
+                        onBeginMountImport = onBeginMountImport,
+                        onCancelMountImport = onCancelMountImport,
+                        onMountReceived = { request ->
+                            saveMountFromPhone(request)
+                        },
+                        onClose = { closeMountImport() }
+                    )
+                }
+
                 showQrSplitScreen -> {
                     qrSplitContent()
                 }
@@ -8502,26 +8590,18 @@ private fun TvMainTopBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .tvGlassSurface(
-                    LocalTvGlassSpec.current, 16,
-                    TvBgElevated.copy(alpha = 0.72f)
-                )
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-            Image(
-                painter = painterResource(
-                    id = if (logoStyle == "classic") {
-                        R.drawable.bulusky_logo_3d
-                    } else {
-                        R.drawable.bulusky_logo_galaxy
-                    }
-                ),
-                contentDescription = "Bulusky",
-                modifier = Modifier.height(26.dp)
-            )
-        }
+        // Logo 直接悬浮无深色药丸底，识别度更高；光晕靠背景融合。
+        Image(
+            painter = painterResource(
+                id = if (logoStyle == "classic") {
+                    R.drawable.bulusky_logo_3d
+                } else {
+                    R.drawable.bulusky_logo_galaxy
+                }
+            ),
+            contentDescription = "Bulusky",
+            modifier = Modifier.height(34.dp)
+        )
         Row(
             modifier = Modifier
                 .tvGlassSurface(
@@ -9015,6 +9095,117 @@ private fun TvFavChannelCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+
+@Composable
+private fun TvMountQrImportScreen(
+    onBeginMountImport: (
+        (MountImportRequest) -> String?,
+        (MountImportSessionInfo) -> Unit
+    ) -> Unit,
+    onCancelMountImport: () -> Unit,
+    onMountReceived: (MountImportRequest) -> String?,
+    onClose: () -> Unit
+) {
+    var session by remember { mutableStateOf<MountImportSessionInfo?>(null) }
+    var savedNotice by remember { mutableStateOf("") }
+    val backFocus = remember { FocusRequester() }
+    fun begin() {
+        savedNotice = ""
+        session = null
+        onBeginMountImport({ request ->
+            val error = onMountReceived(request)
+            if (error == null) {
+                savedNotice = "挂载已保存，正在扫描，返回后在影视库查看"
+            }
+            error
+        }) { info -> session = info }
+    }
+    LaunchedEffect(Unit) {
+        begin()
+        delay(80L)
+        runCatching { backFocus.requestFocus() }
+    }
+    DisposableEffect(Unit) {
+        onDispose { onCancelMountImport() }
+    }
+    BackHandler { onClose() }
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .background(Color(0xF20B0E14))
+            .focusProperties { exit = { FocusRequester.Cancel } },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.padding(32.dp)
+        ) {
+            Text(
+                "扫码添加挂载", color = Color.White, fontSize = 26.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                "手机填写，电视自动接收并扫描",
+                color = Color(0xB3FFFFFF), fontSize = 14.sp
+            )
+            val current = session
+            when {
+                current == null -> Text(
+                    "正在生成二维码...", color = Color(0xB3FFFFFF), fontSize = 14.sp
+                )
+                !current.ready -> Text(
+                    current.errorText ?: "扫码服务未就绪，请检查电视网络后重试",
+                    color = Color(0xFFFFC9C9), fontSize = 14.sp
+                )
+                else -> {
+                    val qrBitmap = remember(current.qrContent) {
+                        runCatching {
+                            generateRealQrBitmap(current.qrContent, 512)
+                        }.getOrNull()
+                    }
+                    if (qrBitmap != null) {
+                        Box(
+                            modifier = Modifier.clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(14.dp)
+                        ) {
+                            Image(
+                                bitmap = qrBitmap.asImageBitmap(),
+                                contentDescription = "挂载添加二维码",
+                                modifier = Modifier.size(248.dp)
+                            )
+                        }
+                    } else {
+                        Text(
+                            "二维码生成失败，请刷新重试",
+                            color = Color(0xFFFFC9C9), fontSize = 14.sp
+                        )
+                    }
+                    current.virtualAddressWarning?.let { warning ->
+                        Text(
+                            warning, color = Color(0xFFFFD28A), fontSize = 13.sp,
+                            modifier = Modifier.widthIn(max = 640.dp)
+                        )
+                    }
+                    Text(
+                        "二维码 5 分钟内有效，提交后自动失效；SMB 未接通请改用 WebDAV",
+                        color = Color(0x8CFFFFFF), fontSize = 12.sp
+                    )
+                }
+            }
+            if (savedNotice.isNotBlank()) {
+                Text(savedNotice, color = Color(0xFF6EE7B7), fontSize = 14.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvActionCapsule(
+                    "返回", Modifier.focusRequester(backFocus)
+                ) { onClose() }
+                TvActionCapsule("刷新二维码") { begin() }
+            }
         }
     }
 }

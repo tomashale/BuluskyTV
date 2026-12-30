@@ -129,8 +129,10 @@ object UpdateChecker {
             fun abiMatches(n: String, abi: String) = abi.isNotEmpty() &&
                 (n.contains("-$abi-") || n.contains("-$abi.") ||
                     n.contains("_$abi-") || n.contains("_$abi."))
+            // 手机端必须精确命中 app-mobile 资产，绝不拿其它非 TV 包兜底。
+            fun isMobileApk(n: String) = n.contains("app-mobile")
             val formMatches: (String) -> Boolean =
-                if (preferTvApk) { n -> isTvApk(n) } else { n -> !isTvApk(n) }
+                if (preferTvApk) { n -> isTvApk(n) } else { n -> isMobileApk(n) }
             val abiOrder = (supportedAbis + preferredAbi)
                 .map { it.lowercase().trim() }.filter { it.isNotEmpty() }.distinct()
             var picked: Asset? = null

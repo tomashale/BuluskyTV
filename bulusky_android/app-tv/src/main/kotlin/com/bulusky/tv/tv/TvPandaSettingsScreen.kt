@@ -103,7 +103,7 @@ private val SetTextMain = Color(BuluskyDesignTokens.TEXT_PRIMARY)
 private val SetTextSub = Color(BuluskyDesignTokens.TEXT_SECONDARY)
 private val SetTextMuted = Color(BuluskyDesignTokens.TEXT_MUTED)
 private val SetDanger = Color(0xFFF28B82)
-private val SetSurfaceSolid = Color(BuluskyDesignTokens.BG_SURFACE_ELEVATED).copy(alpha = 0.94f)
+private val SetSurfaceSolid = Color(BuluskyDesignTokens.BG_SURFACE_ELEVATED).copy(alpha = 0.72f)
 
 /** 设置分类（横排定版顺序）。 */
 private enum class SettingsCategory(val label: String) {
@@ -2031,7 +2031,7 @@ private fun MountsContent(
     when {
         detailEntry != null -> {
             // ---- 已有挂载详情 ----
-            Column(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+            Column(modifier = Modifier.widthIn(max = 840.dp).fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     PandaPillButton(
                         label = "← 返回",
@@ -2181,7 +2181,7 @@ private fun MountsContent(
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
-                        modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
+                        modifier = Modifier.widthIn(max = 840.dp).fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         Row(
@@ -3581,9 +3581,9 @@ fun TvPandaSettingsScreen(
             .background(
                 Brush.verticalGradient(
                     listOf(
-                        Color(0xFF0B0E14),
-                        Color(0xFF101828),
-                        Color(0xFF0D111C)
+                        Color(0xFF0B0E14).copy(alpha = 0.86f),
+                        Color(0xFF101828).copy(alpha = 0.78f),
+                        Color(0xFF0D111C).copy(alpha = 0.88f)
                     )
                 )
             )
@@ -3773,7 +3773,7 @@ fun TvPandaSettingsScreen(
                                 // 画质行末项同行成组，不再孤悬左下。
                                 Column(
                                     modifier = Modifier
-                                        .widthIn(max = 660.dp)
+                                        .widthIn(max = 760.dp)
                                         .fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {

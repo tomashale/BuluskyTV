@@ -28,7 +28,7 @@ import javax.crypto.spec.SecretKeySpec
  *  - 裸地址 host:port/path；订阅地址（.m3u/.m3u8/.txt 或 type=直播源）
  * 解析不出的字段列入 missing，预览页提示并可手动补齐，绝不编造凭据。
  */
-enum class ImportKind { WEBDAV, EMBY, JELLYFIN, SUBSCRIPTION, UNKNOWN }
+enum class ImportKind { WEBDAV, EMBY, JELLYFIN, FNOS, ZSPACE, UGREEN, SMB, SUBSCRIPTION, UNKNOWN }
 
 data class ParsedMount(
     val kind: ImportKind,
@@ -50,6 +50,50 @@ data class BuluskySyncTarget(
 )
 
 object MountImportParser {
+
+    /** 跨屏输入二维码：http://电视IP:端口/input?t=一次性令牌（TV 内置键盘生成）。 */
+    data class CrossScreenTarget(val submitUrl: String, val token: String)
+
+    fun parseCrossScreenTarget(raw: String): CrossScreenTarget? {
+        val uri = runCatching { URI(raw.trim()) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if ((uri.path ?: "") != "/input") return null
+        val token = parseQuery(uri.rawQuery)["t"].orEmpty()
+        if (token.isBlank() || uri.host.isNullOrBlank()) return null
+        val portPart = if (uri.port > 0) ":${uri.port}" else ""
+        return CrossScreenTarget("$scheme://${uri.host}$portPart/input/submit", token)
+    }
+
+    /** 跨屏输入提交：表单 token+text 一次性消费，成功 200；密码不在本机落盘。 */
+    suspend fun submitCrossScreen(target: CrossScreenTarget, text: String): Pair<Boolean, String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val conn = (URL(target.submitUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                }
+                try {
+                    val body = "token=" + java.net.URLEncoder.encode(target.token, "UTF-8") +
+                        "&text=" + java.net.URLEncoder.encode(text, "UTF-8")
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    when (conn.responseCode) {
+                        in 200..299 -> true to "已发送到电视"
+                        403 -> false to "输入链接已失效，请在电视上重新生成二维码"
+                        410 -> false to "输入链接已过期，请在电视上重新生成二维码"
+                        413 -> false to "内容过长，请缩短后重新发送"
+                        else -> false to "发送失败，请确认手机与电视在同一局域网"
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                false to "发送失败，请确认手机与电视在同一局域网"
+            }
+        }
 
     private val typeKeys = listOf("type", "kind", "protocol", "类型", "协议", "挂载类型")
     private val nameKeys = listOf("name", "title", "label", "名称", "名字", "备注")
@@ -220,6 +264,7 @@ object MountImportParser {
             "webdav", "webdavs" -> ImportKind.WEBDAV
             "emby" -> ImportKind.EMBY
             "jellyfin" -> ImportKind.JELLYFIN
+            "smb", "cifs" -> ImportKind.SMB
             else -> detectKind("", firstLine, uri.port, path)
         }
         val scheme = when (rawScheme) {
@@ -232,6 +277,11 @@ object MountImportParser {
         // 媒体服务器地址不带业务路径（登录接口在根路径）；WebDAV 保留路径
         val mountPath = if (kind == ImportKind.WEBDAV) path.ifBlank { "/dav" } else "/dav"
         val note = when {
+            kind == ImportKind.SMB ->
+                "识别为 SMB 挂载：手机端 SMB 尚未接通（待引入 SMB 客户端并真机验证），暂不能保存，可改用该设备的 WebDAV 方式挂载"
+            kind == ImportKind.FNOS -> "按 8005 端口识别为飞牛影视，走其媒体服务登录（真机未验证，登录失败请核对地址/账号）"
+            kind == ImportKind.ZSPACE -> "按 8021 端口识别为极空间影视，走其媒体服务登录（真机未验证，登录失败请核对地址/账号）"
+            kind == ImportKind.UGREEN -> "按 9443 端口识别为绿联云，走其媒体服务登录（真机未验证，自签证书可能导致失败）"
             kind == ImportKind.EMBY || kind == ImportKind.JELLYFIN ->
                 "按端口/路径识别为媒体服务器，可在下方切换 Emby / Jellyfin"
             !hasScheme -> "按裸地址识别，请确认类型与端口"
@@ -245,6 +295,10 @@ object MountImportParser {
         val a = address.lowercase()
         val p = path.lowercase()
         return when {
+            t.contains("smb") || t.contains("cifs") || a.startsWith("smb://") -> ImportKind.SMB
+            t.contains("飞牛") || t.contains("fnos") || port == 8005 -> ImportKind.FNOS
+            t.contains("极空间") || t.contains("zspace") || port == 8021 -> ImportKind.ZSPACE
+            t.contains("绿联") || t.contains("ugreen") || port == 9443 -> ImportKind.UGREEN
             t.contains("jellyfin") || a.startsWith("jellyfin://") || p.contains("/jellyfin") -> ImportKind.JELLYFIN
             t.contains("emby") || a.startsWith("emby://") || p.contains("/emby") -> ImportKind.EMBY
             t.contains("webdav") || t == "dav" || a.startsWith("webdav://") || a.startsWith("webdavs://") -> ImportKind.WEBDAV
@@ -256,7 +310,7 @@ object MountImportParser {
     }
 
     private fun defaultScheme(kind: ImportKind, port: Int): String =
-        if (port == 8920 || port == 443) "https" else "http"
+        if (port == 8920 || port == 443 || port == 9443) "https" else "http"
 
     private fun buildServerUrl(scheme: String, host: String, port: Int): String {
         val hostPart = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
@@ -329,7 +383,8 @@ object BuluskySyncClient {
 
     fun counts(store: MobileStore): SyncCounts = SyncCounts(
         subscriptions = store.subscriptions.size,
-        mounts = store.mountCount(),
+        // 本地 SAF 挂载不参与同步（对方无授权），计数与实际同步数一致
+        mounts = store.mountCount() - store.allLocalMounts(includeDisabled = true).size,
         history = store.history.size,
         favorites = store.favoriteKeys.size + store.likedLibraryIds.size,
         settings = 12 // 自动更新/间隔/合并/死链/自动换线/解码/玻璃/EPG/受保护等白名单项

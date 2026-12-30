@@ -6,6 +6,7 @@ import android.media.AudioManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,7 +79,16 @@ fun PlayerControlsOverlay(
     onFullscreen: (() -> Unit)? = null,
     onNotice: (String) -> Unit = {},
     glass: GlassState? = null,
-    onTapChrome: (() -> Unit)? = null
+    onTapChrome: (() -> Unit)? = null,
+    // v19 定版补齐：上下集/选集/收藏/画中画/画面缩放（无真实现的不放死按钮，投屏无 Cast SDK 不放）
+    episodes: List<LibraryEpisode> = emptyList(),
+    currentEpisodeIndex: Int = -1,
+    onPlayEpisode: ((Int) -> Unit)? = null,
+    isFavorite: Boolean = false,
+    onToggleFavorite: (() -> Unit)? = null,
+    onPip: (() -> Unit)? = null,
+    resizeModeName: String = "填充",
+    onCycleResizeMode: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var controlsVisible by remember { mutableStateOf(true) }
@@ -95,6 +105,8 @@ fun PlayerControlsOverlay(
     var scrubValue by remember { mutableFloatStateOf(0f) }
     var gestureText by remember { mutableStateOf<String?>(null) }
     var showSpeed by remember { mutableStateOf(false) }
+    var showEpisodes by remember { mutableStateOf(false) }
+    var locked by remember { mutableStateOf(false) }
     var trackDialogType by remember { mutableIntStateOf(-1) } // C.TRACK_TYPE_*，-1 不显示
     var viewWidth by remember { mutableIntStateOf(1) }
     var viewHeight by remember { mutableIntStateOf(1) }
@@ -133,6 +145,23 @@ fun PlayerControlsOverlay(
                 lastTapAt = System.currentTimeMillis()
                 // 沉浸顶栏与控件同一次点按一起显/隐（v16 组D）
                 onTapChrome?.invoke()
+            }
+            .pointerInput(seekable, viewWidth) {
+                // 双击左/右半屏快退/快进 10 秒（定版手势）；直播不可回看不触发
+                detectTapGestures(onDoubleTap = { offset ->
+                    if (!locked && seekable) {
+                        val exo = player()
+                        if (exo != null) {
+                            val delta = if (offset.x < viewWidth / 2f) -10_000L else 10_000L
+                            val target = (exo.currentPosition + delta)
+                                .coerceIn(0L, exo.duration.takeIf { it > 0L } ?: Long.MAX_VALUE)
+                            exo.seekTo(target)
+                            gestureText = if (delta < 0) "快退 10 秒" else "快进 10 秒"
+                            controlsVisible = true
+                            lastTapAt = System.currentTimeMillis()
+                        }
+                    }
+                })
             }
             .pointerInput(isLive, seekable, durationMs, viewWidth, viewHeight) {
                 var totalX = 0f
@@ -214,7 +243,14 @@ fun PlayerControlsOverlay(
                     .padding(horizontal = 14.dp, vertical = 8.dp)
             )
         }
-        if (controlsVisible) {
+        if (locked) {
+            TextButton(
+                onClick = { locked = false; controlsVisible = true },
+                modifier = Modifier.align(Alignment.CenterEnd).padding(12.dp)
+                    .background(Color(0x66000000), RoundedCornerShape(999.dp))
+            ) { Text("解锁", color = Color.White) }
+        }
+        if (controlsVisible && !locked) {
             Column(
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -260,6 +296,39 @@ fun PlayerControlsOverlay(
                         if (exo?.isPlaying == true) exo.pause() else exo?.play()
                         lastTapAt = System.currentTimeMillis()
                     }) { Text(if (isPlaying) "暂停" else "播放", color = Color.White) }
+                    if (seekable) {
+                        TextButton(onClick = {
+                            player()?.let { exo ->
+                                exo.seekTo((exo.currentPosition - 10_000L).coerceAtLeast(0L))
+                            }
+                            lastTapAt = System.currentTimeMillis()
+                        }) { Text("-10s", color = Color.White) }
+                        TextButton(onClick = {
+                            player()?.let { exo ->
+                                val dur = exo.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                exo.seekTo((exo.currentPosition + 10_000L).coerceAtMost(dur))
+                            }
+                            lastTapAt = System.currentTimeMillis()
+                        }) { Text("+10s", color = Color.White) }
+                    }
+                    if (episodes.size > 1 && onPlayEpisode != null) {
+                        TextButton(
+                            onClick = { onPlayEpisode(currentEpisodeIndex - 1) },
+                            enabled = currentEpisodeIndex > 0
+                        ) { Text("上一集", color = Color.White) }
+                        TextButton(
+                            onClick = { onPlayEpisode(currentEpisodeIndex + 1) },
+                            enabled = currentEpisodeIndex in 0 until episodes.lastIndex
+                        ) { Text("下一集", color = Color.White) }
+                        TextButton(onClick = { showEpisodes = true }) {
+                            Text("选集", color = Color.White)
+                        }
+                    }
+                    if (onToggleFavorite != null) {
+                        TextButton(onClick = onToggleFavorite) {
+                            Text(if (isFavorite) "已收藏" else "收藏", color = Color.White)
+                        }
+                    }
                     TextButton(onClick = { showSpeed = true }) {
                         Text("倍速 ${speed}x", color = Color.White)
                     }
@@ -272,6 +341,20 @@ fun PlayerControlsOverlay(
                     Box(Modifier.weight(1f))
                     if (bufferedMs > positionMs && seekable) {
                         Text("已缓冲 ${formatMs(bufferedMs)}", color = Color(0xFFB0BEC5), fontSize = 11.sp)
+                    }
+                    if (onCycleResizeMode != null) {
+                        TextButton(onClick = onCycleResizeMode) {
+                            Text("画面·$resizeModeName", color = Color.White)
+                        }
+                    }
+                    if (onPip != null) {
+                        TextButton(onClick = onPip) { Text("画中画", color = Color.White) }
+                    }
+                    TextButton(onClick = { captureScreenshot(context, onNotice) }) {
+                        Text("截屏", color = Color.White)
+                    }
+                    TextButton(onClick = { locked = true; controlsVisible = false }) {
+                        Text("锁屏", color = Color.White)
                     }
                     if (onFullscreen != null) {
                         TextButton(onClick = onFullscreen) { Text("全屏", color = Color.White) }
@@ -302,6 +385,35 @@ fun PlayerControlsOverlay(
                 }
             },
             confirmButton = { TextButton(onClick = { showSpeed = false }) { Text("关闭") } }
+        )
+    }
+
+    if (showEpisodes && onPlayEpisode != null) {
+        AlertDialog(
+            onDismissRequest = { showEpisodes = false },
+            title = { Text("选集") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    items(episodes.indices.toList()) { index ->
+                        TextButton(
+                            onClick = {
+                                showEpisodes = false
+                                onPlayEpisode(index)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                episodes[index].title +
+                                    if (index == currentEpisodeIndex) "（正在播放）" else "",
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showEpisodes = false }) { Text("关闭") }
+            }
         )
     }
 
@@ -371,4 +483,52 @@ fun PlayerControlsOverlay(
             confirmButton = { TextButton(onClick = { trackDialogType = -1 }) { Text("关闭") } }
         )
     }
+}
+
+/**
+ * 截屏：PixelCopy 抓当前窗口（含视频画面）存入相册 Pictures/Bulusky。
+ * 抓取失败如实提示，不报假成功。API 26+ PixelCopy，低版本明示不支持。
+ */
+private fun captureScreenshot(context: Context, onNotice: (String) -> Unit) {
+    val activity = context as? Activity
+    if (activity == null || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+        onNotice("当前系统不支持截屏")
+        return
+    }
+    val decor = activity.window.decorView
+    val bitmap = android.graphics.Bitmap.createBitmap(
+        decor.width.coerceAtLeast(1), decor.height.coerceAtLeast(1),
+        android.graphics.Bitmap.Config.ARGB_8888
+    )
+    android.view.PixelCopy.request(
+        activity.window, bitmap,
+        { result ->
+            if (result != android.view.PixelCopy.SUCCESS) {
+                onNotice("截屏失败，请稍后重试")
+                return@request
+            }
+            val saved = runCatching {
+                val name = "Bulusky-" + System.currentTimeMillis() + ".png"
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                    put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        put(
+                            android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                            android.os.Environment.DIRECTORY_PICTURES + "/Bulusky"
+                        )
+                    }
+                }
+                val uri = context.contentResolver.insert(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+                ) ?: return@runCatching false
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                } ?: return@runCatching false
+                true
+            }.getOrDefault(false)
+            onNotice(if (saved) "截屏已保存到相册 Pictures/Bulusky" else "截屏保存失败")
+        },
+        android.os.Handler(android.os.Looper.getMainLooper())
+    )
 }
