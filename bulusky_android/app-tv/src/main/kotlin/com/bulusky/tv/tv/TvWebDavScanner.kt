@@ -15,7 +15,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.invokeOnCancellation
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -628,7 +627,7 @@ object TvWebDavScanner {
             )
         val session = DavSession(target)
         val job = currentCoroutineContext()[kotlinx.coroutines.Job]
-        val cancelHandle = job?.invokeOnCancellation { session.cancel() }
+        val cancelHandle = job?.invokeOnCompletion { cause -> if (cause is CancellationException) session.cancel() }
         try {
             return withContext(Dispatchers.IO) {
                 scanIncrementalBlocking(
@@ -1655,7 +1654,7 @@ object TvWebDavScanner {
                 TvWebDavConfig.Target(origin, "/", "", "", cfg.verifyCert)
             }
             val session = DavSession(target)
-            val cancelHandle = job?.invokeOnCancellation { session.cancel() }
+            val cancelHandle = job?.invokeOnCompletion { cause -> if (cause is CancellationException) session.cancel() }
             try {
                 // 走统一原始请求：Digest 真支持、跨源剥凭据、响应有上限。
                 return fetchBytes(session, posterUrl, MAX_POSTER_BYTES, effectiveHeaders)
