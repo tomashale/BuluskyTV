@@ -352,7 +352,7 @@ class Media3PlayerAdapter(
     // 换 UA 重建恢复播放时原样带回，不退回默认校验/无凭据。
     private var lastVerifyCert: Boolean = true
     private var lastDigestUsername: String = ""
-    private var lastDigestPassword: String = 
+    private var lastDigestPassword: String = ""
     // 黑屏有声分类去重键（代次+地址）：HLS onTracksChanged 高频触发，
     // 同一次播放只上报一次；视频轨恢复选中或切台后复位。
     private var lastVideoUnsupportedKey: String? = null
