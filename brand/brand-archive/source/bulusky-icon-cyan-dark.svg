@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Bulusky cyan icon, hand-drawn vector redraw 2026-12-30. Geometry: 1024 canvas,
+     frame centerline 209..815 corner r140 stroke 26, closed frame (TR corner completed 2026-12-30 per Cheal), inner arc r102,
+     play triangle 416/396-628 tip 642. No embedded bitmap. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs><radialGradient id="bg" cx="78%" cy="12%" r="105%">
+<stop offset="0%" stop-color="#0A3570"/><stop offset="38%" stop-color="#051633"/>
+<stop offset="72%" stop-color="#030B20"/><stop offset="100%" stop-color="#01040E"/>
+</radialGradient></defs><rect width="1024" height="1024" fill="url(#bg)"/>
+<g fill="none" stroke="#2BD2F7" stroke-width="26" stroke-linecap="round">
+<path d="M 349 209 L 675 209 A 140 140 0 0 1 815 349 L 815 675 A 140 140 0 0 1 675 815 L 349 815 A 140 140 0 0 1 209 675 L 209 349 A 140 140 0 0 1 349 209 Z"/>
+<path d="M 696.2 249.2 A 102 102 0 0 1 772.0 380.5"/>
+</g>
+<path d="M 416 396 L 416 628 L 642 512 Z" fill="#2BD2F7"/>
+</svg>

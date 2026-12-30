@@ -1,0 +1,85 @@
+Bulusky Brand Archive - Galaxy Logo Vector Redraw
+Date: 2026-12-30
+Approved by: Cheal (2026-12-30, galaxy unified version; vector redraw approved same day)
+
+1. Source design (approved raster)
+- Files: your_files/Bulusky-Logo-Galaxy/ (dark/light logo, square icon, splash)
+- Composition: rounded-square frame icon with play triangle inside, followed by
+  the word "Bulusky" (capital B, rest lowercase). No "TV", no tagline text.
+- Material: galaxy nebula liquid-glass, cyan -> blue -> indigo -> purple -> magenta
+  left-to-right gradient, star field inside the shapes, bright edge highlight.
+- The raster assets are AI-generated effect images. They are kept as visual
+  reference only; the vector files in this archive are the production source.
+
+2. Vector redraw method (this archive)
+- Frame: rounded rectangle path, corner radius 127 units on a 440-unit icon,
+  stroke width 46 units, gradient stroke.
+- Play triangle: three-point polygon path, optically centered (shifted left of
+  geometric center so the visual mass sits centered).
+- Letters: glyph outlines converted to SVG paths (no <text>, no font dependency,
+  no embedded bitmap). Letterforms based on Noto Sans ExtraBold (SIL Open Font
+  License), spacing tightened to 98% tracking to match the approved proportions.
+- Galaxy material rebuilt from primitives: linear gradient + soft nebula
+  ellipses (Gaussian blur) + star points placed with a fixed random seed
+  (seed 7 icon / 19 letters / 11+23 nebula). Star positions are original to
+  this redraw, not copied from the AI raster pixels.
+- Two colorways: dark (for dark backgrounds, brighter stops) and light
+  (deeper stops for contrast on light backgrounds). Icon-only and
+  icon+wordmark lockups for each.
+
+3. Design decisions and avoidance
+- Keep the name Bulusky; do not rename to Infinite/Infinity (rejected 2026-12-30).
+- Avoid any resemblance to Bluesky (social platform): no butterfly motif,
+  no sky-blue-only palette; the cyan-to-magenta galaxy gradient, play triangle
+  and rounded-square frame keep clear distance. Product is a local/network
+  media player, not a social service.
+- Generic elements (rounded square, play triangle) are industry-common; brand
+  distinctiveness rests on the name, gradient sequence and combined lockup.
+- Classic (pre-galaxy) logo kept as user-selectable option in app settings;
+  launcher/banner/splash use galaxy.
+
+4. Process record
+- process/01-sketch-outline.svg  - outline-only geometry check
+- process/02-gradient-flat.svg   - flat gradient, no nebula/stars
+- process/03-final-galaxy.svg    - final: nebula + stars + edge highlight
+- source/                        - production SVG (dark/light x icon/lockup)
+- exports/                       - PNG previews, longest side 1024px
+  (dark bg / light bg / transparent)
+
+5. Rights note
+- Purpose: establish a clear human-authored production source with dated
+  process files, so trademark filing / store review / anti-copying claims
+  rest on documented creation rather than an AI raster alone.
+- Next steps (not done here): formal trademark similarity search (CN class 9/42,
+  Bulusky/Bluesky/BLUSKY), then wordmark registration; commit this archive to
+  the GitHub repo for timestamped history after Cheal confirms previews.
+
+----------------------------------------------------------------
+2026-12-30 追加：青色描边图标（cyan 版）矢量重绘
+----------------------------------------------------------------
+来源：Cheal 当日提供的图标图（深蓝黑渐变底、青色描边圆角方框、
+右上圆角断口 + 内侧弧线高光、青色实心播放三角）。
+纯几何图形，手写 SVG 路径 100% 还原，无嵌入位图。
+几何参数（1024 画布）：方框中心线 209..815，圆角 r140，
+描边 26，右上断口（顶边止于 x=725，右边起于 y=345，圆头端点），
+内弧高光圆心 (675,349) 半径 102，角度 -78°..18°，描边 26，
+播放三角左 x=416、上下 y=396/628、尖 x=642（光学居中）。
+颜色：原图采样青色框 #24C7F0、三角中心 #38E1FF，定稿统一 #2BD2F7；
+深底径向渐变 #0A3570（右上）→ #01040E；浅底版图形改深青 #0B7EA6 保对比。
+文件：source/bulusky-icon-cyan-{dark,transparent,light}.svg，
+exports/ 对应 1024 PNG 三份。
+与星空版关系（Cheal 2026-12-30 确认）：本青色几何图标是 Bulusky
+原版 Logo（经典版）；星空版是后来在原版骨架上做的质感变体
+（图标+Bulusky 字母、星空填充）。原版为品牌源头与几何基准，
+星空版为变体，两版同属本档案权利链条。
+
+----------------------------------------------------------------
+2026-12-30 追加：补全右上角断口，完整方框定版
+----------------------------------------------------------------
+Cheal 2026-12-30 决定补全原版青色图标右上角断口。
+三版（dark/transparent/light）方框改为完整闭合圆角矩形描边，
+几何参数不变（1024 画布、中心线 209..815、圆角 r140、描边 26、
+青 #2BD2F7、浅底深青 #0B7EA6），内弧高光保留。
+完整方框版为定版；原断口版保留为过程稿：
+source/bulusky-icon-cyan-break-dark.svg、
+exports/bulusky-icon-cyan-break-dark-1024.png，不删除。
