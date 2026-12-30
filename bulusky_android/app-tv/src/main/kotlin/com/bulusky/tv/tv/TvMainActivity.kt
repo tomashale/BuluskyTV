@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+
 package com.bulusky.tv.tv
 
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
