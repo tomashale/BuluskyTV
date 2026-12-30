@@ -4,6 +4,13 @@ import android.content.Context
 import android.util.Log
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,12 +27,34 @@ import javax.crypto.spec.GCMParameterSpec
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 
-/** 挂载类型：WebDAV / Emby / Jellyfin / 本地目录（本地走 SAF 目录授权，见影视库页）。 */
+/**
+ * 挂载类型（定版八种）。枚举只追加不改名：旧数据按 name 反序列化，
+ * 未知类型名在解析处跳过该条，绝不崩溃、绝不猜成 WebDAV。
+ */
 enum class TvMountType(val label: String) {
     WEBDAV("WebDAV"),
     EMBY("Emby"),
     JELLYFIN("Jellyfin"),
-    LOCAL("本地目录")
+    LOCAL("本地目录"),
+    FEINIU("飞牛影视"),
+    ZSPACE("极空间影视"),
+    UGREEN("绿联云"),
+    SMB("SMB");
+
+    /** 新建表单默认值（协议/端口/路径）；老板定版：飞牛 HTTP 8005、极空间 HTTP 8021、绿联 HTTPS 9443。 */
+    val defaultScheme: String get() = if (this == UGREEN) "https" else "http"
+    val defaultPort: Int get() = when (this) {
+        FEINIU -> 8005
+        ZSPACE -> 8021
+        UGREEN -> 9443
+        EMBY, JELLYFIN -> 8096
+        SMB -> 445
+        else -> 0
+    }
+    val defaultPath: String get() = if (this == WEBDAV) "/dav" else ""
+    /** 密码可选类型（飞牛/绿联定版）；其余媒体服务账号密码必填由表单校验。 */
+    val passwordOptional: Boolean get() = this == FEINIU || this == UGREEN || this == WEBDAV
+    val isMediaServer: Boolean get() = this in setOf(EMBY, JELLYFIN, FEINIU, ZSPACE, UGREEN)
 }
 
 data class TvMount(
@@ -38,14 +67,22 @@ data class TvMount(
     val password: String = "",
     val token: String = "",
     val userId: String = "",
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    /** 上次扫描完成时刻（毫秒，0=从未扫描）；挂载管理显示用，真持久化。 */
+    val lastScanMs: Long = 0L,
+    /** 上次扫描状态分类文案（只含挂载名无关的阶段/原因，绝不含地址账号）。 */
+    val lastScanStatus: String = "",
+    /** HTTPS 证书校验开关（绿联云定版）；false 时连接真跳过证书链校验。 */
+    val verifyCert: Boolean = true
 ) {
-    fun displayName(): String = name.ifBlank {
-        val host = serverUrl.removePrefix("http://").removePrefix("https://").substringBefore("/")
-        if (host.isBlank()) type.label else "${type.label} · $host"
-    }
+    /**
+     * 上屏名：用户填名 > 服务端返回名（登录时写入 name）> 类型名。
+     * 硬验收：绝不把主机地址当默认名上屏。
+     */
+    fun displayName(): String = name.ifBlank { type.label }
 
-    fun toWebDavConfig(): TvWebDavConfig = TvWebDavConfig(serverUrl, path, username, password)
+    fun toWebDavConfig(): TvWebDavConfig =
+        TvWebDavConfig(serverUrl, path, username, password, verifyCert)
 }
 
 /**
@@ -111,6 +148,14 @@ object TvCrypto {
 }
 
 /**
+ * WebDAV 目录缓存共享实例：主屏扫描与影视库扫描共用同一内存缓存，
+ * 跨页面复用已扫目录（ETag/修改时间校验），不落盘、不含地址账号明文键。
+ */
+object TvWebDavSharedCache {
+    val cache: TvWebDavMemoryCache = TvWebDavMemoryCache()
+}
+
+/**
  * 多挂载存储：整份 mounts_json（含 serverUrl/path/username/userId/name 与
  * 内层密码/令牌密文）以 TvCrypto(KeyStore AES-GCM) 整体加密存 SharedPreferences，
  * 备份 mounts_json_backup 同样只存密文。旧版明文 JSON 在 load 时解析后立即
@@ -127,6 +172,7 @@ object TvMountStore {
     private const val KEY_JSON = "mounts_json"
     private const val KEY_BACKUP = "mounts_json_backup"
     private const val KEY_MIGRATION_DONE = "legacy_webdav_migration_done_v1"
+    private const val KEY_CORRUPT = "mounts_json_corrupt_backup"
 
     /** 最近一次加载错误（解密失败/记录损坏/凭据解密失败），成功加载后清空。UI 须展示。 */
     @Volatile
@@ -138,72 +184,103 @@ object TvMountStore {
     var lastSaveError: String? = null
         private set
 
+    /**
+     * 最近一次加载是否整体失败（主记录与备份均不可解）：为 true 时禁止以
+     * 空列表保存覆盖原主记录；新增挂载恢复时原损坏记录先转存 corrupt 备份。
+     */
+    @Volatile
+    var loadFailed: Boolean = false
+        private set
+
+    /** 未知类型条目原文（新版数据回退旧版）：保存时原样保留，绝不丢弃。 */
+    private var preservedUnknownEntries: List<JSONObject> = emptyList()
+
+    /** 凭据解密失败的挂载 id -> (密码失败, 令牌失败)：未重填前禁止保存覆盖。 */
+    private var credentialFailedIds: Map<String, Pair<Boolean, Boolean>> = emptyMap()
+
     @Synchronized
     fun load(context: Context): List<TvMount> {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         if (sp.contains(KEY_JSON)) {
-            // 已有挂载记录（含空数组=用户删光）：只做旧凭据清理，永不迁移复活。
-            if (!sp.getBoolean(KEY_MIGRATION_DONE, false)) {
-                sp.edit().putBoolean(KEY_MIGRATION_DONE, true).apply()
-                TvWebDavScanner.clearLegacyConfig(context)
-            }
             val raw = sp.getString(KEY_JSON, null)
             if (raw.isNullOrBlank()) {
-                lastLoadError = null
+                // 记录键存在但内容为空属损坏：明示并守卫，禁止空列表覆盖。
+                loadFailed = true
+                lastLoadError = "挂载记录为空或损坏，原始数据已保留未覆盖，请重新添加挂载"
                 return emptyList()
             }
             val decoded = decodeStored(raw)
             if (decoded != null) {
-                val (mounts, credentialErrors) = decoded
-                lastLoadError = if (credentialErrors > 0) {
-                    "有 $credentialErrors 个挂载的密码/令牌解密失败，请重新填写该挂载凭据"
+                loadFailed = false
+                preservedUnknownEntries = decoded.unknownEntries
+                credentialFailedIds = decoded.credentialFailedIds
+                lastLoadError = if (decoded.credentialErrors > 0) {
+                    "有 ${decoded.credentialErrors} 个挂载的密码/令牌解密失败，请重新填写该挂载凭据"
                 } else null
-                if (credentialErrors > 0) {
-                    Log.w("BuluskyMounts", "mount credential decrypt failed count=$credentialErrors")
+                if (decoded.credentialErrors > 0) {
+                    Log.w(
+                        "BuluskyMounts",
+                        "mount credential decrypt failed count=${decoded.credentialErrors}"
+                    )
                 }
-                // 旧版明文 JSON：立即迁移为整体密文（备份同步加密），不留明文。
-                // 凭据解密失败时不迁移保存，避免把失败的空密码写回覆盖原密文。
-                if (!raw.startsWith("enc1:") && credentialErrors == 0) save(context, mounts)
-                return mounts
+                // 旧版明文 JSON 立即迁移为整体密文；或迁移标记未落时经
+                // save 回读校验后才清旧配置/写标记。凭据解密失败时不保存，
+                // 避免把失败的空密码写回覆盖原密文，旧配置也保留不动。
+                if (decoded.credentialErrors == 0 &&
+                    (!raw.startsWith("enc1:") ||
+                        !sp.getBoolean(KEY_MIGRATION_DONE, false))
+                ) {
+                    save(context, decoded.mounts)
+                }
+                return decoded.mounts
             }
             // 主记录解密/解析失败：尝试备份；备份可用则明示恢复，绝不覆盖原密文。
             val backup = sp.getString(KEY_BACKUP, null)
             val backupDecoded = if (!backup.isNullOrBlank()) decodeStored(backup) else null
             if (backupDecoded != null) {
+                loadFailed = false
+                preservedUnknownEntries = backupDecoded.unknownEntries
+                credentialFailedIds = backupDecoded.credentialFailedIds
                 lastLoadError = "挂载记录损坏，已从备份恢复；请检查挂载列表是否完整"
                 Log.w("BuluskyMounts", "mounts_json undecodable; recovered from backup")
-                if (!backup!!.startsWith("enc1:") && backupDecoded.second == 0) {
-                    save(context, backupDecoded.first)
+                if (!backup!!.startsWith("enc1:") && backupDecoded.credentialErrors == 0) {
+                    save(context, backupDecoded.mounts)
                 }
-                return backupDecoded.first
+                return backupDecoded.mounts
             }
+            loadFailed = true
             lastLoadError = "挂载记录解密失败且备份不可用，原始数据已保留未覆盖，请重新添加挂载"
             Log.w("BuluskyMounts", "mounts_json and backup undecodable; keeping originals")
             return emptyList()
         }
-        if (sp.getBoolean(KEY_MIGRATION_DONE, false)) {
-            TvWebDavScanner.clearLegacyConfig(context)
+        // 无挂载记录：迁移旧版单 WebDAV 配置一次。即使旧版已写过迁移标记
+        // （旧逻辑先写标记后保存，保存失败会丢配置），只要无挂载记录且旧
+        // 配置还在就重新迁移；删光挂载时 KEY_JSON 为空数组，不会走到这里复活。
+        val legacy = TvWebDavScanner.loadConfig(context)
+        if (legacy.serverUrl.isBlank()) {
+            // 无旧配置可迁：不清旧键、不写标记，下次仍可迁移。
+            loadFailed = false
             return emptyList()
         }
-        // 首次且无挂载记录：迁移旧版单 WebDAV 配置一次，随后清旧键并落标记。
-        val legacy = TvWebDavScanner.loadConfig(context)
-        sp.edit().putBoolean(KEY_MIGRATION_DONE, true).apply()
-        if (legacy.serverUrl.isNotBlank()) {
-            val migrated = listOf(
-                TvMount(
-                    type = TvMountType.WEBDAV,
-                    serverUrl = legacy.serverUrl,
-                    path = legacy.path,
-                    username = legacy.username,
-                    password = legacy.password
-                )
+        val migrated = listOf(
+            TvMount(
+                type = TvMountType.WEBDAV,
+                serverUrl = legacy.serverUrl,
+                path = legacy.path,
+                username = legacy.username,
+                password = legacy.password,
+                verifyCert = legacy.verifyCert
             )
-            save(context, migrated)
-            TvWebDavScanner.clearLegacyConfig(context)
-            return migrated
+        )
+        // save 成功且回读校验通过后，save 内部才写迁移标记并清旧配置；
+        // 保存失败则旧配置与标记原样保留，下次启动重试迁移。
+        if (save(context, migrated)) {
+            loadFailed = false
+            lastLoadError = null
+        } else {
+            lastLoadError = lastSaveError ?: "旧 WebDAV 配置迁移保存失败，旧配置已保留"
         }
-        TvWebDavScanner.clearLegacyConfig(context)
-        return emptyList()
+        return migrated
     }
 
     /**
@@ -215,6 +292,33 @@ object TvMountStore {
     @Synchronized
     fun save(context: Context, mounts: List<TvMount>): Boolean {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val previous = sp.getString(KEY_JSON, null)
+        val previousDecoded = previous?.takeIf { it.isNotBlank() }
+            ?.let { decodeStored(it) }
+        // 加载整体失败守卫：禁止以空列表覆盖原主记录（新增恢复走下方
+        // corrupt 转存后才允许非空保存）。
+        if ((loadFailed || (previous != null && previousDecoded == null)) &&
+            mounts.isEmpty()
+        ) {
+            lastSaveError = "挂载记录加载失败，已阻止以空列表覆盖原记录；请重新添加挂载恢复"
+            Log.w("BuluskyMounts", "save empty blocked after load failure")
+            return false
+        }
+        // 凭据解密失败守卫：该挂载密码/令牌未重新填写（仍为空）时禁止保存，
+        // 防止把解密失败的空值写回覆盖原密文；重填后放行，删除该挂载也放行。
+        val failedIds = credentialFailedIds +
+            (previousDecoded?.credentialFailedIds ?: emptyMap())
+        for (m in mounts) {
+            val failed = failedIds[m.id] ?: continue
+            if ((failed.first && m.password.isEmpty()) ||
+                (failed.second && m.token.isEmpty())
+            ) {
+                lastSaveError =
+                    "有挂载的密码/令牌解密失败，请先重新填写该挂载凭据再保存（原凭据已保留）"
+                Log.w("BuluskyMounts", "save blocked: credential decrypt failed mount")
+                return false
+            }
+        }
         val arr = JSONArray()
         for (m in mounts) {
             val passwordEnc = TvCrypto.encrypt(m.password)
@@ -238,8 +342,21 @@ object TvMountStore {
                     .put("tokenEnc", tokenEnc)
                     .put("userId", m.userId)
                     .put("enabled", m.enabled)
+                    .put("lastScanMs", m.lastScanMs)
+                    .put("lastScanStatus", m.lastScanStatus)
+                    .put("verifyCert", m.verifyCert)
             )
         }
+        // 未知类型条目原样保留（本次加载的 + 上一版记录里的），不丢弃。
+        val knownIds = mounts.map { it.id }.toSet()
+        val unknownByRaw = LinkedHashMap<String, JSONObject>()
+        for (entry in preservedUnknownEntries +
+            (previousDecoded?.unknownEntries ?: emptyList())) {
+            if (entry.optString("id") !in knownIds) {
+                unknownByRaw[entry.toString()] = entry
+            }
+        }
+        for (entry in unknownByRaw.values) arr.put(JSONObject(entry.toString()))
         val encrypted = TvCrypto.encrypt(arr.toString())
         if (encrypted.isEmpty()) {
             lastSaveError = "挂载记录加密失败，未保存，旧挂载记录已保留"
@@ -247,27 +364,60 @@ object TvMountStore {
             return false
         }
         val editor = sp.edit()
-        val previous = sp.getString(KEY_JSON, null)
         if (!previous.isNullOrBlank() && previous != encrypted) {
-            val backupValue = when {
-                previous.startsWith("enc1:") ->
-                    if (TvCrypto.decryptOrNull(previous) != null) previous else null
-                decodeStored(previous) != null -> TvCrypto.encrypt(previous).ifEmpty { null }
-                else -> null
+            if (previousDecoded == null) {
+                // 上一版已损坏：先转存 corrupt 备份（不覆盖已有转存），
+                // 恢复保存不得让原始损坏记录彻底消失。
+                if (sp.getString(KEY_CORRUPT, null).isNullOrBlank()) {
+                    editor.putString(KEY_CORRUPT, previous)
+                }
+            } else {
+                val backupValue = when {
+                    previous.startsWith("enc1:") ->
+                        if (TvCrypto.decryptOrNull(previous) != null) previous else null
+                    else -> TvCrypto.encrypt(previous).ifEmpty { null }
+                }
+                // backupValue 为 null 时保留既有备份，不被坏数据覆盖。
+                if (backupValue != null) editor.putString(KEY_BACKUP, backupValue)
             }
-            // backupValue 为 null（上一版损坏/加密不可用）时保留既有备份，不覆盖。
-            if (backupValue != null) editor.putString(KEY_BACKUP, backupValue)
         }
-        val committed = editor.putString(KEY_JSON, encrypted)
-            .putBoolean(KEY_MIGRATION_DONE, true)
-            .commit()
-        if (!committed) {
+        if (!editor.putString(KEY_JSON, encrypted).commit()) {
             lastSaveError = "挂载记录写入失败，旧挂载记录已保留"
             return false
         }
+        // 回读校验：解密回读与入参一致后，才写迁移标记并清旧单 WebDAV 配置。
+        val readBack = sp.getString(KEY_JSON, null)?.let { decodeStored(it) }
+        val verified = readBack != null &&
+            readBack.mounts.size == mounts.size &&
+            readBack.mounts.zip(mounts).all { (stored, input) ->
+                stored.id == input.id && stored.type == input.type &&
+                    stored.serverUrl == input.serverUrl &&
+                    stored.path == input.path &&
+                    stored.username == input.username &&
+                    stored.password == input.password &&
+                    stored.token == input.token &&
+                    stored.enabled == input.enabled &&
+                    stored.verifyCert == input.verifyCert
+            }
+        if (!verified) {
+            lastSaveError = "挂载记录保存后回读校验失败，旧配置已保留未清理"
+            Log.w("BuluskyMounts", "mounts save readback verify failed")
+            return false
+        }
+        preservedUnknownEntries = unknownByRaw.values.toList()
+        credentialFailedIds = failedIds.filterKeys { id ->
+            mounts.any { it.id == id }
+        }.filter { (id, failed) ->
+            val m = mounts.first { it.id == id }
+            (failed.first && m.password.isEmpty()) ||
+                (failed.second && m.token.isEmpty())
+        }
+        loadFailed = false
         lastSaveError = null
-        // 保存（含删光）后清旧单 WebDAV 配置全部键，杜绝删光后迁移复活。
-        TvWebDavScanner.clearLegacyConfig(context)
+        // 迁移标记落盘成功后才清旧配置；标记失败则旧配置保留下次重试。
+        if (sp.edit().putBoolean(KEY_MIGRATION_DONE, true).commit()) {
+            TvWebDavScanner.clearLegacyConfig(context)
+        }
         return true
     }
 
@@ -310,7 +460,8 @@ object TvMountStore {
                     password = if (candidate.password.isNotBlank()) candidate.password else old.password,
                     token = if (passwordChanged) "" else old.token,
                     userId = if (passwordChanged) "" else old.userId,
-                    enabled = candidate.enabled
+                    enabled = candidate.enabled,
+                    verifyCert = candidate.verifyCert
                 )
                 if (merged != old) {
                     existing[index] = merged
@@ -364,16 +515,21 @@ object TvMountStore {
                 }.orEmpty()
             val port = obj.optInt("port", 0)
             val path = obj.optString("path", "").trim()
-                .ifBlank { if (type == TvMountType.WEBDAV) "/dav" else "" }
+                .ifBlank { type.defaultPath }
+            // 地址内嵌 userinfo 拆凭据：字段已填优先，内嵌作兜底不丢弃。
+            val (infoUser, infoPass) = extractUserInfo(address)
             incoming.add(
                 TvMount(
                     type = type,
                     name = obj.optString("name", "").trim(),
                     serverUrl = buildServerUrl(address, port, type),
                     path = path,
-                    username = obj.optString("username", "").trim(),
-                    password = obj.optString("password", ""),
-                    enabled = obj.optBoolean("enabled", true)
+                    username = obj.optString("username", "").trim()
+                        .ifBlank { infoUser },
+                    password = obj.optString("password", "")
+                        .ifEmpty { infoPass },
+                    enabled = obj.optBoolean("enabled", true),
+                    verifyCert = obj.optBoolean("verifyCert", true)
                 )
             )
         }
@@ -387,23 +543,45 @@ object TvMountStore {
         "emby" -> TvMountType.EMBY
         "jellyfin" -> TvMountType.JELLYFIN
         "local" -> TvMountType.LOCAL
+        "feiniu", "fnnas", "fnos", "飞牛影视", "飞牛" -> TvMountType.FEINIU
+        "zspace", "jikongjian", "极空间影视", "极影视", "极空间" -> TvMountType.ZSPACE
+        "ugreen", "绿联云", "绿联" -> TvMountType.UGREEN
+        "smb", "cifs" -> TvMountType.SMB
         else -> runCatching { TvMountType.valueOf(raw.uppercase()) }.getOrNull()
     }
 
     /** 规范化一条待导入挂载；地址为空（本地目录地址与路径皆空）视为无效返回 null。 */
     private fun normalizeIncoming(raw: TvMount): TvMount? {
         val serverUrl = buildServerUrl(raw.serverUrl, 0, raw.type)
-        val path = raw.path.trim().ifBlank {
-            if (raw.type == TvMountType.WEBDAV) "/dav" else ""
-        }
+        val path = raw.path.trim().ifBlank { raw.type.defaultPath }
         if (serverUrl.isBlank() && path.isBlank()) return null
         if (raw.type != TvMountType.LOCAL && serverUrl.isBlank()) return null
+        val (infoUser, infoPass) = extractUserInfo(raw.serverUrl)
         return raw.copy(
             name = raw.name.trim(),
             serverUrl = serverUrl.ifBlank { path },
             path = path,
-            username = raw.username.trim()
+            username = raw.username.trim().ifBlank { infoUser },
+            password = raw.password.ifEmpty { infoPass }
         )
+    }
+
+    /** 拆地址内嵌 userinfo（百分号解码）；无内嵌凭据返回空对。 */
+    private fun extractUserInfo(addressRaw: String): Pair<String, String> {
+        var address = addressRaw.trim()
+        if (address.isEmpty() || !address.contains('@')) return "" to ""
+        address = when {
+            address.startsWith("webdav://", true) ->
+                "http://" + address.substring("webdav://".length)
+            address.startsWith("davs://", true) ->
+                "https://" + address.substring("davs://".length)
+            address.contains("://") -> address
+            else -> "http://$address"
+        }
+        val userInfo = runCatching { URI(address).userInfo }.getOrNull()
+            ?: return "" to ""
+        val decoded = TvWebDavConfig.percentDecode(userInfo)
+        return decoded.substringBefore(':') to decoded.substringAfter(':', "")
     }
 
     /**
@@ -415,10 +593,31 @@ object TvMountStore {
         var address = addressRaw.trim()
         if (address.isEmpty()) return ""
         if (type == TvMountType.LOCAL) return address
+        // webdav:// 按 http、davs:// 按 https 规范化；smb:// 原样保留 scheme。
+        address = when {
+            address.startsWith("webdav://", true) ->
+                "http://" + address.substring("webdav://".length)
+            address.startsWith("davs://", true) ->
+                "https://" + address.substring("davs://".length)
+            else -> address
+        }
         val hasScheme = address.startsWith("http://", true) ||
-            address.startsWith("https://", true)
+            address.startsWith("https://", true) ||
+            address.startsWith("smb://", true)
         if (!hasScheme) {
-            address = (if (port == 443) "https://" else "http://") + address
+            val scheme = when {
+                type == TvMountType.SMB -> "smb"
+                port == 443 -> "https"
+                type == TvMountType.UGREEN && port == 0 -> "https"
+                else -> "http"
+            }
+            // 裸 IPv6（多冒号无方括号）：整体加方括号，端口走独立字段。
+            val authority = address.substringBefore('/')
+            val rest = address.substring(authority.length)
+            val bareIpv6 = !authority.startsWith("[") &&
+                authority.count { it == ':' } >= 2 && !authority.contains('@')
+            address = if (bareIpv6) "$scheme://[$authority]$rest"
+            else "$scheme://$address"
         }
         val uri = runCatching { URI(address) }.getOrNull()
         val host = uri?.host
@@ -431,7 +630,9 @@ object TvMountStore {
             else -> -1
         }
         val isDefaultPort = (scheme == "http" && effectivePort == 80) ||
-            (scheme == "https" && effectivePort == 443)
+            (scheme == "https" && effectivePort == 443) ||
+            (scheme == "smb" && effectivePort == 445)
+        // 重组地址不带 userinfo（凭据已拆到账号密码字段，见 extractUserInfo）。
         val basePath = uri.rawPath.orEmpty().trimEnd('/')
         return buildString {
             append(scheme).append("://").append(hostForUrl)
@@ -461,39 +662,63 @@ object TvMountStore {
             mount.type.name,
             keyUrl,
             path,
-            mount.username.trim().lowercase()
+            mount.username.trim().ifBlank { extractUserInfo(mount.serverUrl).first }
+                .lowercase()
         ).joinToString("|")
     }
 
+    /** 一份已存储记录的解码结果（未知条目与凭据失败明细一并保留）。 */
+    private data class DecodedMounts(
+        val mounts: List<TvMount>,
+        val credentialErrors: Int,
+        val unknownEntries: List<JSONObject>,
+        val credentialFailedIds: Map<String, Pair<Boolean, Boolean>>
+    )
+
     /**
      * 解码一份已存储记录：enc1: 整体密文先解密，旧版明文 JSON 直接解析。
-     * 返回 (挂载列表, 凭据解密失败数)；整份解密/解析失败返回 null（与空列表区分）。
+     * 整份解密/解析失败返回 null（与空列表区分）；未知类型条目不猜类型、
+     * 不进挂载列表，但原文保留供保存时原样写回，绝不丢弃。
      */
-    private fun decodeStored(raw: String): Pair<List<TvMount>, Int>? {
+    private fun decodeStored(raw: String): DecodedMounts? {
         val json = if (raw.startsWith("enc1:")) {
             TvCrypto.decryptOrNull(raw) ?: return null
         } else raw
         return parseOrNull(json)
     }
 
-    private fun parseOrNull(raw: String): Pair<List<TvMount>, Int>? = runCatching {
+    private fun parseOrNull(raw: String): DecodedMounts? = runCatching {
         val arr = JSONArray(raw)
         val out = mutableListOf<TvMount>()
+        val unknown = mutableListOf<JSONObject>()
+        val credentialFailed = mutableMapOf<String, Pair<Boolean, Boolean>>()
         var credentialErrors = 0
         for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
+            val o = arr.optJSONObject(i)
+            if (o == null) {
+                // 非对象条目无法保留结构，计入未知并跳过（不崩溃）。
+                continue
+            }
             val type = runCatching { TvMountType.valueOf(o.optString("type", "WEBDAV")) }
-                .getOrDefault(TvMountType.WEBDAV)
+                .getOrNull()
+            if (type == null) {
+                unknown.add(JSONObject(o.toString()))
+                continue
+            }
+            val id = o.optString("id", UUID.randomUUID().toString().take(8))
             val passwordEnc = o.optString("passwordEnc", "")
             val tokenEnc = o.optString("tokenEnc", "")
             val password = TvCrypto.decryptOrNull(passwordEnc)
             val token = TvCrypto.decryptOrNull(tokenEnc)
-            if ((passwordEnc.isNotBlank() && password.isNullOrEmpty()) ||
-                (tokenEnc.isNotBlank() && token.isNullOrEmpty())
-            ) credentialErrors++
+            val passwordFailed = passwordEnc.isNotBlank() && password.isNullOrEmpty()
+            val tokenFailed = tokenEnc.isNotBlank() && token.isNullOrEmpty()
+            if (passwordFailed || tokenFailed) {
+                credentialErrors++
+                credentialFailed[id] = passwordFailed to tokenFailed
+            }
             out.add(
                 TvMount(
-                    id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                    id = id,
                     type = type,
                     name = o.optString("name", ""),
                     serverUrl = o.optString("serverUrl", ""),
@@ -502,27 +727,285 @@ object TvMountStore {
                     password = password.orEmpty(),
                     token = token.orEmpty(),
                     userId = o.optString("userId", ""),
-                    enabled = o.optBoolean("enabled", true)
+                    enabled = o.optBoolean("enabled", true),
+                    lastScanMs = o.optLong("lastScanMs", 0L),
+                    lastScanStatus = o.optString("lastScanStatus", ""),
+                    verifyCert = o.optBoolean("verifyCert", true)
                 )
             )
         }
-        out to credentialErrors
+        DecodedMounts(out, credentialErrors, unknown, credentialFailed)
     }.getOrNull()
-
 }
 
 /**
- * Emby / Jellyfin 客户端（与 app-mobile 同步包同源实现，适配 TV 的 TvMediaItem）：
- * 账号登录换令牌、拉电影/剧集/单集、海报与直连播放地址，令牌只加密存本机。
+ * 状态文案脱敏（老板硬验收）：任何上屏状态只许挂载名 + 阶段 + 原因分类，
+ * 绝不拼主机地址/账号。所有扫描/登录错误在 UI 前先过这里。
+ */
+internal fun tvSanitizeStatus(mount: TvMount?, raw: String): String {
+    var text = raw
+        .replace(Regex("""(?i)\b(?:https?|smb|content|file)://\S+"""), "")
+        .replace(Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"""), "")
+        .replace(Regex("""\s+"""), " ").trim(' ', '：', ':', '·', '-')
+    if (mount != null) {
+        val host = runCatching { URI(mount.serverUrl).host }.getOrNull().orEmpty()
+        if (host.isNotBlank()) text = text.replace(host, "").trim()
+        if (mount.username.isNotBlank()) text = text.replace(mount.username, "").trim()
+    }
+    return text.ifBlank { "操作失败，请稍后重试" }
+}
+
+/** 错误分类：路径/账号/认证/证书/超时/解析/网络，只给分类不给地址。 */
+internal fun tvClassifyError(e: Throwable): String = when (e) {
+    is javax.net.ssl.SSLHandshakeException, is javax.net.ssl.SSLException ->
+        "证书校验失败，可检查证书或关闭证书校验后重试"
+    is java.net.SocketTimeoutException -> "连接超时，请检查网络后重试"
+    is java.net.UnknownHostException -> "地址无法解析，请检查填写的地址"
+    is java.net.ConnectException -> "连接被拒绝，请检查服务是否开启与端口"
+    is org.json.JSONException -> "服务器返回内容无法解析"
+    else -> "连接失败，请检查网络与填写内容"
+}
+
+/** 智能粘贴解析结果：完整 URL 拆协议/地址/端口/路径/账号。 */
+internal data class TvSmartPaste(
+    val scheme: String, val host: String, val port: String,
+    val path: String, val username: String, val password: String
+)
+
+internal fun tvParseSmartPaste(raw: String): TvSmartPaste? {
+    var text = raw.trim()
+    if (!text.contains("://")) return null
+    // webdav:// 按 http、davs:// 按 https 拆分。
+    text = when {
+        text.startsWith("webdav://", true) ->
+            "http://" + text.substring("webdav://".length)
+        text.startsWith("davs://", true) ->
+            "https://" + text.substring("davs://".length)
+        else -> text
+    }
+    val uri = runCatching { URI(text) }.getOrNull() ?: return null
+    val host = uri.host?.removeSurrounding("[", "]") ?: return null
+    val userInfo = TvWebDavConfig.percentDecode(uri.userInfo.orEmpty())
+    return TvSmartPaste(
+        scheme = (uri.scheme ?: "http").lowercase(),
+        host = host,
+        port = if (uri.port > 0) uri.port.toString() else "",
+        path = uri.path.orEmpty().let { if (it == "/") "" else it },
+        username = userInfo.substringBefore(':'),
+        password = userInfo.substringAfter(':', "")
+    )
+}
+
+/**
+ * SMB 协议探测（半落地，如实标注）：无新依赖前提下只做 TCP 445 连通 +
+ * SMB2 NEGOTIATE 协商报文并解析方言，证明对端真是 SMB 服务；
+ * 完整 SMB2/3 会话/共享枚举/文件读取未接通，扫描绝不假装成功。
+ */
+object TvSmbProbe {
+    suspend fun probe(mount: TvMount): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val host = runCatching {
+            val u = if (mount.serverUrl.contains("://")) mount.serverUrl
+            else "smb://${mount.serverUrl}"
+            URI(u).host
+        }.getOrNull()
+        if (host.isNullOrBlank()) return@withContext false to "请填写服务器地址"
+        val port = runCatching { URI(mount.serverUrl).port }.getOrNull()
+            ?.takeIf { it > 0 } ?: 445
+        try {
+            java.net.Socket().use { socket ->
+                socket.connect(java.net.InetSocketAddress(host, port), 6000)
+                socket.soTimeout = 6000
+                // SMB2 NEGOTIATE：NetBIOS 会话头 + SMB2 头(64) + 结构(36) + 方言表。
+                val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
+                val body = java.io.ByteArrayOutputStream()
+                body.write(byteArrayOf(0xFE.toByte(), 'S'.code.toByte(), 'M'.code.toByte(), 'B'.code.toByte()))
+                fun u16(v: Int) { body.write(v and 0xFF); body.write((v shr 8) and 0xFF) }
+                fun u32(v: Int) { u16(v and 0xFFFF); u16((v shr 16) and 0xFFFF) }
+                u16(64); u16(0); u32(0); u16(0); u16(1) // 结构大小/信用/状态/命令=NEGOTIATE/信用请求
+                u32(0); u32(0) // 标志/下一命令
+                repeat(8) { body.write(0) } // MessageId
+                u32(0); u32(0) // 进程/树
+                repeat(8) { body.write(0) } // SessionId
+                repeat(16) { body.write(0) } // 签名
+                u16(36); u16(dialects.size); u16(1) // 结构大小/方言数/安全模式(签名启用)
+                u16(0); u32(0x7F) // 保留/能力
+                repeat(16) { body.write(0) } // ClientGuid
+                u32(0) // NegotiateContextOffset
+                u16(0); u16(0) // 上下文数/保留
+                dialects.forEach { u16(it) }
+                val payload = body.toByteArray()
+                val frame = byteArrayOf(
+                    0, ((payload.size shr 16) and 0xFF).toByte(),
+                    ((payload.size shr 8) and 0xFF).toByte(), (payload.size and 0xFF).toByte()
+                ) + payload
+                socket.getOutputStream().apply { write(frame); flush() }
+                val resp = ByteArray(1024)
+                var read = 0
+                while (read < 76) {
+                    val n = socket.getInputStream().read(resp, read, resp.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+                val isSmb2 = read >= 8 && resp[4] == 0xFE.toByte() &&
+                    resp[5] == 'S'.code.toByte() && resp[6] == 'M'.code.toByte()
+                if (!isSmb2) return@withContext false to "对端未返回 SMB 协商响应，请检查地址与端口"
+                // 协商响应 DialectRevision 位于 SMB2 头(64)+结构偏移 4（NetBIOS 头 4 字节）。
+                val dialect = if (read >= 73) {
+                    (resp[71].toInt() and 0xFF) or ((resp[72].toInt() and 0xFF) shl 8)
+                } else 0
+                val dialectText = when (dialect) {
+                    0x0202 -> "SMB 2.0.2"; 0x0210 -> "SMB 2.1"; 0x0300 -> "SMB 3.0"
+                    0x0302 -> "SMB 3.0.2"; 0x0311 -> "SMB 3.1.1"; 0x02FF -> "SMB 2.x"
+                    else -> "SMB"
+                }
+                true to "已探测到 $dialectText 服务；当前版本 SMB 文件读取未接通，暂不能扫描播放"
+            }
+        } catch (e: Exception) {
+            false to tvClassifyError(e)
+        }
+    }
+}
+
+/**
+ * 影视库扫描结果缓存：进页面先显示上次结果再后台刷新，禁止白屏全量重扫。
+ * 整份 JSON（含播放 headers）经 TvCrypto 加密落盘；解密失败返回空不覆盖。
+ */
+object TvLibraryCache {
+    private const val PREF = "bulusky_tv_library_cache"
+    private const val KEY = "items_enc"
+    private const val KEY_FP = "mount_fingerprint"
+
+    fun fingerprint(mounts: List<TvMount>): String =
+        mounts.filter { it.enabled }.joinToString(",") { mount ->
+            // 指纹含地址/路径哈希：改地址不残留旧墙（哈希不暴露地址明文）。
+            val addressHash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(
+                    (mount.serverUrl + "|" + mount.path)
+                        .toByteArray(Charsets.UTF_8)
+                ).joinToString("") { "%02x".format(it) }.take(16)
+            "${mount.id}:${mount.type.name}:$addressHash"
+        }
+
+    private fun cacheFile(context: Context) =
+        java.io.File(context.filesDir, "bulusky_tv_library_cache.enc")
+
+    suspend fun load(
+        context: Context, mounts: List<TvMount>
+    ): List<TvMediaItem> = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        if (sp.getString(KEY_FP, "") != fingerprint(mounts)) {
+            return@withContext emptyList()
+        }
+        // 几万部缓存走文件（SharedPreferences 大字符串会卡主线程/超限）；
+        // 旧版 prefs 缓存作回退读取，保存时迁移到文件。
+        val enc = runCatching {
+            cacheFile(context).takeIf { it.isFile }?.readText(Charsets.UTF_8)
+        }.getOrNull() ?: sp.getString(KEY, null)
+            ?: return@withContext emptyList()
+        val json = TvCrypto.decryptOrNull(enc) ?: return@withContext emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val headersObj = o.optJSONObject("headers")
+                val headers = mutableMapOf<String, String>()
+                headersObj?.keys()?.forEach { k -> headers[k] = headersObj.optString(k) }
+                val epsArr = o.optJSONArray("episodes")
+                val episodes = if (epsArr == null) emptyList() else
+                    (0 until epsArr.length()).mapNotNull { j ->
+                        val e = epsArr.optJSONObject(j) ?: return@mapNotNull null
+                        e.optString("t") to e.optString("u")
+                    }
+                TvMediaItem(
+                    id = o.optString("id"), title = o.optString("title"),
+                    category = o.optString("category"), genre = o.optString("genre"),
+                    region = o.optString("region"), year = o.optString("year"),
+                    rating = o.optString("rating"), subText = o.optString("subText"),
+                    posterUrl = o.optString("posterUrl"), playUrl = o.optString("playUrl"),
+                    updatedAt = o.optLong("updatedAt"), headers = headers,
+                    episodes = episodes,
+                    overview = o.optString("overview"), cast = o.optString("cast"),
+                    durationMs = o.optLong("durationMs"),
+                    premiereDate = o.optString("premiereDate"),
+                    quality = o.optString("quality"),
+                    fileSizeBytes = o.optLong("fileSizeBytes"),
+                    sourceName = o.optString("sourceName"),
+                    sourceType = o.optString("sourceType"),
+                    seasonCount = o.optInt("seasonCount")
+                )
+            }.filter { it.id.isNotBlank() && it.title.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun save(
+        context: Context, mounts: List<TvMount>, items: List<TvMediaItem>
+    ): Unit = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext
+        val arr = JSONArray()
+        // 几万部全量缓存，不截断（旧 take(3000) 重启只剩 3000 部）。
+        items.forEach { item ->
+            val headers = JSONObject()
+            item.headers.forEach { (k, v) -> headers.put(k, v) }
+            val eps = JSONArray()
+            item.episodes.forEach { (t, u) -> eps.put(JSONObject().put("t", t).put("u", u)) }
+            arr.put(
+                JSONObject()
+                    .put("id", item.id).put("title", item.title)
+                    .put("category", item.category).put("genre", item.genre)
+                    .put("region", item.region).put("year", item.year)
+                    .put("rating", item.rating).put("subText", item.subText)
+                    .put("posterUrl", item.posterUrl).put("playUrl", item.playUrl)
+                    .put("updatedAt", item.updatedAt).put("headers", headers)
+                    .put("episodes", eps).put("overview", item.overview)
+                    .put("cast", item.cast).put("durationMs", item.durationMs)
+                    .put("premiereDate", item.premiereDate).put("quality", item.quality)
+                    .put("fileSizeBytes", item.fileSizeBytes)
+                    .put("sourceName", item.sourceName).put("sourceType", item.sourceType)
+                    .put("seasonCount", item.seasonCount)
+            )
+        }
+        val enc = TvCrypto.encrypt(arr.toString())
+        if (enc.isEmpty()) return@withContext // 加密失败不写明文、不覆盖旧缓存
+        // 临时文件+重命名原子落盘；指纹仍存 prefs。
+        runCatching {
+            val target = cacheFile(context)
+            val tmp = java.io.File(context.filesDir, target.name + ".tmp")
+            tmp.writeText(enc, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(enc, Charsets.UTF_8); tmp.delete()
+            }
+            context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .remove(KEY).putString(KEY_FP, fingerprint(mounts)).apply()
+        }
+    }
+}
+
+/**
+ * 媒体服务器客户端：Emby / Jellyfin 真登录分页拉取；
+ * 极空间影视（媒体库服务为 Emby 兼容、/emby 前缀，公开实测依据）与
+ * 绿联云影视中心（媒体服务器标准接口、HTTPS 9443）走 Emby 兼容协议真接；
+ * 飞牛影视原生接口在 /v/api/v1|v2（非 Emby），做真实登录/列表尽力实现，
+ * 未经真机验证，失败给分类错误，绝不假装成功。
+ * 令牌只加密存本机；verifyCert=false 时真跳过证书校验（用户显式开关）。
  */
 object TvMediaServerClient {
 
     private fun base(mount: TvMount): String {
         var addr = mount.serverUrl.trim().trimEnd('/')
-        if (addr.isNotEmpty() && !addr.startsWith("http://", true) && !addr.startsWith("https://", true)) {
-            addr = "http://$addr"
+        if (addr.isNotEmpty() && !addr.startsWith("http://", true) &&
+            !addr.startsWith("https://", true)
+        ) {
+            addr = "${mount.type.defaultScheme}://$addr"
         }
         return addr
+    }
+
+    /** Emby 兼容根：极空间在 /emby 前缀下；其余根路径。已带 /emby 不重复拼。 */
+    private fun apiRoot(mount: TvMount): String {
+        val root = base(mount)
+        return if (mount.type == TvMountType.ZSPACE && !root.endsWith("/emby", true)) {
+            "$root/emby"
+        } else root
     }
 
     private fun authHeader(token: String = ""): Map<String, String> {
@@ -534,6 +1017,7 @@ object TvMediaServerClient {
     }
 
     private fun request(
+        mount: TvMount,
         url: String,
         method: String = "GET",
         headers: Map<String, String> = emptyMap(),
@@ -549,6 +1033,25 @@ object TvMediaServerClient {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
             }
+            if (!mount.verifyCert && this is javax.net.ssl.HttpsURLConnection) {
+                // 用户显式关闭证书校验（绿联自签场景）：真跳过链与主机名校验。
+                val trustAll = arrayOf<javax.net.ssl.TrustManager>(
+                    object : javax.net.ssl.X509TrustManager {
+                        override fun checkClientTrusted(
+                            chain: Array<out java.security.cert.X509Certificate>?, authType: String?
+                        ) = Unit
+                        override fun checkServerTrusted(
+                            chain: Array<out java.security.cert.X509Certificate>?, authType: String?
+                        ) = Unit
+                        override fun getAcceptedIssuers() =
+                            emptyArray<java.security.cert.X509Certificate>()
+                    }
+                )
+                val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+                ctx.init(null, trustAll, java.security.SecureRandom())
+                sslSocketFactory = ctx.socketFactory
+                hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+            }
         }
         try {
             if (jsonBody != null) {
@@ -563,13 +1066,34 @@ object TvMediaServerClient {
         }
     }
 
-    /** 登录并返回更新后的挂载（含令牌与用户标识），失败返回中文原因。 */
+    /** 服务端返回名（System/Info/Public 的 ServerName），取不到返回空，绝不用地址冒充。 */
+    private fun fetchServerName(mount: TvMount, root: String): String = runCatching {
+        val (code, body) = request(mount, "$root/System/Info/Public")
+        if (code in 200..299) JSONObject(body).optString("ServerName").trim() else ""
+    }.getOrDefault("")
+
+    /**
+     * 登录并返回更新后的挂载（含令牌/用户标识/服务端名），失败返回分类原因。
+     * 飞牛先走原生接口，失败再试 Emby 兼容；极空间/绿联走 Emby 兼容。
+     */
     suspend fun login(mount: TvMount): Pair<TvMount?, String> = withContext(Dispatchers.IO) {
         val root = base(mount)
         if (root.isBlank()) return@withContext null to "请输入服务器地址"
-        try {
+        if (mount.type == TvMountType.FEINIU) {
+            val native = loginFeiniuNative(mount, root)
+            if (native.first != null) return@withContext native
+            val compat = loginEmbyCompat(mount)
+            if (compat.first != null) return@withContext compat
+            return@withContext null to native.second
+        }
+        loginEmbyCompat(mount)
+    }
+
+    private fun loginEmbyCompat(mount: TvMount): Pair<TvMount?, String> {
+        val root = apiRoot(mount)
+        return try {
             val (code, body) = request(
-                "$root/Users/AuthenticateByName", "POST", authHeader(),
+                mount, "$root/Users/AuthenticateByName", "POST", authHeader(),
                 JSONObject().put("Username", mount.username).put("Pw", mount.password)
             )
             when {
@@ -577,43 +1101,132 @@ object TvMediaServerClient {
                     val obj = JSONObject(body)
                     val token = obj.optString("AccessToken")
                     val userId = obj.optJSONObject("User")?.optString("Id").orEmpty()
-                    if (token.isBlank() || userId.isBlank()) null to "登录响应异常，请检查服务器"
-                    else mount.copy(serverUrl = root, token = token, userId = userId) to "登录成功"
+                    if (token.isBlank() || userId.isBlank()) {
+                        null to "登录响应异常，请检查服务器"
+                    } else {
+                        val serverName = if (mount.name.isBlank()) {
+                            fetchServerName(mount, root)
+                        } else ""
+                        mount.copy(
+                            serverUrl = base(mount), token = token, userId = userId,
+                            name = mount.name.ifBlank { serverName }
+                        ) to "登录成功"
+                    }
                 }
-                code == 401 || code == 403 -> null to "账号或密码不正确"
-                else -> null to "服务器响应异常，请检查地址"
+                code == 401 || code == 403 -> null to "账号或密码不正确（认证失败）"
+                code == 404 -> null to "路径不存在，请确认已开启媒体库服务"
+                else -> null to "服务器响应异常，请检查地址与端口"
             }
-        } catch (_: Exception) {
-            null to "连接失败，请检查网络与地址"
+        } catch (e: Exception) {
+            null to tvClassifyError(e)
         }
     }
 
     /**
-     * 拉取影视库：StartIndex/Limit 分页直到 TotalRecordCount 或短页，不再只取前 1000 条。
-     * 单页失败时若已有部分结果则返回部分结果并明示不完整，绝不假装全量。
-     * updatedAt 取服务器 DateCreated（回退 PremiereDate），无真实时间记 0，不造假为当前时间。
+     * 飞牛影视原生登录尽力实现（依据公开逆向资料：/v/api/v1/user/password-login
+     * 与 v2 /v/api/v2/user/loginByPassword，密码 SHA-256；签名 authx 需前端常量，
+     * 本实现不内嵌未知常量，无签名请求被拒时如实报认证失败，未真机验证）。
      */
-    suspend fun fetchLibrary(mount: TvMount): Pair<List<TvMediaItem>, String?> = withContext(Dispatchers.IO) {
-        val root = base(mount)
-        if (root.isBlank() || mount.token.isBlank() || mount.userId.isBlank()) {
-            return@withContext emptyList<TvMediaItem>() to "尚未登录媒体服务器"
+    private fun loginFeiniuNative(mount: TvMount, root: String): Pair<TvMount?, String> {
+        val sha256 = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(mount.password.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val attempts = listOf(
+            "$root/v/api/v1/user/password-login" to JSONObject()
+                .put("username", mount.username).put("password", mount.password)
+                .put("deviceId", "bulusky-tv"),
+            "$root/v/api/v2/user/loginByPassword" to JSONObject()
+                .put("username", mount.username).put("password", sha256)
+                .put("deviceId", "bulusky-tv")
+        )
+        var lastMsg = "飞牛影视登录失败，请检查账号密码"
+        for ((url, body) in attempts) {
+            try {
+                val (code, resp) = request(mount, url, "POST", jsonBody = body)
+                if (code in 200..299) {
+                    val obj = runCatching { JSONObject(resp) }.getOrNull()
+                    val data = obj?.optJSONObject("data") ?: obj
+                    val token = listOf("token", "accessToken", "userToken", "AccessToken")
+                        .firstNotNullOfOrNull { k ->
+                            data?.optString(k)?.takeIf { it.isNotBlank() }
+                        }.orEmpty()
+                    val userId = listOf("userId", "id", "guid", "Id")
+                        .firstNotNullOfOrNull { k ->
+                            data?.optString(k)?.takeIf { it.isNotBlank() }
+                        }.orEmpty()
+                    if (token.isNotBlank()) {
+                        return mount.copy(
+                            serverUrl = root, token = token,
+                            userId = userId.ifBlank { mount.username }
+                        ) to "登录成功"
+                    }
+                    lastMsg = "登录响应异常，请检查服务器"
+                } else if (code == 401 || code == 403) {
+                    lastMsg = "账号或密码不正确（认证失败）"
+                } else if (code == 404) {
+                    lastMsg = "路径不存在，请确认飞牛影视服务已开启"
+                }
+            } catch (e: Exception) {
+                lastMsg = tvClassifyError(e)
+            }
         }
-        try {
+        return null to lastMsg
+    }
+
+    suspend fun fetchLibrary(mount: TvMount): Pair<List<TvMediaItem>, String?> =
+        fetchLibraryIncremental(mount) { }
+
+    /**
+     * 分页增量拉取：每页完成即回调已累积结果（UI 扫到一批显示一批），
+     * 协程取消即停。单页失败已有部分结果则返回部分并明示不完整。
+     * 元数据只填真实字段：简介/演职/时长/首播/画质/大小/地区/季数，缺失留空隐藏。
+     */
+    suspend fun fetchLibraryIncremental(
+        mount: TvMount,
+        onBatch: (List<TvMediaItem>) -> Unit
+    ): Pair<List<TvMediaItem>, String?> = withContext(Dispatchers.IO) {
+        if (mount.type == TvMountType.FEINIU) {
+            val native = fetchFeiniuNative(mount, onBatch)
+            if (native.first.isNotEmpty() || native.second == null) return@withContext native
+            // 原生列表为空/失败时再试 Emby 兼容（部分版本/反代场景），仍失败报原生分类。
+            val compat = fetchEmbyCompat(mount, onBatch)
+            return@withContext if (compat.first.isNotEmpty()) compat else native
+        }
+        fetchEmbyCompat(mount, onBatch)
+    }
+
+    private suspend fun fetchEmbyCompat(
+        mount: TvMount,
+        onBatch: (List<TvMediaItem>) -> Unit
+    ): Pair<List<TvMediaItem>, String?> {
+        val root = apiRoot(mount)
+        if (root.isBlank() || mount.token.isBlank() || mount.userId.isBlank()) {
+            return emptyList<TvMediaItem>() to "尚未登录媒体服务器"
+        }
+        val result = mutableListOf<TvMediaItem>()
+        return try {
             val playHeaders = mapOf("Authorization" to "MediaBrowser Token=\"${mount.token}\"")
-            val result = mutableListOf<TvMediaItem>()
             val seenIds = HashSet<String>()
             var startIndex = 0
             var totalRecordCount = Int.MAX_VALUE
             var incomplete = false
-            while (startIndex < totalRecordCount && result.size < MAX_LIBRARY_ITEMS) {
+            while (startIndex < totalRecordCount && result.size < SAFETY_MAX_ITEMS) {
+                currentCoroutineContext().ensureActive()
                 val query = "Recursive=true&IncludeItemTypes=Movie,Series" +
-                    "&Fields=Overview,ProductionYear,CommunityRating,Genres,DateCreated,PremiereDate" +
-                    "&StartIndex=$startIndex&Limit=$PAGE_SIZE"
-                val (code, body) = request("$root/Users/${mount.userId}/Items?$query", headers = authHeader(mount.token))
+                    "&Fields=Overview,ProductionYear,CommunityRating,Genres,DateCreated," +
+                    "PremiereDate,People,RunTimeTicks,MediaSources,ProductionLocations,ChildCount" +
+                    "&StartIndex=$startIndex&Limit=$EMBY_PAGE_SIZE"
+                val (code, body) = request(
+                    mount, "$root/Users/${mount.userId}/Items?$query",
+                    headers = authHeader(mount.token)
+                )
                 if (code !in 200..299) {
                     if (result.isEmpty()) {
-                        return@withContext emptyList<TvMediaItem>() to
-                            if (code == 401 || code == 403) "登录已失效，请重新登录" else "读取影视库失败，请稍后重试"
+                        return emptyList<TvMediaItem>() to when (code) {
+                            401, 403 -> "登录已失效，请重新登录（认证失败）"
+                            404 -> "路径不存在，请确认媒体库服务已开启"
+                            else -> "读取影视库失败，请稍后重试"
+                        }
                     }
                     incomplete = true
                     break
@@ -623,51 +1236,225 @@ object TvMediaServerClient {
                     .takeIf { it >= 0 } ?: Int.MAX_VALUE
                 val items = page.optJSONArray("Items")
                 if (items == null || items.length() == 0) break
+                // 剧集集数并行预取（限并发 6）：几万部时串行逐剧请求会拖死整轮。
+                val episodesBySeries: Map<String, List<Pair<String, String>>> =
+                    coroutineScope {
+                        val sem = Semaphore(6)
+                        (0 until items.length())
+                            .mapNotNull { items.optJSONObject(it) }
+                            .filter {
+                                it.optString("Type").equals("Series", true) &&
+                                    it.optString("Id").isNotBlank()
+                            }
+                            .map { obj ->
+                                async(Dispatchers.IO) {
+                                    sem.withPermit {
+                                        val sid = obj.optString("Id")
+                                        sid to fetchEpisodes(mount, root, sid)
+                                    }
+                                }
+                            }.awaitAll().toMap()
+                    }
                 for (i in 0 until items.length()) {
                     val item = items.optJSONObject(i) ?: continue
                     val id = item.optString("Id")
                     val name = item.optString("Name", "未命名")
                     val type = item.optString("Type")
                     if (id.isBlank() || !seenIds.add(id)) continue
-                    val year = item.optInt("ProductionYear", 0).takeIf { it > 0 }?.toString().orEmpty()
+                    val year = item.optInt("ProductionYear", 0).takeIf { it > 0 }
+                        ?.toString().orEmpty()
                     val rating = item.optDouble("CommunityRating", 0.0).takeIf { it > 0 }
                         ?.let { String.format(java.util.Locale.US, "%.1f", it) }.orEmpty()
-                    val genre = item.optJSONArray("Genres")?.optString(0).orEmpty()
+                    val genres = item.optJSONArray("Genres")
+                    val genre = (0 until (genres?.length() ?: 0))
+                        .joinToString(" / ") { genres!!.optString(it) }
                     val isSeries = type.equals("Series", true)
-                    val episodes = if (isSeries) fetchEpisodes(root, mount, id, playHeaders) else emptyList()
+                    val episodes = if (isSeries) {
+                        episodesBySeries[id].orEmpty()
+                    } else emptyList()
+                    val people = item.optJSONArray("People")
+                    val cast = (0 until minOf(people?.length() ?: 0, 8))
+                        .mapNotNull { people!!.optJSONObject(it)?.optString("Name") }
+                        .filter { it.isNotBlank() }.joinToString("、")
+                    val source = item.optJSONArray("MediaSources")?.optJSONObject(0)
+                    val streams = source?.optJSONArray("MediaStreams")
+                    var quality = ""
+                    for (j in 0 until (streams?.length() ?: 0)) {
+                        val stream = streams!!.optJSONObject(j) ?: continue
+                        if (stream.optString("Type").equals("Video", true)) {
+                            val h = stream.optInt("Height", 0)
+                            quality = when {
+                                h >= 2000 -> "4K"; h >= 1000 -> "1080P"
+                                h >= 700 -> "720P"; h > 0 -> "${h}P"; else -> ""
+                            }
+                            break
+                        }
+                    }
                     result.add(
                         TvMediaItem(
                             id = "mount:${mount.id}:$id",
                             title = name,
                             category = if (isSeries) "电视剧" else "电影",
                             genre = genre,
-                            region = "",
+                            region = item.optJSONArray("ProductionLocations")
+                                ?.optString(0).orEmpty(),
                             year = year,
                             rating = rating,
                             subText = when {
-                                isSeries && episodes.isNotEmpty() -> "共 ${episodes.size} 集 · ${mount.displayName()}"
-                                else -> listOf(year, mount.displayName()).filter { it.isNotBlank() }.joinToString(" · ")
+                                isSeries && episodes.isNotEmpty() ->
+                                    "共 ${episodes.size} 集 · ${mount.displayName()}"
+                                else -> listOf(year, mount.displayName())
+                                    .filter { it.isNotBlank() }.joinToString(" · ")
                             },
                             posterUrl = "$root/Items/$id/Images/Primary",
-                            playUrl = if (isSeries) episodes.firstOrNull()?.second.orEmpty()
-                                else "$root/Videos/$id/stream?static=true",
+                            playUrl = if (isSeries) {
+                                episodes.firstOrNull()?.second.orEmpty()
+                            } else "$root/Videos/$id/stream?static=true",
                             updatedAt = parseServerDate(item.optString("DateCreated"))
                                 ?: parseServerDate(item.optString("PremiereDate")) ?: 0L,
                             headers = playHeaders,
-                            episodes = episodes
+                            episodes = episodes,
+                            overview = item.optString("Overview").trim(),
+                            cast = cast,
+                            durationMs = item.optLong("RunTimeTicks", 0L) / 10_000L,
+                            premiereDate = item.optString("PremiereDate").take(10),
+                            quality = quality,
+                            fileSizeBytes = source?.optLong("Size", 0L) ?: 0L,
+                            sourceName = mount.displayName(),
+                            sourceType = mount.type.label,
+                            seasonCount = if (isSeries) item.optInt("ChildCount", 0) else 0
                         )
                     )
                 }
+                onBatch(result.toList())
                 startIndex += items.length()
-                if (items.length() < PAGE_SIZE) break
+                if (items.length() < EMBY_PAGE_SIZE) break
             }
+            if (result.size >= SAFETY_MAX_ITEMS) incomplete = true
             if (result.isEmpty()) {
                 emptyList<TvMediaItem>() to "影视库为空"
             } else {
-                result to if (incomplete) "影视库读取不完整（已加载 ${result.size} 条），请稍后重试" else null
+                result to if (incomplete) {
+                    "影视库读取不完整（已加载 ${result.size} 条），请稍后重试"
+                } else null
             }
-        } catch (_: Exception) {
-            emptyList<TvMediaItem>() to "读取影视库失败，请检查网络后重试"
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 分页中途异常保留已累积结果，不清墙；明示不完整。
+            if (result.isNotEmpty()) {
+                result.toList() to
+                    "影视库读取不完整（已加载 ${result.size} 条）：${tvClassifyError(e)}"
+            } else {
+                emptyList<TvMediaItem>() to tvClassifyError(e)
+            }
+        }
+    }
+
+    /**
+     * 飞牛影视原生列表尽力实现：/v/api/v1/item/list 分页 + Bearer token，
+     * 字段按公开逆向资料的常见命名容错解析（guid/title/poster 等），
+     * 播放地址按 /v/api/v1/item/{guid}/play 构造。未真机验证。
+     */
+    private suspend fun fetchFeiniuNative(
+        mount: TvMount,
+        onBatch: (List<TvMediaItem>) -> Unit
+    ): Pair<List<TvMediaItem>, String?> {
+        val root = base(mount)
+        if (mount.token.isBlank()) return emptyList<TvMediaItem>() to "尚未登录媒体服务器"
+        val result = mutableListOf<TvMediaItem>()
+        return try {
+            val headers = mapOf("Authorization" to "Bearer ${mount.token}")
+            var pageNum = 1
+            while (result.size < SAFETY_MAX_ITEMS) {
+                currentCoroutineContext().ensureActive()
+                val body = JSONObject().put("page", pageNum).put("pageSize", PAGE_SIZE)
+                    .put("type", "all")
+                val (code, resp) = request(
+                    mount, "$root/v/api/v1/item/list", "POST", headers, body
+                )
+                if (code !in 200..299) {
+                    if (result.isNotEmpty()) {
+                        return result.toList() to
+                            "影视库读取不完整（已加载 ${result.size} 条），请稍后重试"
+                    }
+                    return emptyList<TvMediaItem>() to when (code) {
+                        401, 403 -> "登录已失效，请重新登录（认证失败）"
+                        404 -> "路径不存在，请确认飞牛影视服务已开启"
+                        else -> "读取影视库失败，请稍后重试"
+                    }
+                }
+                val obj = JSONObject(resp)
+                val data = obj.optJSONObject("data") ?: obj
+                val list = data.optJSONArray("list") ?: data.optJSONArray("items")
+                    ?: obj.optJSONArray("list")
+                if (list == null || list.length() == 0) break
+                for (i in 0 until list.length()) {
+                    val item = list.optJSONObject(i) ?: continue
+                    val guid = listOf("guid", "id", "itemId")
+                        .firstNotNullOfOrNull { k ->
+                            item.optString(k).takeIf { it.isNotBlank() }
+                        } ?: continue
+                    val title = listOf("title", "name", "Title")
+                        .firstNotNullOfOrNull { k ->
+                            item.optString(k).takeIf { it.isNotBlank() }
+                        } ?: "未命名"
+                    val poster = listOf("poster", "posterUrl", "cover", "image")
+                        .firstNotNullOfOrNull { k ->
+                            item.optString(k).takeIf { it.isNotBlank() }
+                        }.orEmpty()
+                    val year = item.optInt("year", 0).takeIf { it > 0 }?.toString()
+                        ?: item.optString("releaseDate").take(4)
+                            .takeIf { it.all { c -> c.isDigit() } }.orEmpty()
+                    val rating = item.optDouble("rating", 0.0).takeIf { it > 0 }
+                        ?.let { String.format(java.util.Locale.US, "%.1f", it) }.orEmpty()
+                    val isSeries = item.optString("type").contains("tv", true) ||
+                        item.optInt("episodeCount", 0) > 1
+                    result.add(
+                        TvMediaItem(
+                            id = "mount:${mount.id}:$guid",
+                            title = title,
+                            category = if (isSeries) "电视剧" else "电影",
+                            genre = item.optString("genre"),
+                            region = item.optString("region"),
+                            year = year, rating = rating,
+                            subText = listOf(year, mount.displayName())
+                                .filter { it.isNotBlank() }.joinToString(" · "),
+                            posterUrl = when {
+                                poster.isBlank() -> ""
+                                poster.startsWith("http") -> poster
+                                else -> root + "/" + poster.trimStart('/')
+                            },
+                            playUrl = "$root/v/api/v1/item/$guid/play",
+                            updatedAt = 0L,
+                            headers = headers,
+                            overview = item.optString("overview")
+                                .ifBlank { item.optString("description") },
+                            durationMs = item.optLong("duration", 0L) * 1000L,
+                            sourceName = mount.displayName(),
+                            sourceType = mount.type.label
+                        )
+                    )
+                }
+                onBatch(result.toList())
+                if (list.length() < PAGE_SIZE) break
+                pageNum++
+            }
+            if (result.isEmpty()) {
+                emptyList<TvMediaItem>() to "影视库为空"
+            } else if (result.size >= SAFETY_MAX_ITEMS) {
+                result.toList() to
+                    "影视库读取不完整（已加载 ${result.size} 条），请稍后重试"
+            } else result to null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (result.isNotEmpty()) {
+                result.toList() to
+                    "影视库读取不完整（已加载 ${result.size} 条）：${tvClassifyError(e)}"
+            } else {
+                emptyList<TvMediaItem>() to tvClassifyError(e)
+            }
         }
     }
 
@@ -675,7 +1462,6 @@ object TvMediaServerClient {
     private fun parseServerDate(raw: String?): Long? {
         var text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
-        // 小数秒截到毫秒（服务器常见 .0000000Z），SimpleDateFormat 只认 3 位。
         text = Regex("""(\.\d{3})\d+""").replace(text) { it.groupValues[1] }
         val patterns = listOf(
             "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
@@ -700,19 +1486,20 @@ object TvMediaServerClient {
         return null
     }
 
-    private const val PAGE_SIZE = 500
-    private const val MAX_LIBRARY_ITEMS = 20_000
+    private const val PAGE_SIZE = 200
+    private const val EMBY_PAGE_SIZE = 500
+    // 仅防服务端分页死循环的安全上限（几万部远在此之下），撞限明示不完整。
+    private const val SAFETY_MAX_ITEMS = 500_000
 
     private fun fetchEpisodes(
-        root: String,
         mount: TvMount,
-        seriesId: String,
-        playHeaders: Map<String, String>
+        root: String,
+        seriesId: String
     ): List<Pair<String, String>> {
         return runCatching {
             val user = URLEncoder.encode(mount.userId, "UTF-8")
             val (code, body) = request(
-                "$root/Shows/$seriesId/Episodes?UserId=$user&Fields=Overview",
+                mount, "$root/Shows/$seriesId/Episodes?UserId=$user&Fields=Overview",
                 headers = authHeader(mount.token)
             )
             if (code !in 200..299) return emptyList()
@@ -721,7 +1508,8 @@ object TvMediaServerClient {
                 val ep = items.optJSONObject(i) ?: return@mapNotNull null
                 val epId = ep.optString("Id")
                 if (epId.isBlank()) null
-                else ep.optString("Name", "第 ${i + 1} 集") to "$root/Videos/$epId/stream?static=true"
+                else ep.optString("Name", "第 ${i + 1} 集") to
+                    "$root/Videos/$epId/stream?static=true"
             }
         }.getOrDefault(emptyList())
     }

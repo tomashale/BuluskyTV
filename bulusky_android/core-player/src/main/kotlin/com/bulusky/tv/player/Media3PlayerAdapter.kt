@@ -1,6 +1,8 @@
 package com.bulusky.tv.player
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
@@ -19,7 +21,6 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.bulusky.tv.core.Channel
@@ -27,6 +28,9 @@ import com.bulusky.tv.core.DiagnosticsEngine
 import com.bulusky.tv.core.DolbyVisionMode
 import com.bulusky.tv.core.HdrType
 import com.bulusky.tv.core.Platform
+import com.bulusky.tv.core.PlaybackErrorInfo
+import com.bulusky.tv.core.PlaybackErrorKind
+import com.bulusky.tv.core.PlaybackUrlSafety
 import com.bulusky.tv.core.VideoCapability
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -35,6 +39,17 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+/**
+ * 流探测结果：只含状态与分类，不含地址/请求头。
+ * 探测请求与播放请求共用同一套 UA/Referer/Cookie/敏感头规则。
+ */
+data class StreamProbeResult(
+    val reachable: Boolean,
+    val httpStatus: Int? = null,
+    val kind: PlaybackErrorKind = PlaybackErrorKind.UNKNOWN,
+    val message: String = ""
+)
 
 private class InMemoryCookieJar : CookieJar {
     private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
@@ -69,6 +84,10 @@ class Media3PlayerAdapter(
     private val onPlaybackError: (categoryMessage: String) -> Unit
 ) {
     companion object {
+        /** 播放缓冲档位（低延迟/均衡/流畅）：新适配器创建时继承，设置页落盘后同步。 */
+        @Volatile
+        var preferredBufferMode: String = "均衡"
+
         /**
          * 解码类错误判定（单一事实源）：外部容错链据此分流——解码错误只走本适配器
          * 软解重试，绝不记死线路、不触发换线；同一次错误只处理一次。
@@ -82,7 +101,76 @@ class Media3PlayerAdapter(
                 PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
             )
 
+        /**
+         * 播放错误分类（第十四节第 3 项）：区分 SPS/PPS 参数集缺失、请求被拒
+         * （403/428）、解码失败、格式不支持、网络错误，供 UI 分别提示。
+         * 参数集缺失不建议换 UA；只有请求被拒才建议换浏览器式 UA 重试一次。
+         */
+        fun classifyPlaybackError(error: PlaybackException): PlaybackErrorInfo {
+            val httpStatus = (error.cause as? HttpDataSource.InvalidResponseCodeException)
+                ?.responseCode
+                ?: generateSequence(error.cause) { it.cause }
+                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.responseCode
+            val detail = buildString {
+                append(error.errorCodeName).append(' ')
+                var cause: Throwable? = error
+                while (cause != null) {
+                    append(cause.message.orEmpty()).append(' ')
+                    cause = cause.cause
+                }
+            }.lowercase()
+            val parameterSetMissing = listOf(
+                "sps", "pps", "parameter set", "csd-0", "csd-1",
+                "missing parameter", "no valid sps", "invalid sps"
+            ).any { it in detail }
+            return when {
+                parameterSetMissing -> PlaybackErrorInfo(
+                    PlaybackErrorKind.PARAMETER_SET_MISSING, httpStatus,
+                    "该线路视频参数不完整（黑屏），请切换线路或解码模式"
+                )
+                httpStatus == 403 || httpStatus == 428 -> PlaybackErrorInfo(
+                    PlaybackErrorKind.REQUEST_REJECTED, httpStatus,
+                    "源站拒绝了播放请求，正在换浏览器标识重试",
+                    retryWithBrowserUa = true
+                )
+                isDecoderError(error) -> PlaybackErrorInfo(
+                    PlaybackErrorKind.DECODER_FAILURE, httpStatus,
+                    "解码失败，可在设置中切换解码模式后重试"
+                )
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
+                    PlaybackErrorInfo(
+                        PlaybackErrorKind.FORMAT_UNSUPPORTED, httpStatus,
+                        "该线路格式不受支持，请切换线路"
+                    )
+                httpStatus != null -> PlaybackErrorInfo(
+                    PlaybackErrorKind.HTTP_ERROR, httpStatus,
+                    DiagnosticsEngine.classifyHttpFailure(httpStatus, detail).second
+                )
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                    "timeout" in detail || "unknownhost" in detail ||
+                    "unable to resolve host" in detail -> PlaybackErrorInfo(
+                    PlaybackErrorKind.NETWORK_ERROR, httpStatus,
+                    DiagnosticsEngine.classifyHttpFailure(httpStatus, detail).second
+                )
+                else -> PlaybackErrorInfo(
+                    PlaybackErrorKind.UNKNOWN, httpStatus,
+                    DiagnosticsEngine.classifyHttpFailure(httpStatus, detail).second
+                )
+            }
+        }
+
         const val DEFAULT_USER_AGENT = "BuluskyTV/1.0 (Android)"
+
+        /** 403/428 被拒时重试用的浏览器式 UA（只换 UA，其余请求头规则不变）。 */
+        const val BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         val SENSITIVE_HEADERS = setOf(
             "authorization",
             "proxy-authorization",
@@ -118,12 +206,27 @@ class Media3PlayerAdapter(
     }
     private var currentChannel: Channel? = null
     private var softwareMode: Boolean = false
+
+    /** 结构化错误分类回调（UI 区分参数集缺失/被拒/解码/网络提示）。 */
+    @Volatile
+    var onPlaybackErrorInfo: ((PlaybackErrorInfo) -> Unit)? = null
+
+    // 403/428 换 UA 只重试一次（按 URL 记录，成功起播后清除）。
+    private var uaRetryDoneForUrl: String? = null
     private var softRetryDoneForUrl: String? = null
     // 待确认的软解记忆：软解真正起播成功（STATE_READY）后才落盘（v16 B7）。
     private var pendingSoftMemoryKey: String? = null
     // 起播代次：软解重试的延迟重建只对仍为当前代次的频道生效，
     // 用户已切台/切线时旧重试不得覆盖新流。
     private var playGeneration: Long = 0L
+    // 当前播放实际使用的 UA 覆盖（403 换 UA 重试后为浏览器 UA），缓冲改档
+    // 重建播放器恢复播放时原样带回，不退回默认 UA 再次被拒。
+    private var lastUaOverride: String? = null
+    // 黑屏有声分类去重键（代次+地址）：HLS onTracksChanged 高频触发，
+    // 同一次播放只上报一次；视频轨恢复选中或切台后复位。
+    private var lastVideoUnsupportedKey: String? = null
+    // 已应用的帧率匹配目标（fps），相同帧率不重复切显示模式。
+    private var lastAppliedFrameRate: Float = 0f
     private val decodePrefs by lazy { context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE) }
     private fun channelKey(ch: Channel): String = ch.tvgId?.ifBlank { null } ?: ch.name
     private fun renderersFactory(softPreferred: Boolean): DefaultRenderersFactory {
@@ -159,12 +262,56 @@ class Media3PlayerAdapter(
     private var preferredMaxResolution: String = "自动"
     private var preferredPlaybackSpeed: Float = 1.0f
     var dolbyVisionMode: DolbyVisionMode = DolbyVisionMode.AUTO
+    private var bufferMode: String = preferredBufferMode
+
+    /**
+     * 设置页缓冲档位真消费：更新档位，已有播放器立即按新 LoadControl 重建
+     * （保留软解模式，外部监听由 getOrCreatePlayer 恢复）。
+     * 重建前保存当前频道/位置/播放状态，重建后按原请求头与 UA 恢复播放：
+     * 点播 seek 回原位置，直播不 seek（回直播边缘），暂停状态保持暂停。
+     * 仅当正在播的正是本适配器经 playChannel 下发的频道时才恢复；外部
+     * 直接往播放器塞的媒体（如影视库预览）不冒充当前频道重播。
+     */
+    fun setBufferMode(mode: String) {
+        if (mode !in listOf("低延迟", "均衡", "流畅")) return
+        if (mode == bufferMode) { preferredBufferMode = mode; return }
+        bufferMode = mode
+        preferredBufferMode = mode
+        val old = exoPlayer ?: return
+        val resumeChannel = currentChannel
+        val playingUri = old.currentMediaItem?.localConfiguration?.uri?.toString()
+        val wasAdapterPlayback = resumeChannel != null &&
+            playingUri == android.net.Uri.parse(resumeChannel.streamUrl).toString() &&
+            old.mediaItemCount > 0 &&
+            old.playbackState != Player.STATE_IDLE &&
+            old.playbackState != Player.STATE_ENDED
+        val resumePositionMs = old.currentPosition
+        val resumePlayWhenReady = old.playWhenReady
+        val resumeIsLive = old.isCurrentMediaItemLive ||
+            old.duration == C.TIME_UNSET
+        rebuildPlayer(softwareMode)
+        if (wasAdapterPlayback && resumeChannel != null) {
+            playChannelInternal(resumeChannel, lastUaOverride)
+            exoPlayer?.let { player ->
+                if (!resumeIsLive && resumePositionMs > 0L) {
+                    player.seekTo(resumePositionMs)
+                }
+                player.playWhenReady = resumePlayWhenReady
+            }
+        }
+    }
 
     fun getOrCreatePlayer(): ExoPlayer {
+        // 缓冲档位真下发 LoadControl：低延迟快起播、流畅大缓冲抗抖动。
+        val durations = when (bufferMode) {
+            "低延迟" -> intArrayOf(3_000, 15_000, 1_000, 2_000)
+            "流畅" -> intArrayOf(30_000, 120_000, 5_000, 10_000)
+            else -> intArrayOf(15_000, 60_000, 2_500, 5_000)
+        }
         return exoPlayer ?: ExoPlayer.Builder(context, renderersFactory(softwareMode))
             .setLoadControl(
                 DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(15_000, 60_000, 2_500, 5_000)
+                    .setBufferDurationsMs(durations[0], durations[1], durations[2], durations[3])
                     .build()
             )
             .build()
@@ -175,6 +322,9 @@ class Media3PlayerAdapter(
                         if (playbackState == Player.STATE_READY) {
                             if (softRetryDoneForUrl == currentChannel?.streamUrl) {
                                 softRetryDoneForUrl = null
+                            }
+                            if (uaRetryDoneForUrl == currentChannel?.streamUrl) {
+                                uaRetryDoneForUrl = null
                             }
                             val pending = pendingSoftMemoryKey
                             val ch = currentChannel
@@ -188,11 +338,38 @@ class Media3PlayerAdapter(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
+                        val info = classifyPlaybackError(error)
                         val decoderError = isDecoderError(error)
                         val ch = currentChannel
+                        // 参数集缺失（SPS/PPS）：换 UA 无用，不糊弄、不记死线路，
+                        // 只上报分类让 UI 提示换线路/解码模式。
+                        if (info.kind == PlaybackErrorKind.PARAMETER_SET_MISSING) {
+                            onPlaybackErrorInfo?.invoke(info)
+                            onPlaybackError(info.message)
+                            return
+                        }
+                        // 403/428 请求被拒：保留原请求头规则（Referer/Cookie/
+                        // 敏感头同主机规则不变），只换浏览器式 UA 重试一次。
+                        if (info.kind == PlaybackErrorKind.REQUEST_REJECTED &&
+                            ch != null && uaRetryDoneForUrl != ch.streamUrl
+                        ) {
+                            uaRetryDoneForUrl = ch.streamUrl
+                            onPlaybackErrorInfo?.invoke(info)
+                            onPlaybackError(info.message)
+                            val generationAtError = playGeneration
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                if (playGeneration == generationAtError &&
+                                    currentChannel?.streamUrl == ch.streamUrl
+                                ) {
+                                    playChannelInternal(ch, BROWSER_USER_AGENT)
+                                }
+                            }
+                            return
+                        }
                         if (decoderError && ch != null && !softwareMode && decodeMode() == "smart" && softRetryDoneForUrl != ch.streamUrl) {
                             softRetryDoneForUrl = ch.streamUrl
                             pendingSoftMemoryKey = channelKey(ch)
+                            onPlaybackErrorInfo?.invoke(info)
                             onPlaybackError("硬解失败，正在切换软解重试")
                             val generationAtError = playGeneration
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -214,21 +391,140 @@ class Media3PlayerAdapter(
                                 pendingSoftMemoryKey = null
                             }
                             // 解码问题不是线路问题：只提示，不让外部记死线路/换线。
-                            onPlaybackError("解码失败，可在设置中切换解码模式后重试")
+                            onPlaybackErrorInfo?.invoke(info)
+                            onPlaybackError(info.message)
                             return
                         }
-                        val httpStatus = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                        val (_, message) = DiagnosticsEngine.classifyHttpFailure(
-                            httpStatus = httpStatus,
-                            errorMessage = error.errorCodeName + " " + (error.message ?: "")
-                        )
-                        onPlaybackError(message)
+                        onPlaybackErrorInfo?.invoke(info)
+                        onPlaybackError(info.message)
+                    }
+
+                    override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                        // 黑屏有声分类：有视频轨但无一被选中/支持、音频正常选中时
+                        // 上报 VIDEO_TRACK_UNSUPPORTED（不打断播放、不记死线路）。
+                        // HLS 切片/变体切换会高频触发本回调，同一代次同一地址
+                        // 只上报一次；视频轨恢复选中后复位，再次黑屏可再报。
+                        val videoGroups = tracks.groups.filter {
+                            it.type == C.TRACK_TYPE_VIDEO
+                        }
+                        val audioSelected = tracks.groups.any {
+                            it.type == C.TRACK_TYPE_AUDIO && it.isSelected
+                        }
+                        val videoSelected = videoGroups.any { it.isSelected }
+                        val unsupported = videoGroups.isNotEmpty() && !videoSelected &&
+                            audioSelected && !audioTrackDisabled
+                        if (unsupported) {
+                            val key = "$playGeneration|${currentChannel?.streamUrl.orEmpty()}"
+                            if (lastVideoUnsupportedKey != key) {
+                                lastVideoUnsupportedKey = key
+                                onPlaybackErrorInfo?.invoke(
+                                    PlaybackErrorInfo(
+                                        PlaybackErrorKind.VIDEO_TRACK_UNSUPPORTED, null,
+                                        "该线路只有声音、视频轨不受支持，请切换线路或解码模式"
+                                    )
+                                )
+                            }
+                        } else if (videoSelected) {
+                            lastVideoUnsupportedKey = null
+                        }
+                        // 帧率匹配（系统默认开启，无开关）：取选中视频轨的真实
+                        // 帧率切显示模式；拿不到帧率静默跳过。
+                        if (videoSelected) {
+                            val frameRate = videoGroups.firstNotNullOfOrNull { group ->
+                                (0 until group.length).firstNotNullOfOrNull { index ->
+                                    if (group.isTrackSelected(index)) {
+                                        group.getTrackFormat(index).frameRate
+                                            .takeIf { it > 0f && it.isFinite() }
+                                    } else {
+                                        null
+                                    }
+                                }
+                            }
+                            if (frameRate != null) applyFrameRateMatch(frameRate)
+                        }
                     }
                 })
                 externalListeners.forEach { player.addListener(it) }
                 exoPlayer = player
                 applyStoredPreferencesTo(player)
             }
+    }
+
+    private fun unwrapActivity(ctx: Context): Activity? {
+        var current: Context? = ctx
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return current as? Activity
+    }
+
+    /**
+     * 帧率匹配（系统默认开启、不展示开关，仅 Android TV 外接显示有意义）：
+     * 按选中视频轨真实帧率选同分辨率、刷新率最接近帧率整数倍的显示模式，
+     * 经 Window preferredDisplayModeId 下发（API 23+；compileSdk 35）。
+     * 适配器不持有 PlayerView 的 SurfaceView 表面（PlayerView 自行把表面
+     * 交给播放器），拿不到 Surface 对象，故不用 Surface.setFrameRate
+     * （API 30+），走窗口级显示模式这条真能接通的路径。
+     * 拿不到 Activity/Display/帧率、或无同分辨率模式时静默跳过，绝不崩、
+     * 绝不改分辨率（避免 UI 缩放与黑屏闪烁）。相同帧率不重复下发。
+     */
+    @Suppress("DEPRECATION") // API <30 回退 WindowManager.defaultDisplay
+    private fun applyFrameRateMatch(frameRate: Float) {
+        if (platform != Platform.ANDROID_TV) return
+        if (!frameRate.isFinite() || frameRate < 1f || frameRate > 240f) return
+        if (kotlin.math.abs(frameRate - lastAppliedFrameRate) < 0.01f) return
+        lastAppliedFrameRate = frameRate
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                val activity = unwrapActivity(context) ?: return@runCatching
+                val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    activity.display
+                } else {
+                    (activity.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                        ?.defaultDisplay
+                } ?: return@runCatching
+                val currentMode = display.mode ?: return@runCatching
+                val candidates = display.supportedModes.orEmpty().filter { mode ->
+                    mode.physicalWidth == currentMode.physicalWidth &&
+                        mode.physicalHeight == currentMode.physicalHeight &&
+                        mode.refreshRate >= frameRate - 0.5f
+                }
+                if (candidates.isEmpty()) return@runCatching
+                // 抖动最小优先（刷新率/帧率最接近整数倍），其次刷新率低者。
+                val best = candidates.minWithOrNull(
+                    compareBy<Display.Mode>(
+                        { mode ->
+                            val ratio = mode.refreshRate / frameRate
+                            kotlin.math.abs(ratio - kotlin.math.round(ratio))
+                        },
+                        { it.refreshRate }
+                    )
+                ) ?: return@runCatching
+                val window = activity.window ?: return@runCatching
+                val attrs = window.attributes
+                if (attrs.preferredDisplayModeId != best.modeId) {
+                    attrs.preferredDisplayModeId = best.modeId
+                    window.attributes = attrs
+                }
+            }
+        }
+    }
+
+    /** 释放播放器时恢复系统默认显示模式，不把帧率模式留在 UI 上。 */
+    private fun resetFrameRateMatch() {
+        lastAppliedFrameRate = 0f
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching {
+                val activity = unwrapActivity(context) ?: return@runCatching
+                val window = activity.window ?: return@runCatching
+                val attrs = window.attributes
+                if (attrs.preferredDisplayModeId != 0) {
+                    attrs.preferredDisplayModeId = 0
+                    window.attributes = attrs
+                }
+            }
+        }
     }
 
     /** 把已保存的播放约束应用到（可能刚重建的）播放器实例。 */
@@ -258,20 +554,30 @@ class Media3PlayerAdapter(
             return baseOkHttpClient
         }
         return baseOkHttpClient.newBuilder()
-            .addInterceptor { chain ->
+            // 网络拦截器对每一跳（含重定向）都执行：应用拦截器看不到重定向请求，
+            // 敏感头会在跨主机跳转时被原样带走。每一跳校验 scheme 只允许
+            // http/https，敏感头只发给原始主机，跨主机主动剥离。
+            .addNetworkInterceptor { chain ->
                 val request = chain.request()
+                val scheme = request.url.scheme.lowercase()
+                if (scheme != "http" && scheme != "https") {
+                    throw java.io.IOException("redirect to non-http scheme blocked")
+                }
+                val builder = request.newBuilder()
                 if (request.url.host.lowercase() == originHost) {
-                    val builder = request.newBuilder()
                     for ((k, v) in sensitive) {
-                        if (request.header(k) == null) {
+                        if (request.header(k) == null &&
+                            PlaybackUrlSafety.isSafeHeaderValue(v)
+                        ) {
                             builder.header(k, v)
                         }
                     }
-                    chain.proceed(builder.build())
                 } else {
-                    // Do not forward Authorization/Cookie/Token across different redirect hosts.
-                    chain.proceed(request)
+                    for (name in SENSITIVE_HEADERS) {
+                        builder.removeHeader(name)
+                    }
                 }
+                chain.proceed(builder.build())
             }
             .build()
     }
@@ -303,9 +609,29 @@ class Media3PlayerAdapter(
     }
 
     fun playChannel(rawChannel: Channel) {
+        playChannelInternal(rawChannel, uaOverride = null)
+    }
+
+    private fun playChannelInternal(rawChannel: Channel, uaOverride: String?) {
+        // URL 注入拒绝（第十四节第 6 项）：file:// 等非播放 scheme、控制字符
+        // 一律不交给播放引擎；content:// 本地 SAF 挂载放行。
+        val safety = PlaybackUrlSafety.validateStreamUrl(
+            rawChannel.streamUrl, allowLocalContent = true
+        )
+        if (!safety.ok) {
+            val info = PlaybackErrorInfo(
+                PlaybackErrorKind.FORMAT_UNSUPPORTED, null,
+                "播放地址不合法，已拒绝播放"
+            )
+            onPlaybackErrorInfo?.invoke(info)
+            onPlaybackError(info.message)
+            return
+        }
         val channel = stripUserInfo(rawChannel)
         playGeneration++
         currentChannel = channel
+        lastUaOverride = uaOverride
+        lastVideoUnsupportedKey = null
         val wantSoft = when (decodeMode()) {
             "software" -> true
             "hardware" -> false
@@ -314,12 +640,18 @@ class Media3PlayerAdapter(
         if (wantSoft != softwareMode) rebuildPlayer(softPreferred = wantSoft)
         val player = getOrCreatePlayer()
         val nonSensitiveHeaders = channel.httpHeaders.filterKeys { it.lowercase() !in SENSITIVE_HEADERS }
-        val userAgent = nonSensitiveHeaders.entries
-            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
-            ?.value
-            ?.takeIf { it.isNotBlank() }
+        val userAgent = uaOverride
+            ?: nonSensitiveHeaders.entries
+                .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                ?.value
+                ?.takeIf { it.isNotBlank() && PlaybackUrlSafety.isSafeHeaderValue(it) }
             ?: DEFAULT_USER_AGENT
-        val remainingHeaders = nonSensitiveHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        val remainingHeaders = nonSensitiveHeaders.filterKeys {
+            !it.equals("User-Agent", ignoreCase = true)
+        }.filter { (name, value) ->
+            PlaybackUrlSafety.isSafeHeaderName(name) &&
+                PlaybackUrlSafety.isSafeHeaderValue(value)
+        }
 
         val client = buildChannelHttpClient(channel.streamUrl, channel.httpHeaders)
         val httpFactory = OkHttpDataSource.Factory(client)
@@ -342,6 +674,78 @@ class Media3PlayerAdapter(
         player.setMediaSource(mediaSource)
         player.prepare()
         player.playWhenReady = true
+    }
+
+    /**
+     * 流探测（阻塞，须在 IO 线程调用）：与播放共用同一套请求头规则——
+     * 自定义 User-Agent/Referer 真带进探测请求，敏感头只发原始主机，
+     * 重定向逐跳校验。先 HEAD，服务器不支持时 GET Range 0-0 兜底。
+     */
+    fun probeStreamBlocking(rawChannel: Channel): StreamProbeResult {
+        val channel = stripUserInfo(rawChannel)
+        if (!PlaybackUrlSafety.isHttpUrl(channel.streamUrl)) {
+            return StreamProbeResult(
+                false, null, PlaybackErrorKind.FORMAT_UNSUPPORTED,
+                "播放地址不合法，已拒绝探测"
+            )
+        }
+        val client = buildChannelHttpClient(channel.streamUrl, channel.httpHeaders)
+        val userAgent = channel.httpHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.takeIf { it.isNotBlank() && PlaybackUrlSafety.isSafeHeaderValue(it) }
+            ?: DEFAULT_USER_AGENT
+        fun buildRequest(method: String): okhttp3.Request {
+            val builder = okhttp3.Request.Builder()
+                .url(channel.streamUrl)
+                .header("User-Agent", userAgent)
+            for ((name, value) in channel.httpHeaders) {
+                if (name.equals("User-Agent", ignoreCase = true)) continue
+                if (name.lowercase() in SENSITIVE_HEADERS) continue
+                if (PlaybackUrlSafety.isSafeHeaderName(name) &&
+                    PlaybackUrlSafety.isSafeHeaderValue(value)
+                ) {
+                    builder.header(name, value)
+                }
+            }
+            if (method == "HEAD") {
+                builder.head()
+            } else {
+                builder.get().header("Range", "bytes=0-0")
+            }
+            return builder.build()
+        }
+        return try {
+            var status: Int
+            client.newCall(buildRequest("HEAD")).execute().use { response ->
+                status = response.code
+            }
+            if (status == 405 || status == 501) {
+                client.newCall(buildRequest("GET")).execute().use { response ->
+                    status = response.code
+                }
+            }
+            when {
+                status in 200..399 -> StreamProbeResult(
+                    true, status, PlaybackErrorKind.UNKNOWN, "线路可达"
+                )
+                status == 403 || status == 428 -> StreamProbeResult(
+                    false, status, PlaybackErrorKind.REQUEST_REJECTED,
+                    "源站拒绝了探测请求"
+                )
+                else -> StreamProbeResult(
+                    false, status, PlaybackErrorKind.HTTP_ERROR,
+                    DiagnosticsEngine.classifyHttpFailure(status).second
+                )
+            }
+        } catch (e: Exception) {
+            StreamProbeResult(
+                false, null, PlaybackErrorKind.NETWORK_ERROR,
+                DiagnosticsEngine.classifyHttpFailure(
+                    null, e.javaClass.simpleName + " " + (e.message ?: "")
+                ).second
+            )
+        }
     }
 
     /**
@@ -454,9 +858,11 @@ class Media3PlayerAdapter(
         exoPlayer?.stop()
         exoPlayer?.release()
         exoPlayer = null
+        resetFrameRateMatch()
     }
 
-    fun applyPlaybackPreferences(playbackSpeed: Float, maxResolution: String, autoSkipIntroOutro: Boolean, hdrPassthrough: Boolean = true) {
+    fun applyPlaybackPreferences(playbackSpeed: Float, maxResolution: String, autoSkipIntroOutro: Boolean, hdrPassthrough: Boolean = true, bufferMode: String = preferredBufferMode) {
+        setBufferMode(bufferMode)
         preferredPlaybackSpeed = playbackSpeed.coerceIn(0.5f, 2.5f)
         preferredMaxResolution = maxResolution.ifBlank { "自动" }
         autoSkipIntroOutroEnabled = autoSkipIntroOutro

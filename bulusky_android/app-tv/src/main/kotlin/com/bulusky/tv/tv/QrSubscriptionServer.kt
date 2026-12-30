@@ -1,10 +1,13 @@
 package com.bulusky.tv.tv
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.Base64
 import com.bulusky.tv.core.PairResult
 import com.bulusky.tv.core.PairingManager
+import com.bulusky.tv.core.PlaybackUrlSafety
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -37,11 +40,52 @@ data class TrustedSyncDevice(
 )
 
 /**
+ * 扫码服务就绪状态：只有真正监听成功、本机回环健康检查通过、且拿到局域网
+ * 地址后 [ready] 才为 true，[qrContent] 才非空。主屏必须以此决定是否显示
+ * 二维码——服务未就绪时显示二维码，手机扫到的可能是占用端口的其他服务
+ * 或不可达地址，Safari 只会报「无法解析响应」。
+ * [errorText] 为安全文案，不含地址/令牌/配对码。
+ */
+data class QrServerStatus(
+    val ready: Boolean,
+    val qrContent: String,
+    val errorText: String?,
+    val pairingCode: String,
+    val pairingExpiresInSeconds: Long
+)
+
+/**
+ * 网页导入会话（电视先选中网页导入入口、再生成新二维码）：每次创建都轮换
+ * 新令牌与新配对码，旧二维码失效。[qrContent] 仅在服务就绪时非空。
+ */
+data class WebImportSessionInfo(
+    val qrContent: String,
+    val pairingCode: String,
+    val expiresAtMs: Long,
+    val ready: Boolean,
+    val errorText: String?
+)
+
+/**
+ * 跨屏输入会话（内置键盘手机输入）：与订阅导入、挂载扫码是不同会话类型，
+ * 独立路径（/input）与独立一次性令牌，互不影响。[qrContent] 仅在服务
+ * 监听+健康检查通过后非空；未就绪时为空且 [ready] 为 false，禁止先显示二维码。
+ */
+data class CrossScreenSessionInfo(
+    val qrContent: String,
+    val expiresAtMs: Long,
+    val ready: Boolean,
+    val errorText: String?,
+    val fieldLabel: String,
+    val isPassword: Boolean
+)
+
+/**
  * 局域网扫码服务：订阅推送（GET / 表单、POST /submit、POST /api/pair、POST /api/push）
  * 与手机全量同步 POST /sync（协议 v2，见下）。
  *
  * 二维码 URL（[currentUrl]，服务启动后取）：
- *   http://<电视局域网IP>:<port>/?token=<同步令牌>&pairing=<配对码>&pairingCode=<配对码>
+ *   http://<电视局域网IP>:<port>/?token=xxxxxx&pairing=xxxxxx&pairingCode=xxxxxx
  * token/pairing 只经二维码光学通道交给手机 Bulusky 扫码解析；本服务不再接受
  * URL 查询参数里的 token/pairing（GET /、/api/push、/submit、/sync 均忽略 query 凭据），
  * 同步请求中 token/pairing 永不以明文出现。残留风险（诚实说明）：若用户用通用相机
@@ -117,6 +161,38 @@ class QrSubscriptionServer(
     private var clientExecutor: ExecutorService? = null
     private val running = AtomicBoolean(false)
     private var everStarted = false
+    // 健康检查（本机回环请求 /health）通过才算就绪；启动失败原因安全文案。
+    @Volatile
+    private var healthCheckPassed = false
+    @Volatile
+    private var lastStartErrorText: String? = null
+
+    /** 就绪状态变化回调（启动成功/失败、停止时触发，调用线程不保证）。 */
+    @Volatile
+    var onReadyStateChanged: ((QrServerStatus) -> Unit)? = null
+
+    // 网页导入会话过期时间（与同步令牌轮换绑定，创建时刷新）。
+    @Volatile
+    private var webImportExpiresAtMs: Long = 0L
+
+    // 取消网页导入后抑制凭据展示：cancel 已轮换新凭据使旧二维码失效，但新
+    // 凭据不得经 status()/activePairingCode()/readyUrl()/currentUrl() 再写回
+    // UI 状态被展示；下一次 beginWebImportSession 或服务重新启动才解除。
+    @Volatile
+    private var credentialsDisplaySuppressed: Boolean = false
+
+    // 跨屏输入会话：独立一次性令牌命名空间，与订阅/挂载会话隔离。
+    private class CrossScreenSession(
+        val token: String,
+        val fieldLabel: String,
+        val isPassword: Boolean,
+        val expiresAtMs: Long,
+        val onText: (String) -> Unit
+    )
+
+    private val crossScreenLock = Any()
+    @Volatile
+    private var crossScreenSession: CrossScreenSession? = null
 
     private val secureRandom = SecureRandom()
 
@@ -126,7 +202,7 @@ class QrSubscriptionServer(
     @Volatile
     private var syncTokenExpiresAt: Long = System.currentTimeMillis() + SYNC_TOKEN_TTL_MS
     @Volatile
-    private var syncPairingCode: String = pairingManager.getActiveCode().first
+    private var syncPairingCode: String = pairingManager.rotateCode(SYNC_TOKEN_TTL_MS).first
     // 同步串行锁：确认弹窗与 apply 一次只处理一台设备，避免并发确认互相覆盖。
     private val syncLock = Any()
     // v2 防重放：已接受请求的 salt+payloadEnc 摘要 -> 过期时间（仅内存）。
@@ -155,7 +231,52 @@ class QrSubscriptionServer(
         if (trustedDevicesFile != null) loadTrustedDevices()
     }
 
-    fun activePairingCode(): Pair<String, Long> = pairingManager.getActiveCode()
+    /**
+     * 屏幕配对码：与二维码内 pairing 快照全程一致。网页导入会话有效期内
+     * 返回会话 syncPairingCode 及会话剩余秒数；无会话时返回同一快照及
+     * 同步令牌剩余秒数。绝不直接调 PairingManager.getActiveCode()——其
+     * 5 分钟到期会自行轮换出与二维码不一致的新码。配对码实际有效期已在
+     * 轮换时与同步令牌 TTL 对齐（见 rotateSyncCredentials），故屏幕码
+     * 在整个会话内可被 verifyAndPair 校验通过。取消后返回空码。
+     */
+    fun activePairingCode(): Pair<String, Long> {
+        if (credentialsDisplaySuppressed) return "" to 0L
+        val now = System.currentTimeMillis()
+        val expiresAt = if (webImportExpiresAtMs > 0L) webImportExpiresAtMs
+            else syncTokenExpiresAt
+        return syncPairingCode to ((expiresAt - now) / 1000L).coerceAtLeast(0L)
+    }
+
+    /** 网页导入会话是否已设置且已过期（未设置/已取消不算过期）。 */
+    private fun isWebImportExpired(now: Long = System.currentTimeMillis()): Boolean =
+        webImportExpiresAtMs in 1..now
+
+    /**
+     * 会话过期处理：轮换凭据（旧二维码/旧配对码失效）并把新会话有效期
+     * 顺延到新同步令牌过期，屏幕刷新后展示新二维码与新配对码（两者一致）。
+     * 返回是否确已过期并轮换。取消抑制状态下不顺延（不复活可展示凭据）。
+     */
+    @Synchronized
+    private fun expireWebImportSessionIfNeeded(): Boolean {
+        if (!isWebImportExpired()) return false
+        rotateSyncCredentials()
+        webImportExpiresAtMs = if (credentialsDisplaySuppressed) 0L else syncTokenExpiresAt
+        return true
+    }
+
+    /**
+     * 配对校验统一入口：成功时 PairingManager 会轮换新码，必须同步更新
+     * syncPairingCode 并把新码有效期延到会话/令牌过期，否则屏幕新码与
+     * 二维码内 pairing 再次不一致。
+     */
+    private fun verifyAndPairSync(code: String): PairResult {
+        val result = pairingManager.verifyAndPair(code)
+        if (result is PairResult.Success) {
+            val until = maxOf(syncTokenExpiresAt, webImportExpiresAtMs)
+            syncPairingCode = pairingManager.extendCurrentCodeUntil(until).first
+        }
+        return result
+    }
 
     /**
      * 接入应用 Context 以持久化可信设备（SharedPreferences，只存 token 哈希）。
@@ -193,12 +314,31 @@ class QrSubscriptionServer(
         removed
     }
 
+    /**
+     * 启动服务：绑定端口成功后做本机回环健康检查（GET /health），通过且
+     * 拿到局域网地址才报告就绪并返回二维码 URL；任一步失败返回 null，
+     * 原因见 [lastStartError]/[status]，主屏此时不得显示二维码。
+     * 本函数含网络自检，调用方应在后台线程调用。
+     */
     @Synchronized
     fun start(): String? {
-        if (running.get() && serverSocket?.isClosed == false) {
-            return currentUrl()
+        if (running.get() && serverSocket?.isClosed == false && healthCheckPassed) {
+            return readyUrl()
         }
-        return runCatching {
+        if (running.get() && serverSocket?.isClosed == false && !healthCheckPassed) {
+            // 已绑定但健康检查未过：重试自检，不重复绑定。
+            if (runLoopbackHealthCheck()) {
+                healthCheckPassed = true
+                lastStartErrorText = null
+                credentialsDisplaySuppressed = false
+                notifyReadyStateChanged()
+                return readyUrl()
+            }
+            lastStartErrorText = "扫码服务自检未通过，请重启应用后重试"
+            notifyReadyStateChanged()
+            return null
+        }
+        return try {
             // 首次启动沿用构造时的 token/pairing，使启动前取到的 currentUrl() 仍有效；
             // 重启则轮换，旧二维码随之失效（可信设备自动同步不受影响，见类注释）。
             if (everStarted) rotateSyncCredentials()
@@ -217,7 +357,9 @@ class QrSubscriptionServer(
                 while (running.get() && !socket.isClosed) {
                     try {
                         val client = socket.accept()
-                        client.soTimeout = 10_000
+                        // 读超时 30 秒：慢速手机提交大表单不被误杀；电视确认
+                        // 等待期间不读 socket，不受此超时影响。
+                        client.soTimeout = 30_000
                         val activeExec = clientExecutor
                         if (activeExec != null && !activeExec.isShutdown) {
                             activeExec.execute { handleClient(client) }
@@ -229,17 +371,204 @@ class QrSubscriptionServer(
                     }
                 }
             }
-            currentUrl()
-        }.getOrNull()
+            if (!runLoopbackHealthCheck()) {
+                healthCheckPassed = false
+                lastStartErrorText = "扫码服务自检未通过，请重启应用后重试"
+                notifyReadyStateChanged()
+                return null
+            }
+            healthCheckPassed = true
+            lastStartErrorText = null
+            credentialsDisplaySuppressed = false
+            notifyReadyStateChanged()
+            readyUrl()
+        } catch (e: java.net.BindException) {
+            // 端口被占用时绝不能继续展示二维码：手机会连到占用端口的其他服务。
+            healthCheckPassed = false
+            lastStartErrorText = "扫码服务端口被占用，请关闭占用该端口的应用后重试"
+            Log.w("BuluskyQr", "qr server bind failed: port in use")
+            notifyReadyStateChanged()
+            null
+        } catch (e: Exception) {
+            healthCheckPassed = false
+            lastStartErrorText = "扫码服务启动失败，请检查电视网络后重试"
+            Log.w("BuluskyQr", "qr server start failed: " + e.javaClass.simpleName)
+            notifyReadyStateChanged()
+            null
+        }
     }
 
     @Synchronized
     fun stop() {
         running.set(false)
+        healthCheckPassed = false
+        cancelCrossScreenSession()
+        webImportExpiresAtMs = 0L
         runCatching { serverSocket?.close() }
         serverSocket = null
         runCatching { clientExecutor?.shutdownNow() }
         clientExecutor = null
+        notifyReadyStateChanged()
+    }
+
+    /** 本机回环健康检查：连接 127.0.0.1 本端口请求 /health 并校验响应。 */
+    private fun runLoopbackHealthCheck(): Boolean {
+        repeat(3) { attempt ->
+            val ok = runCatching {
+                Socket().use { probe ->
+                    probe.connect(InetSocketAddress("127.0.0.1", port), 800)
+                    probe.soTimeout = 800
+                    val out = probe.getOutputStream()
+                    out.write(
+                        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                            .toByteArray(Charsets.UTF_8)
+                    )
+                    out.flush()
+                    val response = probe.getInputStream().readBytes()
+                        .toString(Charsets.UTF_8)
+                    response.startsWith("HTTP/1.1 200") &&
+                        response.contains("\"service\":\"BuluskyTV-LAN-Push\"")
+                }
+            }.getOrDefault(false)
+            if (ok) return true
+            if (attempt < 2) runCatching { Thread.sleep(120L) }
+        }
+        return false
+    }
+
+    /**
+     * 服务是否真正就绪：已监听 + 健康检查通过 + 有局域网地址。
+     * 主屏显示二维码前必须先判此状态（或用 [status]/[readyUrl]）。
+     */
+    fun isReady(): Boolean =
+        running.get() && serverSocket?.isClosed == false && healthCheckPassed &&
+            getLocalIpAddress() != null
+
+    /** 最近一次启动失败的安全文案（不含地址/令牌）；成功后为 null。 */
+    fun lastStartError(): String? = lastStartErrorText
+
+    /** 就绪时才返回二维码 URL，未就绪返回 null（禁止先显示二维码）。 */
+    fun readyUrl(): String? = if (isReady() && !credentialsDisplaySuppressed) currentUrl() else null
+
+    /** 当前就绪状态快照，供主屏决定显示二维码还是错误提示。 */
+    fun status(): QrServerStatus {
+        val ready = isReady()
+        // 先取二维码（令牌过期时 currentUrl 会轮换出新 token+新配对码），
+        // 再取配对码快照，保证两者同属一代凭据、全程一致。
+        // 取消后抑制展示：不把轮换出的新有效码写回 UI 状态。
+        val qr = if (ready && !credentialsDisplaySuppressed) currentUrl() else ""
+        val (code, remainingSec) = if (credentialsDisplaySuppressed) "" to 0L
+            else activePairingCode()
+        val error = when {
+            ready -> null
+            lastStartErrorText != null -> lastStartErrorText
+            running.get() && healthCheckPassed && getLocalIpAddress() == null ->
+                "未获取到电视局域网地址，请检查电视网络连接"
+            running.get() -> "扫码服务正在启动，请稍候"
+            else -> "扫码服务未启动"
+        }
+        return QrServerStatus(
+            ready = ready,
+            qrContent = qr,
+            errorText = error,
+            pairingCode = code,
+            pairingExpiresInSeconds = remainingSec
+        )
+    }
+
+    private fun notifyReadyStateChanged() {
+        val callback = onReadyStateChanged ?: return
+        runCatching { callback(status()) }
+    }
+
+    /**
+     * 网页导入入口被选中后调用：轮换新令牌+新配对码生成新二维码会话，
+     * 旧二维码随即失效。服务未运行时尝试启动（自检通过才给二维码）。
+     * 含网络自检，调用方应在后台线程调用。
+     */
+    @Synchronized
+    fun beginWebImportSession(): WebImportSessionInfo {
+        if (!isReady()) start()
+        if (!isReady()) {
+            return WebImportSessionInfo(
+                qrContent = "",
+                pairingCode = "",
+                expiresAtMs = 0L,
+                ready = false,
+                errorText = status().errorText ?: "扫码服务未就绪"
+            )
+        }
+        credentialsDisplaySuppressed = false
+        rotateSyncCredentials()
+        webImportExpiresAtMs = syncTokenExpiresAt
+        val code = syncPairingCode
+        return WebImportSessionInfo(
+            qrContent = currentUrl(),
+            pairingCode = code,
+            expiresAtMs = webImportExpiresAtMs,
+            ready = true,
+            errorText = null
+        )
+    }
+
+    /** 取消网页导入会话：轮换凭据使已展示二维码失效（不影响可信设备同步）。 */
+    @Synchronized
+    fun cancelWebImportSession() {
+        webImportExpiresAtMs = 0L
+        rotateSyncCredentials()
+        // 轮换出的新凭据只用于使旧二维码失效，禁止再经状态接口展示；
+        // 主屏 applyQrStatus 收到空 qrContent/空配对码，不会复活新码。
+        credentialsDisplaySuppressed = true
+    }
+
+    /**
+     * 创建跨屏输入会话：一次性令牌、5 分钟过期，手机扫码打开电视托管
+     * 输入页提交文本，成功后在主线程回调 [onText] 且会话立即失效。
+     * 与订阅导入/挂载扫码会话完全隔离（独立路径与令牌），创建/取消/过期
+     * 互不影响。服务未就绪时尝试启动；仍未就绪则 ready=false 且
+     * qrContent 为空，禁止显示二维码。含网络自检，建议后台线程调用。
+     * 重复创建会替换上一跨屏会话（旧令牌失效）。
+     */
+    fun createCrossScreenSession(
+        fieldLabel: String,
+        isPassword: Boolean,
+        onText: (String) -> Unit
+    ): CrossScreenSessionInfo {
+        val label = fieldLabel.trim().take(64).ifEmpty { "输入" }
+        if (!isReady()) start()
+        if (!isReady()) {
+            return CrossScreenSessionInfo(
+                qrContent = "",
+                expiresAtMs = 0L,
+                ready = false,
+                errorText = status().errorText ?: "扫码服务未就绪",
+                fieldLabel = label,
+                isPassword = isPassword
+            )
+        }
+        val ip = getLocalIpAddress()
+            ?: return CrossScreenSessionInfo(
+                "", 0L, false, "未获取到电视局域网地址，请检查电视网络连接",
+                label, isPassword
+            )
+        val token = generateHexToken()
+        val expiresAt = System.currentTimeMillis() + CROSS_SCREEN_TTL_MS
+        synchronized(crossScreenLock) {
+            crossScreenSession = CrossScreenSession(token, label, isPassword, expiresAt, onText)
+        }
+        return CrossScreenSessionInfo(
+            qrContent = "http://$ip:$port/input?t=" + URLEncoder.encode(token, "UTF-8"),
+            expiresAtMs = expiresAt,
+            ready = true,
+            errorText = null,
+            fieldLabel = label,
+            isPassword = isPassword
+        )
+    }
+
+    /** 取消跨屏输入会话（令牌立即失效）；不影响订阅/挂载会话。 */
+    fun cancelCrossScreenSession() {
+        synchronized(crossScreenLock) { crossScreenSession = null }
     }
 
     /**
@@ -249,7 +578,14 @@ class QrSubscriptionServer(
      * 注意：此 URL 只进二维码图案，禁止以明文文字显示在电视屏幕上。
      */
     fun currentUrl(): String {
-        if (System.currentTimeMillis() >= syncTokenExpiresAt) rotateSyncCredentials()
+        if (credentialsDisplaySuppressed) return ""
+        if (System.currentTimeMillis() >= syncTokenExpiresAt) {
+            rotateSyncCredentials()
+            // 网页导入会话随令牌一并顺延，避免会话过期时间停留在过去。
+            if (webImportExpiresAtMs > 0L) webImportExpiresAtMs = syncTokenExpiresAt
+        }
+        // 无局域网地址时回退回环仅为兼容旧调用方；是否显示二维码必须看
+        // isReady()/status()，未就绪时禁止展示（127.0.0.1 手机不可达）。
         val ip = getLocalIpAddress() ?: "127.0.0.1"
         val token = URLEncoder.encode(syncToken, "UTF-8")
         val pairing = URLEncoder.encode(syncPairingCode, "UTF-8")
@@ -262,7 +598,9 @@ class QrSubscriptionServer(
     private fun rotateSyncCredentials() {
         syncToken = generateHexToken()
         syncTokenExpiresAt = System.currentTimeMillis() + SYNC_TOKEN_TTL_MS
-        syncPairingCode = pairingManager.getActiveCode().first
+        // 配对码同步轮换：二维码快照码与电视屏幕显示码一致且有效期重新计时，
+        // 避免快照码与屏幕码错位导致手机端认证失败。
+        syncPairingCode = pairingManager.rotateCode(SYNC_TOKEN_TTL_MS).first
     }
 
     private fun generateHexToken(): String {
@@ -270,30 +608,109 @@ class QrSubscriptionServer(
         return bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
     }
 
+    /** 单连接状态：记录是否已发出完整响应，异常时据此决定是否补错误页。 */
+    private class ClientConn(val socket: Socket) {
+        var input: BufferedInputStream? = null
+        var responseSent: Boolean = false
+        var path: String = ""
+    }
+
+    /**
+     * 连接处理外层：任何 handler 异常都返回正常 HTTP 错误页（完整响应头+
+     * body），禁止裸关连接——裸关正是 Safari 报「无法解析响应」的典型原因。
+     * 响应后做 lingering close（先 shutdownOutput 再短暂排空输入），避免
+     * 接收缓冲有未读数据时内核发 RST 把已发出的响应截断。
+     */
     private fun handleClient(client: Socket) {
-        client.use { socket ->
+        val conn = ClientConn(client)
+        try {
+            handleClientInternal(conn)
+        } catch (e: Exception) {
+            // 只记异常类型，禁止记录 URL/令牌/配对码/提交内容。
+            Log.w("BuluskyQr", "qr handler error: " + e.javaClass.simpleName)
+            if (!conn.responseSent) {
+                runCatching { sendHandlerErrorPage(conn) }
+            }
+        } finally {
+            lingeringClose(conn)
+        }
+    }
+
+    private fun sendHandlerErrorPage(conn: ClientConn) {
+        if (conn.path.startsWith("/api/") || conn.path == "/sync") {
+            sendJsonError(conn, 500, "Internal Server Error", "server_error",
+                "电视端处理请求失败，请稍后重试")
+        } else {
+            val html = errorHtml("处理失败", "电视端处理请求失败，请返回后重试。")
+            sendRawResponse(conn, 500, "Internal Server Error",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private fun lingeringClose(conn: ClientConn) {
+        runCatching { conn.socket.shutdownOutput() }
+        runCatching {
+            conn.socket.soTimeout = 250
+            val input = conn.input ?: BufferedInputStream(conn.socket.getInputStream())
+            val buffer = ByteArray(4096)
+            var drained = 0
+            while (drained < 64 * 1024) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                drained += read
+            }
+        }
+        runCatching { conn.socket.close() }
+    }
+
+    private fun handleClientInternal(conn: ClientConn) {
+        val socket = conn.socket
+        run {
             val input = BufferedInputStream(socket.getInputStream())
+            conn.input = input
             val requestLine = readAsciiLine(input) ?: return
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0)?.uppercase().orEmpty()
             val rawPath = parts.getOrNull(1).orEmpty().ifEmpty { "/" }
-            val path = rawPath.substringBefore("?")
+            val path = rawPath.substringBefore("?").ifEmpty { "/" }
+            conn.path = path
+            if (parts.size < 2 || method.isEmpty() ||
+                !parts.getOrNull(2).orEmpty().startsWith("HTTP/")
+            ) {
+                sendJsonError(conn, 400, "Bad Request", "bad_request", "请求格式不正确")
+                return
+            }
 
             var contentLength = 0
             var chunked = false
             var expectContinue = false
             var authorizationHeader: String? = null
             var tokenHeader: String? = null
+            var headerCount = 0
+            var invalidContentLength = false
             while (true) {
                 val header = readAsciiLine(input) ?: break
                 if (header.isEmpty()) break
+                if (++headerCount > 100) {
+                    sendJsonError(conn, 431, "Request Header Fields Too Large",
+                        "headers_too_large", "请求头过大")
+                    return
+                }
                 val idx = header.indexOf(':')
                 if (idx <= 0) continue
                 val name = header.substring(0, idx).trim().lowercase()
                 val value = header.substring(idx + 1).trim()
                 when (name) {
-                    "content-length" ->
-                        contentLength = value.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    "content-length" -> {
+                        val parsed = value.toIntOrNull()
+                        if (parsed == null || parsed < 0) {
+                            invalidContentLength = true
+                        } else if (contentLength != 0 && contentLength != parsed) {
+                            invalidContentLength = true
+                        } else {
+                            contentLength = parsed
+                        }
+                    }
                     "transfer-encoding" ->
                         if (value.contains("chunked", ignoreCase = true)) chunked = true
                     "expect" ->
@@ -303,22 +720,51 @@ class QrSubscriptionServer(
                 }
             }
 
+            if (invalidContentLength) {
+                sendJsonError(conn, 400, "Bad Request", "bad_request", "请求长度不正确")
+                return
+            }
+
             if (method == "HEAD") {
-                val sampleBody = indexHtml(null).toByteArray(Charsets.UTF_8)
-                sendRawResponse(
-                    socket = socket,
-                    statusCode = 200,
-                    statusText = "OK",
-                    contentType = "text/html; charset=utf-8",
-                    body = ByteArray(0),
-                    declaredLength = sampleBody.size
-                )
+                // HEAD 只对真实 GET 路径回 200（头与 GET 一致、无 body）；
+                // 已知但不支持 HEAD 的路径回 405，未知路径回 404，
+                // 不再任意路径都冒充表单页 200。
+                when (path) {
+                    "/", "/index.html" -> sendRawResponse(
+                        conn, 200, "OK", "text/html; charset=utf-8",
+                        ByteArray(0),
+                        declaredLength = indexHtml(null).toByteArray(Charsets.UTF_8).size
+                    )
+                    "/health" -> sendRawResponse(
+                        conn, 200, "OK", "application/json; charset=utf-8",
+                        ByteArray(0),
+                        declaredLength = ("{\"ok\":true,\"service\":\"BuluskyTV-LAN-Push\"," +
+                            "\"port\":$port,\"authRequired\":true,\"sync\":true," +
+                            "\"syncPath\":\"/sync\",\"syncVersion\":2}")
+                            .toByteArray(Charsets.UTF_8).size
+                    )
+                    "/submit", "/sync", "/api/pair", "/api/push",
+                    "/input", "/input/submit" -> sendRawResponse(
+                        conn, 405, "Method Not Allowed",
+                        "text/html; charset=utf-8", ByteArray(0),
+                        declaredLength = errorHtml(
+                            "请求方式不正确", "该页面不支持当前请求方式，请返回重试。"
+                        ).toByteArray(Charsets.UTF_8).size
+                    )
+                    else -> sendRawResponse(
+                        conn, 404, "Not Found",
+                        "text/html; charset=utf-8", ByteArray(0),
+                        declaredLength = errorHtml(
+                            "页面不存在", "该页面不存在，请重新扫描电视二维码。"
+                        ).toByteArray(Charsets.UTF_8).size
+                    )
+                }
                 return
             }
 
             if (method == "GET" && path == "/health") {
                 val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":$port,"authRequired":true,"sync":true,"syncPath":"/sync","syncVersion":2}""".toByteArray(Charsets.UTF_8)
-                sendRawResponse(socket, 200, "OK", "application/json; charset=utf-8", okBytes)
+                sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8", okBytes)
                 return
             }
 
@@ -327,7 +773,7 @@ class QrSubscriptionServer(
             var body = ""
             if (method == "POST") {
                 if (!chunked && contentLength > MAX_BODY_BYTES) {
-                    sendJsonError(socket, 413, "Payload Too Large", "too_large", "同步数据过大，请减少历史记录后重试")
+                    sendJsonError(conn, 413, "Payload Too Large", "too_large", "同步数据过大，请减少历史记录后重试")
                     return
                 }
                 if (expectContinue) {
@@ -339,65 +785,82 @@ class QrSubscriptionServer(
                 }
                 val bodyBytes = readBodyBytes(input, contentLength, chunked)
                 if (bodyBytes == null) {
-                    sendJsonError(socket, 400, "Bad Request", "bad_request", "请求内容不完整或过大，请重试")
+                    sendJsonError(conn, 400, "Bad Request", "bad_request", "请求内容不完整或过大，请重试")
                     return
                 }
                 body = String(bodyBytes, Charsets.UTF_8)
             }
 
             if (method == "POST" && path == "/sync") {
-                handleSync(socket, body)
+                handleSync(conn, body)
                 return
             }
 
             if (method == "POST" && path == "/api/pair") {
+                if (expireWebImportSessionIfNeeded()) {
+                    sendJsonError(conn, 410, "Gone", "session_expired",
+                        "二维码已过期，请重新扫描电视上的新二维码")
+                    return
+                }
                 val code = extractCode(body)
-                when (val res = pairingManager.verifyAndPair(code)) {
+                when (val res = verifyAndPairSync(code)) {
                     is PairResult.Success -> {
                         val json = """{"ok":true,"token":"${res.token}"}""".toByteArray(Charsets.UTF_8)
-                        sendRawResponse(socket, 200, "OK", "application/json; charset=utf-8", json)
+                        sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8", json)
                     }
                     is PairResult.InvalidCode -> {
                         val json = """{"ok":false,"error":"invalid_code","remainingAttempts":${res.remainingAttempts}}""".toByteArray(Charsets.UTF_8)
-                        sendRawResponse(socket, 401, "Unauthorized", "application/json; charset=utf-8", json)
+                        sendRawResponse(conn, 401, "Unauthorized", "application/json; charset=utf-8", json)
                     }
                     is PairResult.Locked -> {
                         val json = """{"ok":false,"error":"locked","retryAfterSeconds":${res.retryAfterSeconds}}""".toByteArray(Charsets.UTF_8)
-                        sendRawResponse(socket, 429, "Too Many Requests", "application/json; charset=utf-8", json)
+                        sendRawResponse(conn, 429, "Too Many Requests", "application/json; charset=utf-8", json)
                     }
                 }
                 return
             }
 
             if (method == "POST" && path == "/api/push") {
+                if (expireWebImportSessionIfNeeded()) {
+                    sendJsonError(conn, 410, "Gone", "session_expired",
+                        "二维码已过期，请重新扫描电视上的新二维码")
+                    return
+                }
                 // token 只认请求头，URL query 中的 token 一律忽略（防日志/嗅探扩散）。
                 val token = extractToken(authorizationHeader, tokenHeader, null)
                 if (!isTokenAuthorized(token)) {
                     val json = """{"ok":false,"error":"unauthorized"}""".toByteArray(Charsets.UTF_8)
-                    sendRawResponse(socket, 401, "Unauthorized", "application/json; charset=utf-8", json)
+                    sendRawResponse(conn, 401, "Unauthorized", "application/json; charset=utf-8", json)
                     return
                 }
                 val params = parseFormUrlEncoded(body)
                 val name = params["name"].orEmpty().trim().ifEmpty { "扫码订阅" }
                 val url = params["url"].orEmpty().trim()
                 val replaceAll = params["replace"] == "1" || params["replace"].equals("true", ignoreCase = true)
-                if (url.isEmpty()) {
-                    val json = """{"ok":false,"error":"empty_url"}""".toByteArray(Charsets.UTF_8)
-                    sendRawResponse(socket, 400, "Bad Request", "application/json; charset=utf-8", json)
+                if (url.isEmpty() || !PlaybackUrlSafety.isHttpUrl(url)) {
+                    val json = """{"ok":false,"error":"invalid_url"}""".toByteArray(Charsets.UTF_8)
+                    sendRawResponse(conn, 400, "Bad Request", "application/json; charset=utf-8", json)
                     return
                 }
                 // 与全量同步同一电视确认门槛：嗅探到的 token 不能静默推送/替换订阅。
-                if (!confirmPushFromTv(name, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
+                if (!confirmPushFromTv(name, url, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
                     val json = """{"ok":false,"error":"tv_rejected"}""".toByteArray(Charsets.UTF_8)
-                    sendRawResponse(socket, 403, "Forbidden", "application/json; charset=utf-8", json)
+                    sendRawResponse(conn, 403, "Forbidden", "application/json; charset=utf-8", json)
                     return
                 }
                 val json = """{"ok":true}""".toByteArray(Charsets.UTF_8)
-                sendRawResponse(socket, 200, "OK", "application/json; charset=utf-8", json)
+                sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8", json)
                 return
             }
 
             if (method == "POST" && path == "/submit") {
+                if (expireWebImportSessionIfNeeded()) {
+                    val html = errorHtml("二维码已过期",
+                        "本次扫码会话已过期，未推送任何订阅。请重新扫描电视上的新二维码。")
+                    sendRawResponse(conn, 410, "Gone",
+                        "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                    return
+                }
                 val params = parseFormUrlEncoded(body)
                 val formToken = params["token"].orEmpty().trim()
                 val presentedToken = formToken.ifBlank {
@@ -408,19 +871,19 @@ class QrSubscriptionServer(
                     val code = params["code"].orEmpty().trim()
                     if (code.isEmpty()) {
                         val html = indexHtml("未配对：请输入电视端显示的 6 位配对码", isError = true)
-                        sendRawResponse(socket, 401, "Unauthorized", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                        sendRawResponse(conn, 401, "Unauthorized", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                         return
                     }
-                    when (val res = pairingManager.verifyAndPair(code)) {
+                    when (val res = verifyAndPairSync(code)) {
                         is PairResult.Success -> Unit // 配对成功；token 不回填进页面，避免明文扩散
                         is PairResult.InvalidCode -> {
                             val html = indexHtml("配对码错误，还剩 ${res.remainingAttempts} 次机会", isError = true)
-                            sendRawResponse(socket, 401, "Unauthorized", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                            sendRawResponse(conn, 401, "Unauthorized", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                             return
                         }
                         is PairResult.Locked -> {
                             val html = indexHtml("尝试次数过多，已锁定 ${res.retryAfterSeconds} 秒", isError = true)
-                            sendRawResponse(socket, 429, "Too Many Requests", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                            sendRawResponse(conn, 429, "Too Many Requests", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                             return
                         }
                     }
@@ -429,50 +892,161 @@ class QrSubscriptionServer(
                 val name = params["name"].orEmpty().trim().ifEmpty { "扫码订阅" }
                 val url = params["url"].orEmpty().trim()
                 val replaceAll = params["replace"] == "1" || params["replace"].equals("true", ignoreCase = true)
-                if (url.isEmpty()) {
-                    val html = indexHtml("请输入有效的 M3U / M3U8 / 订阅链接", isError = true)
-                    sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                if (url.isEmpty() || !PlaybackUrlSafety.isHttpUrl(url)) {
+                    val html = indexHtml("请输入有效的 M3U / M3U8 / 订阅链接（仅支持 http/https）", isError = true)
+                    sendRawResponse(conn, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                     return
                 }
                 // 与全量同步同一电视确认门槛（初始焦点拒绝、超时拒绝）后才应用。
-                if (!confirmPushFromTv(name, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
+                if (!confirmPushFromTv(name, url, replaceAll) { onSubscriptionReceived(name, url, replaceAll) }) {
                     val html = indexHtml("电视端已拒绝或确认超时，未推送任何订阅", isError = true)
-                    sendRawResponse(socket, 403, "Forbidden", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                    sendRawResponse(conn, 403, "Forbidden", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                     return
                 }
                 val actionLabel = if (replaceAll) "已替换并推送" else "推送成功"
                 val html = indexHtml("$actionLabel：$name，电视端正在刷新频道列表")
-                sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                sendRawResponse(conn, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                return
+            }
+
+            // 跨屏输入页（独立会话类型）：GET /input?t=<一次性令牌>。
+            if (method == "GET" && path == "/input") {
+                handleCrossScreenPage(conn, rawPath)
+                return
+            }
+            if (method == "POST" && path == "/input/submit") {
+                handleCrossScreenSubmit(conn, body)
                 return
             }
 
             // 浏览器打开根路径：不认 URL query token（二维码 token 只供 Bulusky 扫码解析，
             // 永不作为请求凭据），一律手输电视屏幕 6 位配对码。
-            val html = indexHtml(null)
-            sendRawResponse(socket, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            // 根路径带 query（通用相机打开二维码）同样返回完整表单页。
+            if (method == "GET" && (path == "/" || path == "/index.html")) {
+                val html = indexHtml(null)
+                sendRawResponse(conn, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                return
+            }
+
+            // 未知路径/方法返回正常错误页，不再把表单页冒充任意路径的响应。
+            if (path in listOf("/", "/index.html", "/submit", "/sync",
+                    "/api/pair", "/api/push", "/input", "/input/submit", "/health")
+            ) {
+                val html = errorHtml("请求方式不正确", "该页面不支持当前请求方式，请返回重试。")
+                sendRawResponse(conn, 405, "Method Not Allowed",
+                    "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            } else if (path.startsWith("/api/") || path == "/sync") {
+                sendJsonError(conn, 404, "Not Found", "not_found", "请求路径不存在")
+            } else {
+                val html = errorHtml("页面不存在", "该页面不存在，请重新扫描电视二维码。")
+                sendRawResponse(conn, 404, "Not Found",
+                    "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            }
         }
+    }
+
+    /** 跨屏输入页：校验一次性令牌与过期，页面只显示字段标签，不回显电视现有内容。 */
+    private fun handleCrossScreenPage(conn: ClientConn, rawPath: String) {
+        val query = rawPath.substringAfter("?", "")
+        val token = parseFormUrlEncoded(query)["t"].orEmpty()
+        val session = synchronized(crossScreenLock) { crossScreenSession }
+        if (session == null || token.isEmpty() ||
+            !constantTimeEquals(token, session.token)
+        ) {
+            val html = errorHtml("链接已失效", "输入链接无效或已被使用，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 403, "Forbidden",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        if (System.currentTimeMillis() > session.expiresAtMs) {
+            cancelCrossScreenSession()
+            val html = errorHtml("链接已过期", "输入链接已过期，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 410, "Gone",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        val html = crossScreenHtml(session.fieldLabel, session.isPassword, token)
+        sendRawResponse(conn, 200, "OK",
+            "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    /**
+     * 跨屏输入提交：校验令牌与过期，成功后会话立即失效（一次性），
+     * 文本在主线程回调，文本内容不写日志。超长返回错误页且不消费会话，
+     * 用户可在有效期内改短重发。
+     */
+    private fun handleCrossScreenSubmit(conn: ClientConn, body: String) {
+        val params = parseFormUrlEncoded(body)
+        val token = params["token"].orEmpty()
+        val text = params["text"].orEmpty()
+        val session = synchronized(crossScreenLock) { crossScreenSession }
+        if (session == null || token.isEmpty() ||
+            !constantTimeEquals(token, session.token)
+        ) {
+            val html = errorHtml("链接已失效", "输入链接无效或已被使用，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 403, "Forbidden",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        if (System.currentTimeMillis() > session.expiresAtMs) {
+            cancelCrossScreenSession()
+            val html = errorHtml("链接已过期", "输入链接已过期，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 410, "Gone",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        if (text.length > CROSS_SCREEN_MAX_CHARS) {
+            val html = errorHtml(
+                "内容过长",
+                "输入内容超过 $CROSS_SCREEN_MAX_CHARS 个字符，请缩短后重新发送。"
+            )
+            sendRawResponse(conn, 413, "Payload Too Large",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        // 一次性消费：先失效会话再回调，重复提交/重放一律拒绝。
+        val consumed = synchronized(crossScreenLock) {
+            if (crossScreenSession === session) {
+                crossScreenSession = null
+                true
+            } else {
+                false
+            }
+        }
+        if (!consumed) {
+            val html = errorHtml("链接已失效", "输入链接已被使用，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 403, "Forbidden",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        Handler(Looper.getMainLooper()).post {
+            runCatching { session.onText(text) }
+        }
+        val html = errorHtml("已发送", "内容已发送到电视，可以关闭此页面。")
+        sendRawResponse(conn, 200, "OK",
+            "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
     }
 
     /**
      * POST /sync v2：token/pairing 永不上网，GCM 解密成功即认证（见类注释）。
      * 任一步失败都返回中文错误且不回调、不记录可信设备、不泄漏凭据细节。
      */
-    private fun handleSync(socket: Socket, body: String) {
+    private fun handleSync(conn: ClientConn, body: String) {
         val root = runCatching { JSONObject(body) }.getOrNull()
         if (root == null) {
-            sendJsonError(socket, 400, "Bad Request", "bad_json", "同步请求格式不正确，请在手机端重试")
+            sendJsonError(conn, 400, "Bad Request", "bad_json", "同步请求格式不正确，请在手机端重试")
             return
         }
         when (val version = root.optInt("v", 0)) {
             2 -> Unit
             1 -> {
                 // v1 明文令牌协议已停用，明示升级，绝不静默降级接受。
-                sendJsonError(socket, 400, "Bad Request", "upgrade_required",
+                sendJsonError(conn, 400, "Bad Request", "upgrade_required",
                     "手机端同步协议过旧（旧版明文令牌已停用），请升级手机端后重新扫码")
                 return
             }
             else -> {
-                sendJsonError(socket, 400, "Bad Request", "bad_version",
+                sendJsonError(conn, 400, "Bad Request", "bad_version",
                     "同步协议版本不支持（v$version），请升级两端后重试")
                 return
             }
@@ -483,15 +1057,18 @@ class QrSubscriptionServer(
         val saltB64 = root.optString("salt", "").trim()
         val payloadEnc = root.optString("payloadEnc", "").trim()
         if (deviceId.isEmpty() || deviceId.length > 128) {
-            sendJsonError(socket, 400, "Bad Request", "bad_device", "设备标识无效，请在手机端重试")
+            sendJsonError(conn, 400, "Bad Request", "bad_device", "设备标识无效，请在手机端重试")
             return
         }
         val salt = decodeBase64(saltB64)
         if (salt == null || salt.size != 16 || payloadEnc.isEmpty()) {
-            sendJsonError(socket, 400, "Bad Request", "empty_payload", "同步数据为空或不完整，请在手机端重试")
+            sendJsonError(conn, 400, "Bad Request", "empty_payload", "同步数据为空或不完整，请在手机端重试")
             return
         }
 
+        // 网页导入会话过期：可信设备自动同步不受影响（其凭据独立于二维码
+        // 会话）；非可信（二维码凭据）同步在解密判定后拒绝并轮换，见下。
+        val webImportExpiredAtEntry = isWebImportExpired()
         val trustedRecord = synchronized(trustedLock) {
             val rec = trustedDevices[deviceId]
             if (rec != null && rec.expiresAt in 1..System.currentTimeMillis()) {
@@ -524,20 +1101,26 @@ class QrSubscriptionServer(
         }
         val usedSecret = used
         if (plaintext == null || usedSecret == null) {
+            if (webImportExpiredAtEntry) {
+                expireWebImportSessionIfNeeded()
+                sendJsonError(conn, 410, "Gone", "session_expired",
+                    "二维码已过期，请重新扫描电视上的新二维码")
+                return
+            }
             // 含旧版可信记录（只有哈希、无令牌密文）无法 v2 认证的情形：明示重新扫码。
-            sendJsonError(socket, 401, "Unauthorized", "decrypt_failed",
+            sendJsonError(conn, 401, "Unauthorized", "decrypt_failed",
                 "同步认证失败：配对已失效或版本不兼容，请重新扫描电视二维码")
             return
         }
         val plainText = plaintext
         val payloadJson = runCatching { JSONObject(plainText) }.getOrNull()
         if (payloadJson == null || !isValidSyncPayload(payloadJson)) {
-            sendJsonError(socket, 400, "Bad Request", "bad_payload", "同步数据内容无效，请在手机端重试")
+            sendJsonError(conn, 400, "Bad Request", "bad_payload", "同步数据内容无效，请在手机端重试")
             return
         }
         val sentAt = payloadJson.optLong("sentAt", 0L)
         if (sentAt <= 0L || kotlin.math.abs(System.currentTimeMillis() - sentAt) > SYNC_CLOCK_SKEW_MS) {
-            sendJsonError(socket, 400, "Bad Request", "clock_skew",
+            sendJsonError(conn, 400, "Bad Request", "clock_skew",
                 "两台设备时间相差过大，请校准系统时间后重新同步")
             return
         }
@@ -553,14 +1136,24 @@ class QrSubscriptionServer(
             }
         }
         if (replayed) {
-            sendJsonError(socket, 409, "Conflict", "replay", "同步请求已处理，请在手机端重新发起同步")
+            sendJsonError(conn, 409, "Conflict", "replay", "同步请求已处理，请在手机端重新发起同步")
             return
         }
 
         val tokenMatchesTrusted = trustedRecord != null &&
             constantTimeEquals(sha256Hex(usedSecret.token), trustedRecord.tokenHash)
+        if (webImportExpiredAtEntry && !tokenMatchesTrusted) {
+            expireWebImportSessionIfNeeded()
+            sendJsonError(conn, 410, "Gone", "session_expired",
+                "二维码已过期，请重新扫描电视上的新二维码")
+            return
+        }
+        if (webImportExpiredAtEntry && tokenMatchesTrusted) {
+            // 可信自动同步照常进行，仅轮换已过期的二维码会话凭据。
+            expireWebImportSessionIfNeeded()
+        }
         if (!confirm && !tokenMatchesTrusted) {
-            sendJsonError(socket, 403, "Forbidden", "confirm_required", "首次同步需要在手机上确认后重试")
+            sendJsonError(conn, 403, "Forbidden", "confirm_required", "首次同步需要在手机上确认后重试")
             return
         }
 
@@ -568,10 +1161,13 @@ class QrSubscriptionServer(
             if (!tokenMatchesTrusted) {
                 val confirmCallback = onSyncConfirmationRequest
                 if (confirmCallback == null) {
-                    sendJsonError(socket, 403, "Forbidden", "tv_confirm_unavailable", "电视端确认未就绪，请稍后重试")
+                    sendJsonError(conn, 403, "Forbidden", "tv_confirm_unavailable", "电视端确认未就绪，请稍后重试")
                     return
                 }
-                val summary = "订阅 ${payloadJson.optJSONArray("subscriptions")?.length() ?: 0}、" +
+                val summary = (if (trustedRecord != null && !tokenMatchesTrusted)
+                        "警告：该设备标识已有可信记录，确认后将以本次凭据替换原可信记录；"
+                        else "") +
+                    "订阅 ${payloadJson.optJSONArray("subscriptions")?.length() ?: 0}、" +
                     "挂载 ${payloadJson.optJSONArray("mounts")?.length() ?: 0}、" +
                     "历史 ${payloadJson.optJSONArray("history")?.length() ?: 0}、" +
                     "收藏 ${favoritesCount(payloadJson)}"
@@ -585,7 +1181,7 @@ class QrSubscriptionServer(
                     )
                 }.getOrDefault(false)
                 if (!approved) {
-                    sendJsonError(socket, 403, "Forbidden", "tv_rejected", "电视端已拒绝或确认超时，未同步任何数据")
+                    sendJsonError(conn, 403, "Forbidden", "tv_rejected", "电视端已拒绝或确认超时，未同步任何数据")
                     return
                 }
             }
@@ -598,7 +1194,7 @@ class QrSubscriptionServer(
             val bridgePlainText = normalizePayloadForApply(plainText)
             val bridgePayloadEnc = encryptLegacyBridgePayload(bridgePlainText, bridgePairing, bridgeToken)
             if (bridgePayloadEnc == null) {
-                sendJsonError(socket, 500, "Internal Server Error", "apply_failed", "电视端处理同步数据失败，请稍后重试")
+                sendJsonError(conn, 500, "Internal Server Error", "apply_failed", "电视端处理同步数据失败，请稍后重试")
                 return
             }
             val forwarded = JSONObject(bridgePlainText)
@@ -612,22 +1208,51 @@ class QrSubscriptionServer(
                 .put("pairingCode", bridgePairing)
             val applied = runCatching { onSyncPayload(forwarded.toString()) }.getOrDefault(false)
             if (!applied) {
-                sendJsonError(socket, 500, "Internal Server Error", "apply_failed", "电视端应用同步数据失败，请稍后重试")
+                sendJsonError(conn, 500, "Internal Server Error", "apply_failed", "电视端应用同步数据失败，请稍后重试")
                 return
             }
 
-            val persisted = rememberTrustedDevice(deviceId, deviceName, usedSecret.token, usedSecret.pairing)
+            val persisted = rememberTrustedDevice(
+                deviceId, deviceName, usedSecret.token, usedSecret.pairing,
+                // 覆盖他人可信记录只允许在电视已确认（非可信路径）或凭据
+                // 本就一致时发生；自动同步路径不得静默换掉记录凭据。
+                allowReplaceExisting = !tokenMatchesTrusted
+            )
             val counts = JSONObject()
                 .put("subscriptions", payloadJson.optJSONArray("subscriptions")?.length() ?: 0)
                 .put("mounts", payloadJson.optJSONArray("mounts")?.length() ?: 0)
                 .put("history", payloadJson.optJSONArray("history")?.length() ?: 0)
                 .put("favorites", favoritesCount(payloadJson))
                 .put("hasSettings", payloadJson.optJSONObject("settings") != null)
+            // 部分失败如实返回：结构无效、apply 必然跳过的条目逐项计数，
+            // 可信记录未落盘也算部分完成；不得一律报「同步成功」全成功。
+            // counts/receivedCounts 是收到条数，不是已应用条数（apply 回调
+            // 只回 Boolean，服务端无法得知去重后真实新增数）。
+            val invalid = invalidSyncEntryCounts(payloadJson)
+            val warnings = JSONArray()
+            if (invalid.getInt("subscriptions") > 0)
+                warnings.put("订阅 ${invalid.getInt("subscriptions")} 条缺少地址，未应用")
+            if (invalid.getInt("mounts") > 0)
+                warnings.put("挂载 ${invalid.getInt("mounts")} 条缺少服务器地址，未应用")
+            if (invalid.getInt("history") > 0)
+                warnings.put("历史 ${invalid.getInt("history")} 条缺少标题或地址，未应用")
+            if (invalid.getInt("favorites") > 0)
+                warnings.put("收藏 ${invalid.getInt("favorites")} 条缺少地址，未应用")
+            if (!persisted)
+                warnings.put("可信设备记录未能持久化，重启电视后需重新扫码")
+            val partial = warnings.length() > 0
             val resultPlain = JSONObject()
                 .put("ok", true)
-                .put("message", "同步成功")
+                .put("partial", partial)
+                .put("warnings", warnings)
+                .put("message", if (partial)
+                    "同步部分完成：" + (0 until warnings.length())
+                        .joinToString("；") { warnings.optString(it) }
+                    else "同步成功")
                 .put("trusted", true)
                 .put("trustedPersisted", persisted)
+                .put("receivedCounts", counts)
+                .put("invalidCounts", invalid)
                 .put("autoSync", tokenMatchesTrusted && !confirm)
                 .put("counts", counts)
                 .put("serverTime", System.currentTimeMillis())
@@ -636,11 +1261,11 @@ class QrSubscriptionServer(
                 resultPlain.toString(), salt, usedSecret.token, usedSecret.pairing, deviceId
             )
             if (responseEnc == null) {
-                sendJsonError(socket, 500, "Internal Server Error", "apply_failed",
+                sendJsonError(conn, 500, "Internal Server Error", "apply_failed",
                     "电视端已应用同步但响应加密失败，请在手机端确认后勿重复推送")
                 return
             }
-            sendJson(socket, 200, "OK", JSONObject()
+            sendJson(conn, 200, "OK", JSONObject()
                 .put("v", 2).put("ok", true).put("responseEnc", responseEnc))
         }
     }
@@ -651,9 +1276,21 @@ class QrSubscriptionServer(
      * 绝不静默应用。确认与应用在 syncLock 内串行，避免与全量同步弹窗互相覆盖；
      * 确认通过后在同一锁内执行 apply，避免确认与应用之间被其他同步插入。
      */
-    private fun confirmPushFromTv(name: String, replaceAll: Boolean, apply: () -> Unit): Boolean {
+    private fun confirmPushFromTv(
+        name: String,
+        url: String,
+        replaceAll: Boolean,
+        apply: () -> Unit
+    ): Boolean {
         val confirmCallback = onSyncConfirmationRequest ?: return false
-        val summary = (if (replaceAll) "替换全部订阅为：" else "新增订阅：") + name.take(64)
+        // 确认文案只显示脱敏主机（不显示完整地址/路径/查询参数/令牌）；
+        // replaceAll 明确警告将清空全部现有订阅、不是合并。
+        val summary = if (replaceAll) {
+            "警告：将清空电视上全部现有订阅并替换为这一条（不是合并，清空后不可恢复）；" +
+                "新订阅「${name.take(64)}」，来源主机 ${maskedHost(url)}。请确认是否继续"
+        } else {
+            "新增订阅「${name.take(64)}」，来源主机 ${maskedHost(url)}"
+        }
         return synchronized(syncLock) {
             val approved = runCatching {
                 confirmCallback(
@@ -667,6 +1304,58 @@ class QrSubscriptionServer(
             if (approved) apply()
             approved
         }
+    }
+
+    /**
+     * 脱敏主机：只保留可辨认的粗粒度信息。域名保留首段前 2 字符与末段，
+     * IPv4 保留前两段；不含路径、查询、用户信息与令牌。解析失败回「未知主机」。
+     */
+    private fun maskedHost(url: String): String {
+        val host = runCatching { java.net.URI(url.trim()).host }.getOrNull()
+            ?.trim()?.lowercase()?.trim('[', ']')
+            ?: return "未知主机"
+        if (host.isEmpty()) return "未知主机"
+        val ipv4 = host.split(".")
+        if (ipv4.size == 4 && ipv4.all { part ->
+                part.isNotEmpty() && part.all { it.isDigit() }
+            }) {
+            return "${ipv4[0]}.${ipv4[1]}.*.*"
+        }
+        if (host.contains(":")) return "IPv6 主机"
+        val labels = host.split(".").filter { it.isNotEmpty() }
+        if (labels.size < 2) return host.take(2) + "***"
+        return labels.first().take(2) + "***." + labels.last()
+    }
+
+    /**
+     * 服务端可确知 apply 必然跳过的结构无效条目计数（缺地址/标题等）。
+     * 去重跳过不算失败、服务端也无法得知，故不在此列。
+     */
+    private fun invalidSyncEntryCounts(payload: JSONObject): JSONObject {
+        fun countInvalid(key: String, valid: (JSONObject) -> Boolean): Int {
+            val arr = payload.optJSONArray(key) ?: return 0
+            var invalid = 0
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i)
+                if (obj == null || !valid(obj)) invalid++
+            }
+            return invalid
+        }
+        return JSONObject()
+            .put("subscriptions", countInvalid("subscriptions") {
+                it.optString("url").isNotBlank()
+            })
+            .put("mounts", countInvalid("mounts") {
+                it.optString("address").isNotBlank() ||
+                    it.optString("serverUrl").isNotBlank()
+            })
+            .put("history", countInvalid("history") {
+                it.optString("title").isNotBlank() &&
+                    it.optString("url").isNotBlank()
+            })
+            .put("favorites", countInvalid("favorites") {
+                it.optString("url").isNotBlank()
+            })
     }
 
     /** 明文结构校验：已知字段若出现必须类型正确，且至少含一类可同步数据。 */
@@ -827,8 +1516,18 @@ class QrSubscriptionServer(
         deviceId: String,
         deviceName: String,
         token: String,
-        pairingCode: String
+        pairingCode: String,
+        allowReplaceExisting: Boolean = false
     ): Boolean = synchronized(trustedLock) {
+        // deviceId 覆盖防护：已有记录且凭据不同、又未经电视确认替换时，
+        // 拒绝覆盖他人可信记录（保留原记录），并如实回报未持久化。
+        val existing = trustedDevices[deviceId]
+        if (existing != null && !allowReplaceExisting &&
+            !constantTimeEquals(sha256Hex(token), existing.tokenHash)
+        ) {
+            Log.w("BuluskySync", "trusted device overwrite refused without tv confirmation")
+            return@synchronized false
+        }
         val now = System.currentTimeMillis()
         trustedDevices[deviceId] = TrustedDeviceRecord(
             deviceId = deviceId,
@@ -843,23 +1542,40 @@ class QrSubscriptionServer(
             val oldest = trustedDevices.values.minByOrNull { it.lastSeen } ?: break
             trustedDevices.remove(oldest.deviceId)
         }
-        persistTrustedDevicesLocked()
+        // 加密失败不得报已持久化：TvCrypto.encrypt 失败回空串，落盘的
+        // tokenEnc/pairingCodeEnc 为空则重启后无法认证。先做加密往返校验，
+        // 任一失败都如实回 false（内存记录保留至重启，响应 partial 提示）。
+        val encryptionOk = listOf(token, pairingCode).all { plain ->
+            plain.isEmpty() || TvCrypto.encrypt(plain).let { enc ->
+                enc.isNotEmpty() && TvCrypto.decrypt(enc) == plain
+            }
+        }
+        val written = persistTrustedDevicesLocked()
+        encryptionOk && written
     }
 
     /** 须在 trustedLock 内调用。无持久化后端（未 attachContext/文件）时返回 false。 */
     private fun persistTrustedDevicesLocked(): Boolean {
         val arr = JSONArray()
-        trustedDevices.values.forEach { record ->
+        for (record in trustedDevices.values) {
+            // v2 PSK 令牌与 pairingCode 只加密落盘（TvCrypto/KeyStore），
+            // 不明文兜底。任一非空凭据加密失败（回空串）即中止整次写入并
+            // 回 false：不把空密文写盘冲掉旧记录，也不假报已持久化。
+            val tokenEnc = TvCrypto.encrypt(record.token)
+            val pairingCodeEnc = TvCrypto.encrypt(record.pairingCode)
+            if ((record.token.isNotEmpty() && tokenEnc.isEmpty()) ||
+                (record.pairingCode.isNotEmpty() && pairingCodeEnc.isEmpty())
+            ) {
+                Log.w("BuluskySync", "trusted device encrypt failed; persist aborted")
+                return false
+            }
             arr.put(
                 JSONObject()
                     .put("deviceId", record.deviceId)
                     .put("deviceName", record.deviceName)
                     .put("tokenHash", record.tokenHash)
-                    // v2 PSK 令牌只加密落盘；加密不可用存空串（下次重新扫码），不明文兜底。
-                    .put("tokenEnc", TvCrypto.encrypt(record.token))
-                    // pairingCode 加密落盘（TvCrypto/KeyStore），不明文存储；
-                    // 加密不可用时存空串，该设备下次需重新扫码而非明文兜底。
-                    .put("pairingCodeEnc", TvCrypto.encrypt(record.pairingCode))
+                    .put("tokenEnc", tokenEnc)
+                    .put("pairingCodeEnc", pairingCodeEnc)
                     .put("lastSeen", record.lastSeen)
                     .put("expiresAt", record.expiresAt)
             )
@@ -868,40 +1584,68 @@ class QrSubscriptionServer(
         val context = appContext
         if (context != null) {
             return runCatching {
-                context.getSharedPreferences(TRUSTED_PREF_NAME, Context.MODE_PRIVATE)
-                    .edit()
-                    .putString(TRUSTED_PREF_KEY, raw)
-                    .commit()
+                val prefs = context.getSharedPreferences(TRUSTED_PREF_NAME, Context.MODE_PRIVATE)
+                val editor = prefs.edit()
+                // 保存前备份上一版，加载损坏时可回退，绝不把旧记录直接冲掉。
+                prefs.getString(TRUSTED_PREF_KEY, null)?.let { previous ->
+                    editor.putString(TRUSTED_PREF_BACKUP_KEY, previous)
+                }
+                editor.putString(TRUSTED_PREF_KEY, raw).commit()
             }.getOrDefault(false)
         }
         val file = trustedDevicesFile ?: return false
         return runCatching {
             file.parentFile?.mkdirs()
             val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(raw, Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                file.writeText(raw, Charsets.UTF_8)
-                tmp.delete()
+            val backup = File(file.parentFile, file.name + ".bak")
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(raw.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
             }
-            true
+            if (file.exists()) runCatching { file.copyTo(backup, overwrite = true) }
+            if (tmp.renameTo(file)) {
+                true
+            } else {
+                // 原子重命名失败不直接覆盖写主文件，保留旧记录并报告失败。
+                tmp.delete()
+                false
+            }
         }.getOrDefault(false)
     }
 
     /** 从已接入的持久化后端加载可信设备并与内存合并（lastSeen 较新者胜）。 */
     private fun loadTrustedDevices() {
-        val raw = runCatching {
+        fun readStored(backup: Boolean): String? = runCatching {
             val context = appContext
             when {
                 context != null -> context
                     .getSharedPreferences(TRUSTED_PREF_NAME, Context.MODE_PRIVATE)
-                    .getString(TRUSTED_PREF_KEY, null)
-                trustedDevicesFile?.exists() == true ->
-                    trustedDevicesFile?.readText(Charsets.UTF_8)
+                    .getString(
+                        if (backup) TRUSTED_PREF_BACKUP_KEY else TRUSTED_PREF_KEY, null
+                    )
+                trustedDevicesFile != null -> {
+                    val file = if (backup) {
+                        File(trustedDevicesFile!!.parentFile,
+                            trustedDevicesFile!!.name + ".bak")
+                    } else {
+                        trustedDevicesFile!!
+                    }
+                    if (file.exists()) file.readText(Charsets.UTF_8) else null
+                }
                 else -> null
             }
         }.getOrNull()
-        if (raw.isNullOrBlank()) return
-        val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return
+        // 主记录解析失败时回退备份；两者都坏则保留原数据不覆盖、内存不清空。
+        var raw = readStored(backup = false)
+        var parsed = raw?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { JSONArray(it) }.getOrNull() }
+        if (parsed == null) {
+            raw = readStored(backup = true)
+            parsed = raw?.takeIf { it.isNotBlank() }
+                ?.let { runCatching { JSONArray(it) }.getOrNull() }
+        }
+        if (raw.isNullOrBlank() || parsed == null) return
         var needsMigrationPersist = false
         synchronized(trustedLock) {
             for (i in 0 until parsed.length()) {
@@ -994,7 +1738,9 @@ class QrSubscriptionServer(
             }
             if (b == '\n'.code) break
             buffer.write(b)
-            if (buffer.size() > MAX_LINE_BYTES) break
+            if (buffer.size() > MAX_LINE_BYTES) {
+                throw IllegalStateException("request line too long")
+            }
         }
         return String(buffer.toByteArray(), Charsets.UTF_8).trimEnd('\r')
     }
@@ -1054,9 +1800,9 @@ class QrSubscriptionServer(
         return parseFormUrlEncoded(trimmed)["code"].orEmpty().trim()
     }
 
-    private fun sendJson(socket: Socket, statusCode: Int, statusText: String, json: JSONObject) {
+    private fun sendJson(conn: ClientConn, statusCode: Int, statusText: String, json: JSONObject) {
         sendRawResponse(
-            socket,
+            conn,
             statusCode,
             statusText,
             "application/json; charset=utf-8",
@@ -1065,14 +1811,14 @@ class QrSubscriptionServer(
     }
 
     private fun sendJsonError(
-        socket: Socket,
+        conn: ClientConn,
         statusCode: Int,
         statusText: String,
         code: String,
         chineseMessage: String
     ) {
         sendJson(
-            socket,
+            conn,
             statusCode,
             statusText,
             JSONObject()
@@ -1083,14 +1829,14 @@ class QrSubscriptionServer(
     }
 
     private fun sendRawResponse(
-        socket: Socket,
+        conn: ClientConn,
         statusCode: Int,
         statusText: String,
         contentType: String,
         body: ByteArray,
         declaredLength: Int = body.size
     ) {
-        val out = BufferedOutputStream(socket.getOutputStream())
+        val out = BufferedOutputStream(conn.socket.getOutputStream())
         val headers = buildString {
             append("HTTP/1.1 $statusCode $statusText\r\n")
             append("Content-Type: $contentType\r\n")
@@ -1101,6 +1847,7 @@ class QrSubscriptionServer(
         out.write(headers.toByteArray(Charsets.UTF_8))
         if (body.isNotEmpty()) out.write(body)
         out.flush()
+        conn.responseSent = true
     }
 
     private fun parseFormUrlEncoded(raw: String): Map<String, String> {
@@ -1124,7 +1871,7 @@ class QrSubscriptionServer(
         } else ""
         val codeBlock = """
               <label>电视端 6 位配对码（必填）</label>
-              <input name="code" inputmode="numeric" maxlength="6" required placeholder="输入电视屏幕上的 6 位数字" />
+              <input name="code" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" autocorrect="off" maxlength="6" required placeholder="输入电视屏幕上的 6 位数字" />
             """.trimIndent()
         return """
             <!doctype html>
@@ -1149,16 +1896,85 @@ class QrSubscriptionServer(
             <body>
               <div class="card">
                 <h1>Bulusky 手机推送订阅</h1>
-                <p>输入电视端 6 位配对码与直播源地址，验证通过后立即同步到电视端。</p>
+                <p>输入电视端 6 位配对码与直播源地址，提交后请在电视上确认导入。</p>
                 $noticeHtml
-                <form method="POST" action="/submit">
+                <form method="POST" action="/submit" accept-charset="UTF-8">
                   $codeBlock
                   <label>线路名称</label>
-                  <input name="name" placeholder="例如：央视频道 / 家庭直播源" />
+                  <input name="name" autocomplete="off" placeholder="例如：央视频道 / 家庭直播源" />
                   <label>订阅链接（URL）</label>
-                  <textarea name="url" rows="3" required placeholder="https://example.com/playlist.m3u"></textarea>
+                  <textarea name="url" rows="3" required autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://example.com/playlist.m3u"></textarea>
                   <label style="display:flex;align-items:center;gap:8px;margin-top:12px;color:#e2e8f0;font-size:14px"><input type="checkbox" name="replace" value="1" style="width:18px;height:18px;margin:0" />替换现有全部订阅源（不勾选则为新增）</label>
                   <button type="submit">验证并推送到电视</button>
+                </form>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
+    /** 正常 HTTP 错误/结果页：完整 HTML 文档，供 Safari 严格解析。 */
+    private fun errorHtml(title: String, message: String): String {
+        return """
+            <!doctype html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1" />
+              <title>Bulusky - ${escapeHtml(title)}</title>
+              <style>
+                body{margin:0;padding:24px;background:#141820;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+                .card{max-width:520px;margin:0 auto;background:#232833;border-radius:16px;padding:22px;border:1px solid rgba(255,255,255,.12)}
+                h1{margin:0 0 8px;font-size:20px;color:#6ee7b7}
+                p{margin:0;font-size:15px;line-height:1.6;color:#cbd5e1}
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <h1>${escapeHtml(title)}</h1>
+                <p>${escapeHtml(message)}</p>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
+    /**
+     * 跨屏输入页：大文本框+发送按钮；密码字段手机端掩码输入（type=password）。
+     * 页面只显示字段标签，绝不回显电视现有内容。
+     */
+    private fun crossScreenHtml(fieldLabel: String, isPassword: Boolean, token: String): String {
+        val inputBlock = if (isPassword) {
+            """<input name="text" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" maxlength="$CROSS_SCREEN_MAX_CHARS" required placeholder="在此输入，内容将发送到电视" />"""
+        } else {
+            """<textarea name="text" rows="5" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="$CROSS_SCREEN_MAX_CHARS" required placeholder="在此输入或粘贴，内容将发送到电视"></textarea>"""
+        }
+        return """
+            <!doctype html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1" />
+              <title>Bulusky 手机输入</title>
+              <style>
+                body{margin:0;padding:24px;background:#141820;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+                .card{max-width:520px;margin:0 auto;background:#232833;border-radius:16px;padding:22px;border:1px solid rgba(255,255,255,.12)}
+                h1{margin:0 0 8px;font-size:20px;color:#6ee7b7}
+                p{margin:0 0 18px;font-size:14px;color:#cbd5e1}
+                label{display:block;font-size:13px;margin:12px 0 6px;color:#94a3b8}
+                input,textarea{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #3b4456;background:#151922;color:#fff;font-size:16px}
+                button{margin-top:16px;width:100%;padding:13px;border:0;border-radius:999px;background:#6ee7b7;color:#0f172a;font-weight:700;font-size:16px}
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <h1>Bulusky 手机输入</h1>
+                <p>正在为电视填写：${escapeHtml(fieldLabel)}。发送后链接立即失效。</p>
+                <form method="POST" action="/input/submit" accept-charset="UTF-8">
+                  <input type="hidden" name="token" value="${escapeHtml(token)}" />
+                  <label>${escapeHtml(fieldLabel)}</label>
+                  $inputBlock
+                  <button type="submit">发送到电视</button>
                 </form>
               </div>
             </body>
@@ -1169,25 +1985,59 @@ class QrSubscriptionServer(
     private fun escapeHtml(text: String): String =
         text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 
+    /**
+     * 局域网 IPv4 选择：排除回环/链路本地（169.254.x.x 手机不可达）/虚拟与
+     * 隧道接口，按私有网段与接口类型打分（192.168 > 10 > 172.16/12，
+     * wlan/eth 优先），避免选到错误网卡导致二维码地址手机连不上。
+     * 无可用地址返回 null，调用方据此报告未就绪，禁止用 127.0.0.1 冒充。
+     */
     private fun getLocalIpAddress(): String? {
         return runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            var fallback: String? = null
+            var best: String? = null
+            var bestScore = -1
             for (nif in interfaces) {
                 if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
                 val n = nif.name.lowercase()
-                if (n.startsWith("tun") || n.startsWith("tap") || n.startsWith("docker") || n.startsWith("dummy")) continue
+                if (n.startsWith("tun") || n.startsWith("tap") || n.startsWith("docker") ||
+                    n.startsWith("dummy") || n.startsWith("p2p") || n.startsWith("rmnet") ||
+                    n.startsWith("ccmni")
+                ) continue
+                val ifaceScore = when {
+                    n.startsWith("wlan") || n.startsWith("eth") -> 30
+                    n.startsWith("en") -> 20
+                    else -> 10
+                }
                 val addrs = nif.inetAddresses?.toList().orEmpty()
                 for (addr in addrs) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val host = addr.hostAddress ?: continue
-                        if (addr.isSiteLocalAddress) return@runCatching host
-                        if (fallback == null) fallback = host
+                    if (addr !is Inet4Address || addr.isLoopbackAddress ||
+                        addr.isLinkLocalAddress
+                    ) continue
+                    val host = addr.hostAddress ?: continue
+                    val rangeScore = when {
+                        host.startsWith("192.168.") -> 40
+                        host.startsWith("10.") -> 30
+                        is172Private(host) -> 20
+                        addr.isSiteLocalAddress -> 10
+                        else -> 0
+                    }
+                    if (rangeScore == 0) continue
+                    val score = rangeScore + ifaceScore
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = host
                     }
                 }
             }
-            fallback
+            best
         }.getOrNull()
+    }
+
+    private fun is172Private(host: String): Boolean {
+        val parts = host.split(".")
+        if (parts.size != 4 || parts[0] != "172") return false
+        val second = parts[1].toIntOrNull() ?: return false
+        return second in 16..31
     }
 
     private companion object {
@@ -1198,7 +2048,10 @@ class QrSubscriptionServer(
         const val TRUSTED_TOKEN_TTL_MS = 30L * 24L * 60L * 60L * 1000L
         const val SYNC_CLOCK_SKEW_MS = 10L * 60L * 1000L
         const val SYNC_NONCE_TTL_MS = 15L * 60L * 1000L
+        const val CROSS_SCREEN_TTL_MS = 5L * 60L * 1000L
+        const val CROSS_SCREEN_MAX_CHARS = 4096
         const val TRUSTED_PREF_NAME = "bulusky_tv_trusted_devices"
         const val TRUSTED_PREF_KEY = "trusted_devices_json"
+        const val TRUSTED_PREF_BACKUP_KEY = "trusted_devices_json_backup"
     }
 }

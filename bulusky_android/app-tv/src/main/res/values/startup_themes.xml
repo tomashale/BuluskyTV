@@ -8,7 +8,7 @@
          postSplashScreenTheme 回到整屏深色主题，应用内逐字动画接续。 -->
     <style name="Theme.Bulusky.Splash" parent="Theme.SplashScreen">
         <item name="windowSplashScreenBackground">@color/bulusky_launch_bg</item>
-        <item name="windowSplashScreenAnimatedIcon">@drawable/bulusky_icon_3d</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/bulusky_icon_galaxy</item>
         <item name="postSplashScreenTheme">@style/Theme.Bulusky.InstantLaunch</item>
     </style>
 </resources>

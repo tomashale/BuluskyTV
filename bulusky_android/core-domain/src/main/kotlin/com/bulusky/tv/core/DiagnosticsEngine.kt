@@ -1,6 +1,5 @@
 package com.bulusky.tv.core
 
-import java.net.URI
 import java.security.MessageDigest
 
 object DiagnosticsEngine {
@@ -66,7 +65,7 @@ object DiagnosticsEngine {
     fun classifyHttpFailure(httpStatus: Int?, errorMessage: String = ""): Pair<ChannelStatus, String> {
         val low = errorMessage.lowercase()
         return when {
-            httpStatus == 401 || httpStatus == 403 ->
+            httpStatus == 401 || httpStatus == 403 || httpStatus == 428 ->
                 ChannelStatus.AUTH_FAILED to "源站拒绝访问，线路暂时不可用。"
             httpStatus == 404 ->
                 ChannelStatus.CHECK_FAILED to "线路地址已失效。"
@@ -86,9 +85,20 @@ object DiagnosticsEngine {
     }
 }
 
+/**
+ * 订阅原子解析结果（第十四节第 4 项）：[success] 为 false 时调用方必须整次判失败，
+ * 保留旧频道表/收藏/历史/用户修改，禁止把残缺 [channels] 写入。
+ */
+data class M3uParseOutcome(
+    val success: Boolean,
+    val channels: List<Channel>,
+    val report: ImportReport,
+    /** 失败原因（中文，不含订阅地址）；成功时为空。 */
+    val error: String = ""
+)
+
 object M3uSubscriptionParser {
     private val attrRegex = Regex("""([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"""")
-    private val supportedSchemes = setOf("http", "https", "rtsp", "rtmp", "udp", "rtp", "file")
 
     fun parse(content: String, subscriptionId: String): Pair<List<Channel>, ImportReport> {
         val cleaned = content.trimStart('\uFEFF')
@@ -114,6 +124,7 @@ object M3uSubscriptionParser {
         var pendingName = ""
         val pendingHeaders = mutableMapOf<String, String>()
         var pendingLine = 0
+        var dangling = 0
         var total = 0
         var skipped = 0
         var duplicates = 0
@@ -126,11 +137,20 @@ object M3uSubscriptionParser {
             when {
                 line.startsWith("#EXTM3U", ignoreCase = true) -> {
                     Regex("""(?:x-tvg-url|url-tvg)\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
-                        .find(line)?.let { epgUrl = it.groupValues[1].trim() }
+                        .find(line)?.let {
+                            val candidate = it.groupValues[1].trim()
+                                .split(",").firstOrNull()?.trim().orEmpty()
+                            if (PlaybackUrlSafety.isHttpUrl(candidate)) epgUrl = candidate
+                        }
                 }
                 line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                    if (pendingAttrs != null) {
+                        // 上一条 EXTINF 没有等到 URL 行就被下一条覆盖：条目残缺。
+                        dangling++
+                        issues.add(ImportIssue(pendingLine, "频道条目缺少播放地址"))
+                    }
                     total++
-                    val body = line.removePrefix("#EXTINF:").trim()
+                    val body = line.substringAfter(':').trim()
                     val splitIdx = findSplitComma(body)
                     val meta = if (splitIdx >= 0) body.substring(0, splitIdx) else body
                     pendingName = if (splitIdx >= 0) body.substring(splitIdx + 1).trim() else ""
@@ -138,15 +158,38 @@ object M3uSubscriptionParser {
                         it.groupValues[1].lowercase() to it.groupValues[2].trim()
                     }
                     pendingHeaders.clear()
+                    // 部分订阅把请求头写在 EXTINF 属性里，同样要透传到播放请求。
+                    pendingAttrs?.let { attrs ->
+                        attrs["http-user-agent"]?.let { putHeader(pendingHeaders, "User-Agent", it) }
+                        attrs["http-referrer"]?.let { putHeader(pendingHeaders, "Referer", it) }
+                        attrs["http-referer"]?.let { putHeader(pendingHeaders, "Referer", it) }
+                    }
                     pendingLine = lineNo
                 }
                 line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
                     val kv = line.substringAfter(":").split("=", limit = 2)
                     if (kv.size == 2) {
                         when (kv[0].trim().lowercase()) {
-                            "http-user-agent" -> pendingHeaders["User-Agent"] = kv[1].trim()
-                            "http-referrer" -> pendingHeaders["Referer"] = kv[1].trim()
-                            "http-cookie" -> pendingHeaders["Cookie"] = kv[1].trim()
+                            "http-user-agent" -> putHeader(pendingHeaders, "User-Agent", kv[1])
+                            "http-referrer", "http-referer" ->
+                                putHeader(pendingHeaders, "Referer", kv[1])
+                            "http-cookie" -> putHeader(pendingHeaders, "Cookie", kv[1])
+                            "http-origin" -> putHeader(pendingHeaders, "Origin", kv[1])
+                        }
+                    }
+                }
+                line.startsWith("#EXTHTTP:", ignoreCase = true) -> {
+                    // #EXTHTTP:{"User-Agent":"...","Referer":"..."} 扁平 JSON 请求头。
+                    parseFlatJsonHeaders(line.substringAfter(':').trim())
+                        .forEach { (k, v) -> putHeader(pendingHeaders, canonicalHeaderName(k), v) }
+                }
+                line.startsWith("#KODIPROP:", ignoreCase = true) -> {
+                    val kv = line.substringAfter(":").split("=", limit = 2)
+                    if (kv.size == 2 && kv[0].trim().lowercase()
+                            .endsWith("stream_headers")
+                    ) {
+                        parsePipeHeaders(kv[1]).forEach { (k, v) ->
+                            putHeader(pendingHeaders, k, v)
                         }
                     }
                 }
@@ -154,11 +197,18 @@ object M3uSubscriptionParser {
                 else -> {
                     val parts = line.split("|", limit = 2)
                     val urlRaw = parts[0].trim()
-                    val uri = runCatching { URI(urlRaw.replace(" ", "%20")) }.getOrNull()
-                    val scheme = uri?.scheme?.lowercase()
-                    if (uri == null || scheme !in supportedSchemes || (scheme != "file" && uri.host.isNullOrBlank())) {
+                    // URL 注入拒绝（第十四节第 6 项）：控制字符、file:// 等非播放
+                    // scheme、无主机名一律跳过该条目；问题记录不回显原始地址，
+                    // 避免订阅令牌进日志/界面。
+                    val safety = PlaybackUrlSafety.validateStreamUrl(urlRaw)
+                    if (!safety.ok) {
                         skipped++
-                        issues.add(ImportIssue(pendingLine.takeIf { it > 0 } ?: lineNo, "无效或不支持的播放地址", urlRaw.take(120)))
+                        issues.add(
+                            ImportIssue(
+                                pendingLine.takeIf { it > 0 } ?: lineNo,
+                                "无效或不支持的播放地址（${safety.message}）"
+                            )
+                        )
                         pendingAttrs = null
                         pendingHeaders.clear()
                         return@forEachIndexed
@@ -166,17 +216,8 @@ object M3uSubscriptionParser {
 
                     val headers = pendingHeaders.toMutableMap()
                     if (parts.size == 2) {
-                        parts[1].split("&").forEach { pair ->
-                            val kv = pair.split("=", limit = 2)
-                            if (kv.size == 2) {
-                                val k = kv[0].trim().lowercase()
-                                val v = kv[1].trim().trim('"')
-                                when (k) {
-                                    "user-agent", "ua" -> headers["User-Agent"] = v
-                                    "referer", "referrer" -> headers["Referer"] = v
-                                    "cookie" -> headers["Cookie"] = v
-                                }
-                            }
+                        parsePipeHeaders(parts[1]).forEach { (k, v) ->
+                            putHeader(headers, k, v)
                         }
                     }
 
@@ -220,6 +261,11 @@ object M3uSubscriptionParser {
             }
         }
 
+        if (pendingAttrs != null) {
+            // 文件以 EXTINF 结尾、URL 行没下完：订阅被截断（半截刷新）。
+            dangling++
+            issues.add(ImportIssue(pendingLine, "订阅内容不完整：最后一条频道缺少播放地址"))
+        }
         return channels to ImportReport(
             subscriptionId = subscriptionId,
             detectedFormat = "m3u_playlist",
@@ -229,20 +275,128 @@ object M3uSubscriptionParser {
             duplicateCount = duplicates,
             epgUrl = epgUrl,
             categoryCounts = categoryCounts,
-            issues = issues
+            issues = issues,
+            danglingEntries = dangling,
+            truncated = dangling > 0
         )
     }
 
+    /**
+     * 原子解析：全部解析与校验成功才返回可替换结果。HLS 清单、空结果、
+     * 截断（尾部 EXTINF 无 URL）整次判失败，[M3uParseOutcome.channels]
+     * 在失败时为空，调用方保留旧频道表与用户修改。
+     */
+    fun parseAtomic(content: String, subscriptionId: String): M3uParseOutcome {
+        if (content.isBlank()) {
+            return M3uParseOutcome(
+                false, emptyList(),
+                ImportReport(subscriptionId, "empty", 0, 0, 0, 0),
+                "订阅内容为空，已保留原频道列表"
+            )
+        }
+        val (channels, report) = parse(content, subscriptionId)
+        val error = when {
+            report.detectedFormat.startsWith("hls_") ->
+                "该地址是 HLS 播放清单，不是频道订阅列表，已保留原频道列表"
+            report.truncated ->
+                "订阅下载不完整（内容被截断），已保留原频道列表"
+            channels.isEmpty() ->
+                "未解析到可用频道，已保留原频道列表"
+            else -> ""
+        }
+        return if (error.isEmpty()) {
+            M3uParseOutcome(true, channels, report)
+        } else {
+            M3uParseOutcome(false, emptyList(), report, error)
+        }
+    }
+
+    /** 请求头写入统一校验：头名合法、头值无 CRLF/控制字符才接受。 */
+    private fun putHeader(target: MutableMap<String, String>, name: String, rawValue: String) {
+        val value = rawValue.trim().trim('"')
+        if (PlaybackUrlSafety.isSafeHeaderName(name) &&
+            PlaybackUrlSafety.isSafeHeaderValue(value)
+        ) {
+            target[name] = value
+        }
+    }
+
+    private fun canonicalHeaderName(raw: String): String =
+        when (raw.trim().lowercase()) {
+            "user-agent", "ua" -> "User-Agent"
+            "referer", "referrer" -> "Referer"
+            "cookie" -> "Cookie"
+            "origin" -> "Origin"
+            "authorization" -> "Authorization"
+            else -> raw.trim()
+        }
+
+    /** 管道头 `url|User-Agent=..&Referer=..`：值可能百分号编码，解码后校验。 */
+    private fun parsePipeHeaders(raw: String): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        raw.split("&").forEach { pair ->
+            val kv = pair.split("=", limit = 2)
+            if (kv.size == 2) {
+                val name = canonicalHeaderName(kv[0])
+                val value = percentDecode(kv[1].trim().trim('"'))
+                if (PlaybackUrlSafety.isSafeHeaderName(name) &&
+                    PlaybackUrlSafety.isSafeHeaderValue(value)
+                ) {
+                    out[name] = value
+                }
+            }
+        }
+        return out
+    }
+
+    /** #EXTHTTP 扁平 JSON（字符串值）解析，不依赖 org.json，兼容 JVM 单测。 */
+    private fun parseFlatJsonHeaders(raw: String): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        val pairRegex = Regex(""""([^"\\]+)"\s*:\s*"((?:[^"\\]|\\.)*)"""")
+        pairRegex.findAll(raw).forEach { m ->
+            val value = m.groupValues[2]
+                .replace("\\/", "/")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+            out[m.groupValues[1]] = value
+        }
+        return out
+    }
+
+    private fun percentDecode(value: String): String {
+        if (!value.contains('%')) return value
+        val bytes = java.io.ByteArrayOutputStream()
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%' && i + 2 < value.length) {
+                val hex = value.substring(i + 1, i + 3).toIntOrNull(16)
+                if (hex != null) {
+                    bytes.write(hex)
+                    i += 3
+                    continue
+                }
+            }
+            bytes.write(c.toString().toByteArray(Charsets.UTF_8))
+            i++
+        }
+        return String(bytes.toByteArray(), Charsets.UTF_8)
+    }
+
+    /**
+     * EXTINF 分隔逗号 = 属性区之后第一个未被引号包裹的逗号。
+     * 频道名本身可含逗号（如「新闻, 天气」），取最后一个逗号会把名称前半
+     * 截进属性区、名称错位；属性值里的逗号在引号内，不误判。
+     */
     private fun findSplitComma(body: String): Int {
         var inQuotes = false
-        var idx = -1
         for (i in body.indices) {
             when (body[i]) {
                 '"' -> inQuotes = !inQuotes
-                ',' -> if (!inQuotes) idx = i
+                ',' -> if (!inQuotes) return i
             }
         }
-        return idx
+        return -1
     }
 
     private fun sha1Short(input: String): String {
