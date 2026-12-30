@@ -354,6 +354,10 @@ fun TvMediaLibraryScreen(
     var selectedId by remember { mutableStateOf<String?>(null) }
     var previewId by remember { mutableStateOf<String?>(null) }
     var lastFocusedItemId by remember { mutableStateOf<String?>(null) }
+    // 扫描结束后不自动恢复预览：必须等用户把焦点移到另一张卡，
+    // 避免没动遥控器时突然拉流。焦点恢复到同一张卡不解除阻断。
+    var previewBlockedAfterScan by remember { mutableStateOf(false) }
+    var focusIdWhenScanBlocked by remember { mutableStateOf<String?>(null) }
     val cardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val initialFocus = remember { FocusRequester() }
     val gridState = rememberLazyGridState()
@@ -1192,11 +1196,19 @@ fun TvMediaLibraryScreen(
     }
     val selectedItem = visibleItems.firstOrNull { it.id == selectedId }
         ?: visibleItems.firstOrNull()
+    LaunchedEffect(isScanning) {
+        if (isScanning) {
+            previewBlockedAfterScan = true
+            focusIdWhenScanBlocked = lastFocusedItemId ?: selectedId
+            previewId = null
+        }
+    }
     // 快速移动防抖：停稳 450ms 才拉流预览，详情随选中同步切换。
-    LaunchedEffect(selectedItem?.id, isScanning) {
+    LaunchedEffect(selectedItem?.id, isScanning, previewBlockedAfterScan) {
         // 扫描期间不拉流预览：与扫描抢带宽/解码器是卡顿与崩溃
-        // 嫌疑之一；只显示海报背景，扫完恢复停稳预览。
-        if (selectedItem == null || isScanning) {
+        // 嫌疑之一；只显示海报背景。扫完也不自动恢复，必须等
+        // 用户移动焦点到另一张卡后才重新允许预览。
+        if (selectedItem == null || isScanning || previewBlockedAfterScan) {
             previewId = null
         } else {
             delay(450L)
@@ -1408,10 +1420,22 @@ fun TvMediaLibraryScreen(
                             isFavorite = filmFavoriteIds.contains(item.id),
                             isSelected = item.id == selectedItem?.id,
                             onFocused = {
+                                if (!isScanning && previewBlockedAfterScan &&
+                                    item.id != focusIdWhenScanBlocked
+                                ) {
+                                    previewBlockedAfterScan = false
+                                }
                                 lastFocusedItemId = item.id
                                 selectedId = item.id
                             },
-                            onHover = { selectedId = item.id },
+                            onHover = {
+                                if (!isScanning && previewBlockedAfterScan &&
+                                    item.id != focusIdWhenScanBlocked
+                                ) {
+                                    previewBlockedAfterScan = false
+                                }
+                                selectedId = item.id
+                            },
                             onLongClick = { menuItem = item },
                             onClick = {
                                 if (selectedId == item.id) {
