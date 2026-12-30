@@ -119,6 +119,42 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Inject TMDB API key (obfuscated, from Secrets)
+        shell: bash
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          if [ -z "$TMDB_API_KEY" ]; then
+            echo "TMDB_API_KEY secret is empty - building without built-in key (free sources only)."
+            exit 0
+          fi
+          echo "::add-mask::$TMDB_API_KEY"
+          python3 - <<'PYEOF'
+          import base64, os, re, sys
+          from pathlib import Path
+          key = os.environ["TMDB_API_KEY"].strip()
+          mask = b"Bulusky"
+          parts = []
+          for i in range(0, len(key), 8):
+              chunk = key[i:i+8].encode()
+              parts.append(base64.b64encode(
+                  bytes(b ^ mask[j % len(mask)] for j, b in enumerate(chunk))).decode())
+          candidates = [
+              Path("app-tv/src/main/kotlin/com/bulusky/tv/tv/TvMetadataScraper.kt"),
+              Path("bulusky_android/app-tv/src/main/kotlin/com/bulusky/tv/tv/TvMetadataScraper.kt"),
+          ]
+          target = next((p for p in candidates if p.exists()), None)
+          if target is None:
+              print("TvMetadataScraper.kt not found - skipping injection."); sys.exit(0)
+          src = target.read_text(encoding="utf-8")
+          new = "private val parts: List<String> = listOf(" + ", ".join(
+              '"' + p + '"' for p in parts) + ")"
+          out, n = re.subn(r"private val parts: List<String> = emptyList\(\)", new, src, count=1)
+          if n == 0:
+              print("Injection slot not found - skipping (app keeps free-source mode)."); sys.exit(0)
+          target.write_text(out, encoding="utf-8")
+          print("TMDB key injected as %d obfuscated segments." % len(parts))
+          PYEOF
       - name: Run Android Unit Tests & Assemble Release APKs
         shell: bash
         env:
