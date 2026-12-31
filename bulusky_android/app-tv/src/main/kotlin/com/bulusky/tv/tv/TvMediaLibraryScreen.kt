@@ -377,9 +377,6 @@ fun TvMediaLibraryScreen(
     var items by TvLibraryScanHolder.items
     var statusText by TvLibraryScanHolder.statusText
     var isScanning by TvLibraryScanHolder.isScanning
-    var scanJob: Job?
-        get() = TvLibraryScanHolder.scanJob
-        set(value) { TvLibraryScanHolder.scanJob = value }
     // WebDAV 目录缓存跨扫描复用（ETag/修改时间校验，进程内 LRU）。
     val webDavDirCache = TvWebDavSharedCache.cache
     var showMountManager by remember { mutableStateOf(initialShowMountManager) }
@@ -723,7 +720,7 @@ fun TvMediaLibraryScreen(
             return
         }
         if (fullRefresh) TvLibraryScanHolder.displayCount = 0
-        scanJob = scope.launch {
+        TvLibraryScanHolder.scanJob = scope.launch {
             isScanning = true
             // 扫描内存瘦身（v28）：刮削暂停、海报位图缓存释放、
             // 目录缓存禁止整库序列化；墙面冻结只留首窗，绝不
@@ -1631,7 +1628,7 @@ fun TvMediaLibraryScreen(
                     if (isScanning) {
                         TvActionCapsule("取消扫描") {
                         TvMountScanGate.cancel()
-                        scanJob?.cancel()
+                        TvLibraryScanHolder.scanJob?.cancel()
                     }
                     } else {
                         TvActionCapsule("刷新扫描") { triggerScan(fullRefresh = true) }
