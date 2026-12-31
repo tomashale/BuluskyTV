@@ -1557,8 +1557,7 @@ fun TvMediaLibraryScreen(
                             duplicateMount.displayName() + "），未重复添加"
                         editingMount = null
                         showMountManager = true
-                        return@let
-                    }
+                    } else {
                     val previous = mounts.firstOrNull { it.id == saved.id }
                     if (previous != null &&
                         (previous.username != saved.username ||
@@ -1577,6 +1576,7 @@ fun TvMediaLibraryScreen(
                     editingMount = null
                     showMountManager = false
                     triggerScan(next, onlyMountId = saved.id)
+                    }
                 }
             )
         }
