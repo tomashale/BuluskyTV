@@ -455,7 +455,7 @@ fun PlayerControlsOverlay(
     }
 
     if (showStats) {
-        val exo = player()
+        val exo = runCatching { adapter.getOrCreatePlayer() }.getOrNull()
         val vf = exo?.videoFormat
         val af = exo?.audioFormat
         Text(

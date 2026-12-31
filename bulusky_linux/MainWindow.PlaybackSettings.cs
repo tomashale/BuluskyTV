@@ -159,14 +159,14 @@ public partial class MainWindow
             if (track.TrackType == LibVLCSharp.Shared.TrackType.Video)
             {
                 var v = track.Data.Video;
-                lines.Add($"视频 {v.Width}x{v.Height} {track.CodecName}");
+                lines.Add($"视频 {v.Width}x{v.Height}");
                 if (v.FrameRateDen > 0)
                     lines.Add($"帧率 {(double)v.FrameRateNum / v.FrameRateDen:0.00} fps");
             }
             else if (track.TrackType == LibVLCSharp.Shared.TrackType.Audio)
             {
                 var a = track.Data.Audio;
-                lines.Add($"音频 {track.CodecName} {a.Channels} 声道 {a.Rate} Hz");
+                lines.Add($"音频 {a.Channels} 声道 {a.Rate} Hz");
             }
         }
         // LibVLC 统计：InputBitrate/DemuxBitrate 单位为 bytes/s 量级，
@@ -175,7 +175,7 @@ public partial class MainWindow
         lines.Add($"输入码率 {stats.InputBitrate * 8 / 1000:0} kbps");
         lines.Add($"解复用码率 {stats.DemuxBitrate * 8 / 1000:0} kbps");
         lines.Add($"已解码视频帧 {stats.DecodedVideo}，已显示 {stats.DisplayedPictures}");
-        lines.Add($"丢失音频缓冲 {stats.LostAbuffers}，丢失图片 {stats.LostPictures}");
+        lines.Add($"丢失图片 {stats.LostPictures}");
         StatsText.Text = string.Join("\n", lines);
     }
 }
