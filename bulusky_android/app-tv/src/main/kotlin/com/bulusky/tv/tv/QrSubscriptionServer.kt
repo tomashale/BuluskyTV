@@ -1499,8 +1499,9 @@ class QrSubscriptionServer private constructor(
                 val url = params["url"].orEmpty().trim()
                 val replace = params["replace"] == "1"
                 when {
-                    url.isEmpty() || !PlaybackUrlSafety.isHttpUrl(url) ->
-                        "请输入有效的订阅链接（http/https）" to true
+                    url.isEmpty() || !(PlaybackUrlSafety.isHttpUrl(url) ||
+                        TvPlaylistFormats.isAllowedStreamUrl(url)) ->
+                        "请输入有效的订阅链接（http/https/rtsp/rtmp）" to true
                     else -> {
                         val err = runCatching {
                             h.onSubscription(name, url, replace)
@@ -1552,14 +1553,29 @@ class QrSubscriptionServer private constructor(
                     else org.json.JSONArray(content)
                     true
                 }.getOrDefault(false)
+                val supportedExts = setOf(
+                    "txt", "m3u", "m3u8", "json", "pls", "xspf", "xml",
+                    "asx", "wax", "wvx", "wmx", "wpl", "opml",
+                    "csv", "tsv", "yaml", "yml"
+                )
+                // 新格式先真解析校验（XXE 安全、协议白名单在解析器内），
+                // 解析出 0 频道诚实拒绝，不把坏文件存进电视。
+                val sniffed = if (ext in supportedExts &&
+                    ext !in setOf("txt", "m3u", "m3u8", "json")
+                ) runCatching { TvPlaylistFormats.parse(content) }
+                    .getOrNull() else null
                 when {
                     content.isBlank() -> "请选择源文件" to true
-                    ext !in setOf("txt", "m3u", "m3u8", "json") ->
-                        "不支持的文件格式（仅 txt / m3u / m3u8 / json），未导入" to true
+                    ext !in supportedExts ->
+                        "不支持的文件格式（支持 txt/m3u/m3u8/json/pls/xspf/xml/asx/wpl/opml/csv/yaml 等），未导入" to true
                     content.length > 2 * 1024 * 1024 ->
                         "源文件过大（上限 2MB），未导入" to true
                     looksJson && !jsonOk ->
                         "JSON 源文件解析失败，未导入" to true
+                    sniffed != null && sniffed.isEmpty() ->
+                        "文件里没有可识别的频道地址（或地址协议不支持），未导入" to true
+                    sniffed == null && ext !in setOf("txt", "m3u", "m3u8", "json") ->
+                        "文件内容与扩展名不符，未导入" to true
                     !content.contains("://") ->
                         "文件里没有可识别的频道地址，未导入" to true
                     else -> {
@@ -1660,6 +1676,12 @@ class QrSubscriptionServer private constructor(
                               name="${escapeHtml(item.key)}" value="1"$checked />
                               <span class="track"></span></label>"""
                         }
+                        "text" -> """<input type="text" inputmode="url"
+                            autocomplete="off" autocapitalize="off"
+                            autocorrect="off" spellcheck="false"
+                            name="${escapeHtml(item.key)}"
+                            value="${escapeHtml(item.value)}"
+                            placeholder="https://proxy.example.com/" />"""
                         "range" -> """<input type="range" min="0" max="100" step="10"
                             name="${escapeHtml(item.key)}"
                             value="${escapeHtml(item.value)}" />"""
@@ -1790,7 +1812,7 @@ class QrSubscriptionServer private constructor(
                 <div class="body">$mountForms</div>
               </details>
               <details class="card">
-                <summary>导入本地源文件<span class="hint">txt / m3u / json</span><span class="chev"></span></summary>
+                <summary>导入本地源文件<span class="hint">txt / m3u / json / pls / xml 等</span><span class="chev"></span></summary>
                 <div class="body">
                   <form method="POST" action="/manage/file" enctype="multipart/form-data">
                     <input type="hidden" name="token" value="$t" />
@@ -1798,7 +1820,7 @@ class QrSubscriptionServer private constructor(
                     <input name="name" autocomplete="off" placeholder="可不填，用文件名" />
                     <label>源文件</label>
                     <div class="file">
-                      <input type="file" name="file" accept=".txt,.m3u,.m3u8,.json,text/plain,application/json" required />
+                      <input type="file" name="file" accept=".txt,.m3u,.m3u8,.json,.pls,.xspf,.xml,.asx,.wax,.wvx,.wmx,.wpl,.opml,.csv,.tsv,.yaml,.yml,text/plain,application/json,application/xml,text/xml" required />
                     </div>
                     <button type="submit">上传到电视</button>
                   </form>

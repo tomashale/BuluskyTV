@@ -1015,6 +1015,40 @@ private fun TvLiveExperienceScreen(
     var hdrPassthrough by remember { mutableStateOf(prefs.getBoolean("pref_hdr_passthrough", true)) }
     var autoFailover by remember { mutableStateOf(true) } // 内部默认强制开，忽略旧偏好
     var useUpdateMirror by remember { mutableStateOf(prefs.getBoolean("pref_update_mirror", true)) }
+    // 高级兼容（bulusky_compat，播放器/拉取层同读）：硬解解码器、
+    // GitHub 代理、DNS、RTSP 传输。
+    val compatPrefs = remember {
+        context.getSharedPreferences("bulusky_compat", Context.MODE_PRIVATE)
+    }
+    var hwDecoderName by remember {
+        mutableStateOf(compatPrefs.getString("pref_hw_decoder", "") ?: "")
+    }
+    val hwDecoderOptions = remember {
+        Media3PlayerAdapter.listHardwareVideoDecoders()
+    }
+    var githubProxyMode by remember {
+        mutableStateOf(
+            compatPrefs.getString("pref_github_proxy", null)
+                ?: if (useUpdateMirror) "ghfast" else "direct")
+    }
+    var githubProxyCustom by remember {
+        mutableStateOf(
+            compatPrefs.getString("pref_github_proxy_custom", "") ?: "")
+    }
+    var dnsMode by remember {
+        mutableStateOf(compatPrefs.getString("pref_dns_mode", "system") ?: "system")
+    }
+    var rtspTcp by remember {
+        mutableStateOf(compatPrefs.getBoolean("pref_rtsp_tcp", true))
+    }
+    fun saveCompatProxy(mode: String, custom: String = githubProxyCustom) {
+        githubProxyMode = mode
+        githubProxyCustom = custom
+        useUpdateMirror = mode != "direct"
+        compatPrefs.edit().putString("pref_github_proxy", mode)
+            .putString("pref_github_proxy_custom", custom).apply()
+        prefs.edit().putBoolean("pref_update_mirror", useUpdateMirror).apply()
+    }
     var pinLockEnabled by remember { mutableStateOf(TvPinLockManager.isEnabled(context)) }
     var cacheSizeBytes by remember { mutableLongStateOf(CacheCleaner.getCacheSizeBytes(context)) }
     var epgUrl by remember { mutableStateOf(getEncryptedPref("pref_epg_url") ?: "https://epg.112114.xyz/pp.xml.gz") }
@@ -3279,6 +3313,32 @@ private fun TvLiveExperienceScreen(
                 Triple(items, detectedEpg, "")
             }
         }
+        // HLS 播放清单本身（订阅链接直指 .m3u8 流）：整链即一个频道，
+        // 不把分片当频道。名称取主机名，用户可在频道管理改名。
+        val lowerAll = content.lowercase()
+        if ((lowerAll.contains("#ext-x-stream-inf") ||
+                lowerAll.contains("#ext-x-targetduration")) &&
+            !baseUrl.isNullOrBlank() && TvPlaylistFormats.isAllowedStreamUrl(baseUrl)
+        ) {
+            val host = runCatching { java.net.URI(baseUrl).host }.getOrNull()
+                .orEmpty().ifBlank { "直播流" }
+            return Triple(
+                listOf(makeItem(0, host, "默认分组", baseUrl, "", "", emptyMap())),
+                null, ""
+            )
+        }
+        // PLS/XSPF/ASX/WPL/OPML/通用XML/CSV/TSV/YAML：内容嗅探解析，
+        // 协议白名单与条目上限在解析器内把关；空表整次判失败保旧表。
+        TvPlaylistFormats.parse(content, baseUrl)?.let { parsed ->
+            if (parsed.isEmpty()) {
+                return Triple(null, null, "未解析到可用频道（格式不支持或地址不合法），已保留原频道列表")
+            }
+            return Triple(
+                parsed.mapIndexed { index, e ->
+                    makeItem(index, e.name, e.group, e.url, "", e.logo, e.headers)
+                }, null, ""
+            )
+        }
         val lower = content.lowercase()
         val isM3u = lower.contains("#extinf") || lower.contains("#extm3u")
         val isTxt = !isM3u && (
@@ -3427,9 +3487,18 @@ private fun TvLiveExperienceScreen(
         ) {
             normalized = "http://$normalized"
         }
-        val mirrors = if (useUpdateMirror) {
-            listOf("https://ghfast.top/", "https://gh-proxy.com/")
-        } else emptyList()
+        val mirrors = when (githubProxyMode) {
+            "ghfast" -> listOf(
+                "https://ghfast.top/", "https://gh-proxy.com/")
+            "ghproxy" -> listOf(
+                "https://gh-proxy.com/", "https://ghfast.top/")
+            "custom" -> listOfNotNull(
+                githubProxyCustom.trim()
+                    .takeIf { it.startsWith("https://") }
+                    ?.let { if (it.endsWith("/")) it else "$it/" },
+                "https://ghfast.top/")
+            else -> emptyList()
+        }
         fun mirrorsFor(url: String): List<String> =
             // 含凭据类参数的地址永不走第三方镜像（防 token/key/auth 泄露）。
             if (url.contains("github", ignoreCase = true) &&
@@ -3444,7 +3513,8 @@ private fun TvLiveExperienceScreen(
             }
             val fetched = runCatching {
                 GithubMirrorFetcher.fetchTextDetailed(
-                    normalized, mirrorsFor(normalized)
+                    normalized, mirrorsFor(normalized),
+                    preferMirror = githubProxyMode != "direct"
                 )
             }.getOrElse { err ->
                 return Triple(
@@ -3455,9 +3525,31 @@ private fun TvLiveExperienceScreen(
             // 相对播放地址按重定向后的最终地址解析。
             return parsePlaylistContent(fetched.body, sub.id, baseUrl = fetched.finalUrl)
         }
+        // 直播流直链订阅（rtsp/rtmp 等单频道）：整链即一个频道。
+        if (TvPlaylistFormats.isAllowedStreamUrl(normalized) &&
+            !normalized.startsWith("http://") && !normalized.startsWith("https://") &&
+            !normalized.contains("\n")
+        ) {
+            val host = runCatching { java.net.URI(normalized).host }.getOrNull()
+                .orEmpty().ifBlank { sub.name }
+            return Triple(
+                listOf(
+                    TvChannelItem(
+                        id = "${sub.id}_0_" + (host + normalized).hashCode(),
+                        name = sub.name.ifBlank { host },
+                        group = "默认分组",
+                        url = normalized,
+                        sourceId = sub.id,
+                        stableKey = stableKeyOf(sub.id, "", sub.name.ifBlank { host })
+                    )
+                ), null, ""
+            )
+        }
         if (normalized.contains("#EXTINF", ignoreCase = true) ||
             normalized.contains("://") || normalized.trimStart().startsWith("{") ||
-            normalized.trimStart().startsWith("[")
+            normalized.trimStart().startsWith("[") ||
+            normalized.trimStart().startsWith("<") ||
+            normalized.contains("[playlist]", ignoreCase = true)
         ) {
             return parsePlaylistContent(normalized, sub.id)
         }
@@ -4405,8 +4497,28 @@ private fun TvLiveExperienceScreen(
                         listOf("1" to "1 小时", "3" to "3 小时", "6" to "6 小时",
                             "12" to "12 小时", "24" to "24 小时"),
                         subIntervalHours.toString()),
-                    ManageSettingItem("mirror", "更新镜像", "网络与缓存", "toggle",
-                        value = if (useUpdateMirror) "1" else "0")
+                    ManageSettingItem("hw_decoder", "硬解解码器", "播放与画质",
+                        "select",
+                        listOf("" to "自动") +
+                            hwDecoderOptions.map { it to it },
+                        hwDecoderName),
+                    ManageSettingItem("rtsp", "RTSP 传输", "播放与画质",
+                        "select",
+                        listOf("tcp" to "TCP", "udp" to "UDP"),
+                        if (rtspTcp) "tcp" else "udp"),
+                    ManageSettingItem("proxy", "GitHub 代理", "网络与缓存",
+                        "select",
+                        listOf("direct" to "直连", "ghfast" to "ghfast",
+                            "ghproxy" to "gh-proxy", "custom" to "自定义"),
+                        githubProxyMode),
+                    ManageSettingItem("proxy_custom", "自定义代理前缀",
+                        "网络与缓存", "text", value = githubProxyCustom),
+                    ManageSettingItem("dns", "DNS 服务", "网络与缓存",
+                        "select",
+                        listOf("system" to "系统", "aliyun" to "阿里",
+                            "google" to "Google",
+                            "cloudflare" to "Cloudflare"),
+                        dnsMode)
                 )
             },
             onSettings = { params ->
@@ -4480,8 +4592,34 @@ private fun TvLiveExperienceScreen(
                         subIntervalHours = value
                         prefs.edit().putInt("pref_sub_interval_hours", value).apply()
                     }
-                    useUpdateMirror = params["mirror"] == "1"
-                    prefs.edit().putBoolean("pref_update_mirror", useUpdateMirror).apply()
+                    params["hw_decoder"]?.let { value ->
+                        if (value.isEmpty() || value in hwDecoderOptions) {
+                            hwDecoderName = value
+                            compatPrefs.edit()
+                                .putString("pref_hw_decoder", value).apply()
+                            playerAdapter.applyCompatSettings()
+                        }
+                    }
+                    params["rtsp"]?.let { value ->
+                        rtspTcp = value != "udp"
+                        compatPrefs.edit()
+                            .putBoolean("pref_rtsp_tcp", rtspTcp).apply()
+                    }
+                    params["proxy"]?.takeIf {
+                        it in listOf("direct", "ghfast", "ghproxy", "custom")
+                    }?.let { mode ->
+                        val custom = params["proxy_custom"]?.trim()
+                            ?.takeIf { it.startsWith("https://") }
+                            ?: githubProxyCustom
+                        saveCompatProxy(mode, custom)
+                    }
+                    params["dns"]?.takeIf {
+                        it in listOf("system", "aliyun", "google", "cloudflare")
+                    }?.let { value ->
+                        dnsMode = value
+                        compatPrefs.edit()
+                            .putString("pref_dns_mode", value).apply()
+                    }
                     statusNotice = "手机已更新电视设置"
                 }
                 null
@@ -5798,7 +5936,13 @@ private fun TvLiveExperienceScreen(
                 tmdbHasUserKey = tmdbHasUserKey,
                 tmdbBuiltInKey = TvMetadataScraper.builtInKeyInjected(),
                 scrapeStatusText = scrapeStatusText,
-                logoStyle = if (logoStyle == "classic") "经典版" else "星空版"
+                logoStyle = if (logoStyle == "classic") "经典版" else "星空版",
+                hwDecoderName = hwDecoderName,
+                hwDecoderOptions = hwDecoderOptions,
+                githubProxyMode = githubProxyMode,
+                githubProxyCustom = githubProxyCustom,
+                dnsMode = dnsMode,
+                rtspTcp = rtspTcp
             ),
             pairingCodeProvider = pairingCodeProvider,
             securityRevealTick = securityRevealTick,
@@ -5948,8 +6092,38 @@ private fun TvLiveExperienceScreen(
                 }, "BuluskyClearCache").start()
             },
             onToggleUpdateMirror = {
-                useUpdateMirror = !useUpdateMirror
-                prefs.edit().putBoolean("pref_update_mirror", useUpdateMirror).apply()
+                saveCompatProxy(if (useUpdateMirror) "direct" else "ghfast")
+            },
+            onCycleHwDecoder = {
+                val options = listOf("") + hwDecoderOptions
+                val idx = options.indexOf(hwDecoderName)
+                    .let { if (it >= 0) it else 0 }
+                hwDecoderName = options[(idx + 1) % options.size]
+                compatPrefs.edit()
+                    .putString("pref_hw_decoder", hwDecoderName).apply()
+                playerAdapter.applyCompatSettings()
+                statusNotice = "硬解解码器：" +
+                    hwDecoderName.ifBlank { "自动" }
+            },
+            onSelectGithubProxy = { mode -> saveCompatProxy(mode) },
+            onSaveGithubProxyCustom = { value ->
+                if (value.startsWith("https://") &&
+                    value.removePrefix("https://")
+                        .substringBefore('/').contains('.')
+                ) {
+                    saveCompatProxy("custom", value)
+                    statusNotice = "自定义代理已保存"
+                } else {
+                    statusNotice = "代理前缀须为 https 地址，未保存"
+                }
+            },
+            onSelectDns = { mode ->
+                dnsMode = mode
+                compatPrefs.edit().putString("pref_dns_mode", mode).apply()
+            },
+            onSelectRtspTcp = { tcp ->
+                rtspTcp = tcp
+                compatPrefs.edit().putBoolean("pref_rtsp_tcp", tcp).apply()
             },
             onToggleSubAutoUpdate = {
                 subAutoUpdate = true // 内部默认强制开

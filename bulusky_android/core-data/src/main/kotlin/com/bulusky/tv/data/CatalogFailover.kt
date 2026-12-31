@@ -21,8 +21,11 @@ object GithubMirrorFetcher {
     private const val MAX_REDIRECTS = 5
     private const val MAX_BODY_BYTES = 64 * 1024 * 1024
 
-    fun buildCandidateUrls(url: String, mirrorPrefixes: List<String>): List<String> {
-        val result = mutableListOf(url)
+    fun buildCandidateUrls(
+        url: String, mirrorPrefixes: List<String>,
+        preferMirror: Boolean = false
+    ): List<String> {
+        val result = mutableListOf<String>()
         val isGithub = url.startsWith("https://raw.githubusercontent.com/") ||
             url.startsWith("https://github.com/")
         if (isGithub) {
@@ -34,7 +37,9 @@ object GithubMirrorFetcher {
                 }
             }
         }
-        return result
+        // 用户选定代理时镜像优先、直连兜底；未选时直连优先、镜像兜底。
+        return if (preferMirror && result.isNotEmpty()) result + url
+        else listOf(url) + result
     }
 
     /** 拉取结果：正文 + 实际命中的候选 + 重定向后的最终地址（相对地址解析用）。 */
@@ -44,22 +49,25 @@ object GithubMirrorFetcher {
         url: String,
         mirrorPrefixes: List<String> = emptyList(),
         connectTimeoutMs: Int = 10_000,
-        readTimeoutMs: Int = 15_000
+        readTimeoutMs: Int = 15_000,
+        preferMirror: Boolean = false
     ): Pair<String, String> =
-        fetchTextDetailed(url, mirrorPrefixes, connectTimeoutMs, readTimeoutMs)
+        fetchTextDetailed(
+            url, mirrorPrefixes, connectTimeoutMs, readTimeoutMs, preferMirror)
             .let { it.body to it.candidate }
 
     fun fetchTextDetailed(
         url: String,
         mirrorPrefixes: List<String> = emptyList(),
         connectTimeoutMs: Int = 10_000,
-        readTimeoutMs: Int = 15_000
+        readTimeoutMs: Int = 15_000,
+        preferMirror: Boolean = false
     ): FetchResult {
         if (!PlaybackUrlSafety.isHttpUrl(url)) {
             throw IllegalArgumentException("订阅地址不合法，已拒绝拉取")
         }
         val errors = mutableListOf<String>()
-        for ((index, candidate) in buildCandidateUrls(url, mirrorPrefixes).withIndex()) {
+        for ((index, candidate) in buildCandidateUrls(url, mirrorPrefixes, preferMirror).withIndex()) {
             runCatching {
                 fetchTextFollowingRedirects(candidate, connectTimeoutMs, readTimeoutMs)
             }.onSuccess { (body, finalUrl) ->

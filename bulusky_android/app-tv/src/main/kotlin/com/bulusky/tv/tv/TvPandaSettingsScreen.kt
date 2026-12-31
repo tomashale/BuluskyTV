@@ -218,7 +218,14 @@ data class PandaSettingsState(
     val tmdbBuiltInKey: Boolean = false,
     val scrapeStatusText: String = "",
     // Logo 风格："经典版"（默认，无光晕素材）/ "星空版"（素材自带辉光，可选）。
-    val logoStyle: String = "经典版"
+    val logoStyle: String = "经典版",
+    // 高级兼容：硬解解码器（空=自动）/可选列表、GitHub 代理、DNS、RTSP。
+    val hwDecoderName: String = "",
+    val hwDecoderOptions: List<String> = emptyList(),
+    val githubProxyMode: String = "direct",
+    val githubProxyCustom: String = "",
+    val dnsMode: String = "system",
+    val rtspTcp: Boolean = true
 )
 
 enum class PandaSubPage {
@@ -3324,7 +3331,12 @@ fun TvPandaSettingsScreen(
     // Logo 风格直选："星空版"/"经典版"，协调者落盘并即时刷新顶栏/启动页/关于页。
     onSelectLogoStyle: (String) -> Unit = {},
     // 主屏定位分类：枚举名（可带 #tick 后缀重复定位同一分类），null 不定位。
-    initialCategory: String? = null
+    initialCategory: String? = null,
+    onCycleHwDecoder: () -> Unit = {},
+    onSelectGithubProxy: (String) -> Unit = {},
+    onSaveGithubProxyCustom: (String) -> Unit = {},
+    onSelectDns: (String) -> Unit = {},
+    onSelectRtspTcp: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -3863,6 +3875,22 @@ fun TvPandaSettingsScreen(
                                         checked = state.autoPlayNext,
                                         onToggle = onToggleAutoPlayNext
                                     )
+                                    SetActionRow(
+                                        title = "硬解解码器",
+                                        rightText = state.hwDecoderName
+                                            .ifBlank { "自动" },
+                                        onClick = onCycleHwDecoder
+                                    )
+                                    SetChipRow(
+                                        title = "RTSP 传输",
+                                        options = listOf("TCP", "UDP"),
+                                        selectedIndex =
+                                            if (state.rtspTcp) 0 else 1,
+                                        fillChips = true,
+                                        onSelect = { index ->
+                                            onSelectRtspTcp(index == 0)
+                                        }
+                                    )
                                 }
                             }
                             SettingsCategory.SUBSCRIPTION -> {
@@ -4099,6 +4127,78 @@ fun TvPandaSettingsScreen(
                                             )
                                         ),
                                         onClick = onRefreshEpg
+                                    )
+                                    SetChipRow(
+                                        title = "GitHub 代理",
+                                        options = listOf(
+                                            "直连", "ghfast",
+                                            "gh-proxy", "自定义"),
+                                        selectedIndex = listOf(
+                                            "direct", "ghfast",
+                                            "ghproxy", "custom")
+                                            .indexOf(state.githubProxyMode)
+                                            .let { if (it >= 0) it else 0 },
+                                        fillChips = true,
+                                        onSelect = { index ->
+                                            onSelectGithubProxy(listOf(
+                                                "direct", "ghfast",
+                                                "ghproxy", "custom")[index])
+                                        }
+                                    )
+                                    if (state.githubProxyMode == "custom") {
+                                        var proxyInput by remember {
+                                            mutableStateOf(
+                                                state.githubProxyCustom)
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment =
+                                                Alignment.CenterVertically,
+                                            horizontalArrangement =
+                                                Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            TvTextInputField(
+                                                value = proxyInput,
+                                                onValueChange = {
+                                                    proxyInput = it
+                                                },
+                                                label = "自定义代理前缀",
+                                                modifier = Modifier.weight(1f),
+                                                placeholder =
+                                                    "https://proxy.example.com/",
+                                                kind = TvKeyboardKind.TEXT,
+                                                crossScreenEnabled = true,
+                                                onDone = {
+                                                    onSaveGithubProxyCustom(
+                                                        proxyInput.trim())
+                                                }
+                                            )
+                                            PandaPillButton(
+                                                label = "保存代理",
+                                                highlighted = true,
+                                                onClick = {
+                                                    onSaveGithubProxyCustom(
+                                                        proxyInput.trim())
+                                                }
+                                            )
+                                        }
+                                    }
+                                    SetChipRow(
+                                        title = "DNS 服务",
+                                        options = listOf(
+                                            "系统", "阿里",
+                                            "Google", "Cloudflare"),
+                                        selectedIndex = listOf(
+                                            "system", "aliyun",
+                                            "google", "cloudflare")
+                                            .indexOf(state.dnsMode)
+                                            .let { if (it >= 0) it else 0 },
+                                        fillChips = true,
+                                        onSelect = { index ->
+                                            onSelectDns(listOf(
+                                                "system", "aliyun",
+                                                "google", "cloudflare")[index])
+                                        }
                                     )
                                     val cacheMb = String.format(
                                         Locale.US, "%.1f MB",

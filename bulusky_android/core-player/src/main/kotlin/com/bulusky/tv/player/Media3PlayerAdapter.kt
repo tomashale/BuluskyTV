@@ -25,6 +25,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.bulusky.tv.core.Channel
 import com.bulusky.tv.core.DiagnosticsEngine
@@ -292,6 +293,23 @@ class Media3PlayerAdapter(
             }
         }
 
+        /** 本机硬件视频解码器名（MediaCodecList 真枚举，供设置选择）。 */
+        fun listHardwareVideoDecoders(): List<String> = runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { info ->
+                    !info.isEncoder && info.supportedTypes.any {
+                        it.startsWith("video/")
+                    } && if (Build.VERSION.SDK_INT >= 29) {
+                        info.isHardwareAccelerated
+                    } else {
+                        val n = info.name.lowercase()
+                        !n.startsWith("c2.android.") &&
+                            !n.startsWith("omx.google.")
+                    }
+                }
+                .map { it.name }.distinct().sorted()
+        }.getOrDefault(emptyList())
+
         const val DEFAULT_USER_AGENT = "BuluskyTV/1.0 (Android)"
 
         /** 403/428 被拒时重试用的浏览器式 UA（只换 UA，其余请求头规则不变）。 */
@@ -313,6 +331,7 @@ class Media3PlayerAdapter(
     private val cookieJar = InMemoryCookieJar()
 
     private val baseOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(CompatDns(context))
         .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(true)
@@ -407,14 +426,23 @@ class Media3PlayerAdapter(
                 if (softPreferred) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
                 else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
             )
-        if (softPreferred) {
-            factory.setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-                val all = MediaCodecUtil.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+        factory.setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            val all = MediaCodecUtil.getDecoderInfos(
+                mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+            if (softPreferred) {
                 val soft = all.filter {
                     val n = it.name.lowercase()
-                    n.startsWith("c2.android.") || n.startsWith("omx.google.") || n.contains("ffmpeg")
+                    n.startsWith("c2.android.") || n.startsWith("omx.google.") ||
+                        n.contains("ffmpeg")
                 }
                 if (soft.isNotEmpty()) soft + all.filter { it !in soft } else all
+            } else {
+                // 用户选定硬解解码器优先（不在本机列表则忽略，保底原顺序）。
+                val preferred = context.getSharedPreferences(
+                    "bulusky_compat", Context.MODE_PRIVATE)
+                    .getString("pref_hw_decoder", "") ?: ""
+                val hit = all.firstOrNull { it.name == preferred }
+                if (hit != null) listOf(hit) + all.filter { it != hit } else all
             }
         }
         return factory
@@ -427,6 +455,11 @@ class Media3PlayerAdapter(
         // getOrCreatePlayer 内恢复外部监听与播放约束（倍速/清晰度/HDR/音轨开关）
         getOrCreatePlayer()
     }
+    /** 高级兼容设置（解码器等）变更后重建播放器使选择器生效。 */
+    fun applyCompatSettings() {
+        if (exoPlayer != null) rebuildPlayer(softwareMode)
+    }
+
     private var autoSkipIntroOutroEnabled: Boolean = false
     private var introAutoSkipConsumed: Boolean = false
     private var outroAutoSkipConsumed: Boolean = false
@@ -1201,8 +1234,19 @@ class Media3PlayerAdapter(
                 )
             )
         }
-        val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
-            .createMediaSource(mediaItemBuilder.build())
+        val mediaItem = mediaItemBuilder.build()
+        val mediaSource = if (channel.streamUrl.startsWith(
+                "rtsp://", ignoreCase = true)) {
+            // RTSP 真接 media3-rtsp：TCP/UDP 由高级兼容设置控制。
+            val useTcp = context.getSharedPreferences(
+                "bulusky_compat", Context.MODE_PRIVATE)
+                .getBoolean("pref_rtsp_tcp", true)
+            RtspMediaSource.Factory().setForceUseRtpTcp(useTcp)
+                .createMediaSource(mediaItem)
+        } else {
+            DefaultMediaSourceFactory(dataSourceFactory)
+                .createMediaSource(mediaItem)
+        }
 
         player.stop()
         player.clearMediaItems()
