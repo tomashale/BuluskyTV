@@ -2511,7 +2511,7 @@ private fun TvLiveExperienceScreen(
                             val result = TvWebDavScanner.scanIncremental(
                                 mount.toWebDavConfig(),
                                 maxDepth = 10,
-                                concurrency = 6,
+                                concurrency = 4,
                                 maxDirs = 100_000,
                                 cache = webDavDirCache,
                                 context = context

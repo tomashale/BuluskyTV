@@ -1936,6 +1936,7 @@ private fun MountsContent(
     var localReselectId by remember { mutableStateOf<String?>(null) }
     var localRenameEntry by remember { mutableStateOf<PandaMountEntry?>(null) }
     var localActionError by remember { mutableStateOf("") }
+    var rescanNotice by remember { mutableStateOf("") }
     // 本地挂载重新选择目录（设置页硬拦截表单编辑，防毁 SAF URI）。
     val localDirLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -2097,6 +2098,13 @@ private fun MountsContent(
                     }
                 }
                 Spacer(modifier = Modifier.height(14.dp))
+                if (rescanNotice.isNotBlank()) {
+                    Text(
+                        text = rescanNotice,
+                        color = Color(0xFF67E8F9), fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
                 if (localActionError.isNotBlank()) {
                     Text(
                         text = localActionError,
@@ -2110,7 +2118,7 @@ private fun MountsContent(
                             "重新探测"
                         } else "重新扫描",
                         highlighted = true,
-                        onClick = { onRescanMount(detailEntry.id) }
+                        onClick = { rescanNotice = "正在扫描，完成后此处状态会更新"; onRescanMount(detailEntry.id) }
                     )
                     if (detailEntry.typeKey == "local") {
                         PandaPillButton(
@@ -2363,6 +2371,12 @@ private fun MountsContent(
             // ---- 已有挂载列表（默认页） ----
             Column(modifier = Modifier.fillMaxSize()) {
                 SetSectionLabel("已保存挂载（${mountEntries.size}）")
+                if (rescanNotice.isNotBlank()) {
+                    Text(
+                        text = rescanNotice,
+                        color = Color(0xFF67E8F9), fontSize = 13.sp
+                    )
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -2446,7 +2460,7 @@ private fun MountsContent(
                                             "重新探测"
                                         } else "重新扫描",
                                         highlighted = true,
-                                        onClick = { onRescanMount(entry.id) }
+                                        onClick = { rescanNotice = "正在扫描，完成后此处状态会更新"; onRescanMount(entry.id) }
                                     )
                                     if (entry.typeKey == "local") {
                                         PandaPillButton(
