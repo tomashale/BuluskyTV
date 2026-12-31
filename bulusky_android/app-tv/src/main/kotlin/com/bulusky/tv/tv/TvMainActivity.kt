@@ -8349,8 +8349,8 @@ private fun TvChannelPosterCard(
     // 滚动频道行实心半透明（不上折射玻璃，保滚动帧率）；单一青色焦点框。
     Box(
         modifier = modifier
-            .width(216.dp)
-            .height(118.dp)
+            .width(160.dp)
+            .height(100.dp)
             .graphicsLayer { val sc = if (active) 1.06f else 1f; scaleX = sc; scaleY = sc }
             .clip(RoundedCornerShape(14.dp))
             .background(
