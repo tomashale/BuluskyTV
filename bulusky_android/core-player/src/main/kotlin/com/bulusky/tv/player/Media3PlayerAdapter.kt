@@ -484,19 +484,50 @@ class Media3PlayerAdapter(
 
     fun getOrCreatePlayer(): ExoPlayer {
         // 缓冲档位真下发 LoadControl：低延迟快起播、流畅大缓冲抗抖动。
-        val durations = when (bufferMode) {
+        val baseDurations = when (bufferMode) {
             "低延迟" -> intArrayOf(3_000, 15_000, 1_000, 2_000)
             "流畅" -> intArrayOf(30_000, 120_000, 5_000, 10_000)
             else -> intArrayOf(15_000, 60_000, 2_500, 5_000)
         }
+        // 按堆上限分档封顶（未开 largeHeap，按 memoryClass）：
+        // prioritizeTime=true 只在 minBuffer 内无视字节上限，
+        // 峰值约等于码率乘 minBuffer；低配盒子压短 minBuffer
+        // 并收紧 targetBytes，防 4K 原盘把堆撑爆 OOM。
+        val am = context.getSystemService(
+            android.app.ActivityManager::class.java
+        )
+        val heapMb = am?.memoryClass ?: 128
+        val lowRam = am?.isLowRamDevice == true
+        val minCapMs: Int
+        val targetBytes: Int
+        when {
+            lowRam || heapMb <= 192 -> {
+                minCapMs = 5_000; targetBytes = 48 * 1024 * 1024
+            }
+            heapMb <= 256 -> {
+                minCapMs = 6_000; targetBytes = 64 * 1024 * 1024
+            }
+            heapMb <= 384 -> {
+                minCapMs = 10_000; targetBytes = 112 * 1024 * 1024
+            }
+            else -> {
+                minCapMs = 12_000; targetBytes = 160 * 1024 * 1024
+            }
+        }
+        val durations = intArrayOf(
+            minOf(baseDurations[0], minCapMs),
+            baseDurations[1],
+            minOf(baseDurations[2], minCapMs - 1_000),
+            minOf(baseDurations[3], minCapMs - 1_000)
+        )
         return exoPlayer ?: ExoPlayer.Builder(context, renderersFactory(softwareMode))
             .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(durations[0], durations[1], durations[2], durations[3])
                     // 高码率片源按字节上限会先于时长触顶导致反复
-                    // 重缓冲；以时长阈值为准，字节上限放宽到 256MB。
-                    .setTargetBufferBytes(256 * 1024 * 1024)
+                    // 重缓冲；以时长阈值为准，字节上限按堆分档。
+                    .setTargetBufferBytes(targetBytes)
                     .setPrioritizeTimeOverSizeThresholds(true)
                     .build()
             )
