@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 模拟组件：无 INTERNET 权限（回环服务不需要），无存储权限，
+     读不到主程序私有目录/打赏/挂载/订阅。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="Bulusky TVBUS Mock" android:allowBackup="false">
+        <service
+            android:name=".TvBusCompanionService"
+            android:exported="true" />
+    </application>
+</manifest>

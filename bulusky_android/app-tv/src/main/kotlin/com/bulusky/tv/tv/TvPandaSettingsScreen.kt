@@ -111,6 +111,7 @@ private enum class SettingsCategory(val label: String) {
     SUBSCRIPTION("订阅与节目单"),
     MOUNTS("影视库与网盘"),
     AUDIO_SUBTITLE("声音与字幕"),
+    TVBUS("TVBUS"),
     THEME("主题"),
     NETWORK("网络与缓存"),
     ABOUT("更新与关于"),
@@ -226,6 +227,12 @@ data class PandaSettingsState(
     val githubProxyCustom: String = "",
     val dnsMode: String = "system",
     val rtspTcp: Boolean = true,
+    // TVBUS 阶段0：只承载状态文案/开关，地址与令牌禁止进状态。
+    val tvBusComponentText: String = "未安装",
+    val tvBusStateText: String = "已禁用",
+    val tvBusRiskAccepted: Boolean = false,
+    val tvBusTrafficText: String = "--",
+    val tvBusErrorText: String = "",
     // 手机推送安装开关（默认关，只能在电视上打开）。
     val apkPushEnabled: Boolean = false
 )
@@ -3339,7 +3346,11 @@ fun TvPandaSettingsScreen(
     onSelectGithubProxy: (String) -> Unit = {},
     onSaveGithubProxyCustom: (String) -> Unit = {},
     onSelectDns: (String) -> Unit = {},
-    onSelectRtspTcp: (Boolean) -> Unit = {}
+    onSelectRtspTcp: (Boolean) -> Unit = {},
+    onTvBusAcceptRisk: (Boolean) -> Unit = {},
+    onTvBusStop: () -> Unit = {},
+    onTvBusRetry: () -> Unit = {},
+    onTvBusUninstall: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -4043,6 +4054,72 @@ fun TvPandaSettingsScreen(
                                             }
                                         )
                                     }
+                                }
+                            }
+                            SettingsCategory.TVBUS -> {
+                                Column(
+                                    modifier = Modifier.width(760.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    SetActionRow(
+                                        title = "组件状态",
+                                        rightText = state.tvBusComponentText,
+                                        modifier = Modifier.recordFocus(
+                                            SettingsCategory.TVBUS,
+                                            contentInitialRequesters.getValue(
+                                                SettingsCategory.TVBUS)
+                                        ).upToCategoryChip(
+                                            categoryChipRequesters.getValue(
+                                                SettingsCategory.TVBUS)),
+                                        onClick = onTvBusRetry
+                                    )
+                                    // 焦点默认落在状态行，不落在启用开关，防误按。
+                                    SetToggleRow(
+                                        title = "启用 TVBUS",
+                                        checked = state.tvBusRiskAccepted,
+                                        onToggle = {
+                                            onTvBusAcceptRisk(!state.tvBusRiskAccepted)
+                                        }
+                                    )
+                                    // 风险说明在启用按钮正下方（老板明确要求，
+                                    // 例外于设置页不放小字说明）。
+                                    Text(
+                                        text = TvBusContract.RISK_TEXT,
+                                        color = SetTextSub,
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp,
+                                        modifier = Modifier.padding(horizontal = 18.dp)
+                                    )
+                                    SetActionRow(
+                                        title = "连接状态",
+                                        rightText = state.tvBusStateText,
+                                        onClick = onTvBusRetry
+                                    )
+                                    SetActionRow(
+                                        title = "上行 / 下行流量",
+                                        rightText = state.tvBusTrafficText,
+                                        onClick = onTvBusRetry
+                                    )
+                                    if (state.tvBusErrorText.isNotBlank()) {
+                                        Text(
+                                            text = state.tvBusErrorText,
+                                            color = SetDanger,
+                                            fontSize = 13.sp,
+                                            modifier = Modifier.padding(horizontal = 18.dp)
+                                        )
+                                    }
+                                    SetActionRow(
+                                        title = "停止 TVBUS",
+                                        rightText = "一键停止",
+                                        onClick = onTvBusStop
+                                    )
+                                    SetActionRow(
+                                        title = "卸载组件",
+                                        rightText = "卸载",
+                                        isDanger = true,
+                                        onClick = onTvBusUninstall
+                                    )
                                 }
                             }
                             SettingsCategory.THEME -> {

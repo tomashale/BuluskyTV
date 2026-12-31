@@ -1003,6 +1003,13 @@ private fun TvLiveExperienceScreen(
     var showAdvancedDiagnostics by remember { mutableStateOf(false) }
     var isFullscreenPreview by remember { mutableStateOf(false) }
     var currentChannelIndex by remember { mutableIntStateOf(0) }
+    // TVBUS 阶段0：控制器+状态（无 SDK/不联网，见 TvBusPhase0.kt）。
+    val tvBusController = remember { TvBusController(context) }
+    var tvBusStatus by remember { mutableStateOf(tvBusController.status) }
+    LaunchedEffect(Unit) {
+        tvBusController.setListener { tvBusStatus = it }
+        tvBusController.probe()
+    }
     var statusNotice by remember {
         mutableStateOf<String?>(
             if (safeMode) {
@@ -2654,6 +2661,15 @@ private fun TvLiveExperienceScreen(
     ) {
         val clean = url.trim()
         if (clean.isEmpty()) return
+        // TVBUS 阶段0：tvbus:// 只经独立组件回环流播放，未授权/未装诚实拒绝，
+        // 不影响其他线路；回环地址不落盘、不进历史。
+        if (TvBusContract.isTvBusUrl(clean)) {
+            val error = tvBusController.startSession(clean) { loopback ->
+                playStreamDirect(loopback, channelName, groupName, tvgId)
+            }
+            if (error != null) statusNotice = error
+            return
+        }
         activeStreamUrl = clean
         runCatching {
         playerAdapter.applyPlaybackPreferences(defaultPlaybackSpeed, adapterResolutionCap(), autoSkipIntroOutro, hdrPassthrough)
@@ -6446,7 +6462,27 @@ private fun TvLiveExperienceScreen(
                 githubProxyMode = githubProxyMode,
                 githubProxyCustom = githubProxyCustom,
                 dnsMode = dnsMode,
-                rtspTcp = rtspTcp
+                rtspTcp = rtspTcp,
+                tvBusComponentText = when (tvBusStatus.component) {
+                    TvBusComponent.NOT_INSTALLED -> "未安装"
+                    TvBusComponent.VERIFY_FAILED -> "校验失败"
+                    TvBusComponent.INSTALLED ->
+                        "已安装" + tvBusStatus.componentVersion.takeIf { it.isNotBlank() }
+                            ?.let { "（$it）" }.orEmpty()
+                },
+                tvBusStateText = when (tvBusStatus.state) {
+                    TvBusState.DISABLED -> "已禁用"
+                    TvBusState.ENABLED_IDLE -> "已启用，未连接"
+                    TvBusState.CONNECTING -> "连接中"
+                    TvBusState.PLAYING -> "运行中"
+                    TvBusState.STOPPING -> "停止中"
+                    TvBusState.FAILED -> "失败"
+                    TvBusState.BLOCKED -> "已阻止"
+                },
+                tvBusRiskAccepted = tvBusStatus.riskAccepted,
+                tvBusTrafficText = if (tvBusStatus.downKbps < 0) "--"
+                    else "上行 ${tvBusStatus.upKbps} / 下行 ${tvBusStatus.downKbps} kbps",
+                tvBusErrorText = tvBusStatus.errorText
             ),
             pairingCodeProvider = pairingCodeProvider,
             securityRevealTick = securityRevealTick,
@@ -6641,6 +6677,13 @@ private fun TvLiveExperienceScreen(
             onSelectRtspTcp = { tcp ->
                 rtspTcp = tcp
                 compatPrefs.edit().putBoolean("pref_rtsp_tcp", tcp).apply()
+            },
+            onTvBusAcceptRisk = { accepted -> tvBusController.acceptRisk(accepted) },
+            onTvBusStop = { tvBusController.stopSession() },
+            onTvBusRetry = { tvBusController.manualRetry(); tvBusController.queryState() },
+            onTvBusUninstall = {
+                runCatching { context.startActivity(tvBusController.uninstallIntent()) }
+                    .onFailure { statusNotice = "未安装 TVBUS 组件" }
             },
             onToggleSubAutoUpdate = {
                 subAutoUpdate = true // 内部默认强制开
