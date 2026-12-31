@@ -2641,8 +2641,8 @@ private fun ChannelManagerScreen(
     val visible = channels
         .filter {
             searchText.isBlank() ||
-                it.name.contains(searchText, ignoreCase = true) ||
-                it.group.contains(searchText, ignoreCase = true)
+                TvPinyin.matches(it.name, searchText) ||
+                TvPinyin.matches(it.group, searchText)
         }
         .sortedWith(compareByDescending<PandaChannelEntry> { it.pinned })
 

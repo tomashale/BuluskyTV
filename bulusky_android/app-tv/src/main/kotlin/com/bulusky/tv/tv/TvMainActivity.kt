@@ -147,6 +147,7 @@ import com.bulusky.tv.data.JsonLiveParser
 import com.bulusky.tv.data.TxtLiveParser
 import com.bulusky.tv.data.MultiSourceChannelAggregator
 import com.bulusky.tv.player.AndroidDeviceDetector
+import com.bulusky.tv.player.BundledTrust
 import com.bulusky.tv.player.Media3PlayerAdapter
 import com.bulusky.tv.tv.ui.BuluskyAmbientBackground
 import com.bulusky.tv.tv.ui.buluskyTvTypography
@@ -473,6 +474,8 @@ class TvMainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // DeviceId 持久化：启动绑定一次（媒体服务器登录/扫描共用）。
         TvMediaServerClient.bindContext(applicationContext)
+        // 自带 CA 合并信任：订阅/挂载 https 在老电视上不再握手失败。
+        Thread { BundledTrust.installAsDefault(applicationContext) }.start()
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
         androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
@@ -1380,7 +1383,7 @@ private fun TvLiveExperienceScreen(
                 val q = searchQuery.trim()
                 if (q.isEmpty()) allChannels.filter { isAllowed(it) }
                 else allChannels.filter {
-                    isAllowed(it) && (it.name.contains(q, ignoreCase = true) || it.group.contains(q, ignoreCase = true))
+                    isAllowed(it) && (TvPinyin.matches(it.name, q) || TvPinyin.matches(it.group, q))
                 }
             }
             else -> when {
@@ -7684,8 +7687,8 @@ private fun TvLiveExperienceScreen(
                 (searchYear == "全部" ||
                     item.year.contains(searchYear)) &&
                 (query.isEmpty() ||
-                    item.title.contains(query, true) ||
-                    item.category.contains(query, true) ||
+                    TvPinyin.matches(item.title, query) ||
+                    TvPinyin.matches(item.category, query) ||
                     item.genre.contains(query, true) ||
                     item.region.contains(query, true) ||
                     item.year.contains(query, true))

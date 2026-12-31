@@ -332,6 +332,16 @@ class Media3PlayerAdapter(
 
     private val baseOkHttpClient: OkHttpClient = OkHttpClient.Builder()
         .dns(CompatDns(context))
+        // 自带 CA + 系统信任合并（老电视根证书过期救 https，绝不全信任）；
+        // 同时装为 HttpsURLConnection 默认，订阅/挂载拉取一并覆盖。
+        .apply {
+            BundledTrust.installAsDefault(context)
+            val factory = BundledTrust.socketFactory(context)
+            val manager = BundledTrust.trustManager(context)
+            if (factory != null && manager != null) {
+                sslSocketFactory(factory, manager)
+            }
+        }
         .cookieJar(cookieJar)
         .followRedirects(true)
         .followSslRedirects(true)
