@@ -6707,6 +6707,10 @@ private fun TvLiveExperienceScreen(
             }
         }
         if (showOverlayBar) {
+          Box(
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .padding(horizontal = 36.dp, vertical = 18.dp)
+          ) {
             TvLiveBottomBar(
                 categories = categories,
                 selectedCategory = selectedCategory,
@@ -6755,6 +6759,7 @@ private fun TvLiveExperienceScreen(
                     showChannelMenu = true
                 }
             )
+          }
         }
     }
 
