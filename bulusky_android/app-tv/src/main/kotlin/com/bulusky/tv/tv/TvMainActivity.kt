@@ -63,6 +63,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -7318,24 +7319,41 @@ private fun TvLiveExperienceScreen(
                     )
                         .padding(
                             end = if (menu == "subtitle" || menu == "audio" || menu == "settings" || menu == "quality") 0.dp else 36.dp,
-                            bottom = if (menu == "subtitle" || menu == "audio" || menu == "settings" || menu == "quality") 36.dp else 0.dp
+                            bottom = if (menu == "settings") 0.dp else if (menu == "subtitle" || menu == "audio" || menu == "quality") 36.dp else 0.dp
                         )
-                        .width(
-                            if (menu == "subtitle" || menu == "audio" || menu == "settings" || menu == "quality") 920.dp else 380.dp
-                        )
-                        .tvGlassSurface(
-                            LocalTvGlassSpec.current, 18,
-                            TvBgElevated.copy(alpha = 0.97f)
+                        .then(
+                            if (menu == "settings") {
+                                Modifier.fillMaxWidth().background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.Black.copy(alpha = 0.55f),
+                                            Color.Black.copy(alpha = 0.88f)
+                                        )
+                                    )
+                                )
+                            } else {
+                                Modifier.width(
+                                    if (menu == "subtitle" || menu == "audio" || menu == "quality") 920.dp else 380.dp
+                                ).tvGlassSurface(
+                                    LocalTvGlassSpec.current, 18,
+                                    TvBgElevated.copy(alpha = 0.97f)
+                                )
+                            }
                         )
                 ) {
                     Column(
-                        modifier = Modifier.padding(20.dp)
+                        modifier = Modifier
+                            .padding(
+                                horizontal = if (menu == "settings") 48.dp else 20.dp,
+                                vertical = if (menu == "settings") 28.dp else 20.dp
+                            )
                             .heightIn(max = 460.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement =
                             Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
+                        if (menu != "settings") Text(
                             when (menu) {
                                 "episodes" -> "选集"
                                 "subtitle" -> "字幕"
@@ -7351,22 +7369,32 @@ private fun TvLiveExperienceScreen(
                             fontWeight = FontWeight.Bold
                         )
                         when (menu) {
-                            "episodes" -> item.episodes
-                                .forEachIndexed { idx, (t, u) ->
-                                    TvFocusChip(
-                                        label = t,
-                                        selected =
-                                            u == directPlaybackUrl,
-                                        modifier = if (idx == 0) {
-                                            Modifier.focusRequester(
-                                                menuFirstFocus
-                                            )
-                                        } else Modifier,
-                                        onClick = {
-                                            playEpisodeAt(idx)
-                                        }
-                                    )
+                            "episodes" -> {
+                                // 播放内选集紧凑格：集号小格，当前集青底。
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(8),
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(8.dp),
+                                    verticalArrangement =
+                                        Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.heightIn(max = 320.dp)
+                                ) {
+                                    gridItemsIndexed(item.episodes) { idx, (t, u) ->
+                                        TvFocusChip(
+                                            label = tvEpisodeShortLabel(t, idx),
+                                            selected = u == directPlaybackUrl,
+                                            modifier = if (idx == episodeIndex ||
+                                                (episodeIndex < 0 && idx == 0)
+                                            ) {
+                                                Modifier.focusRequester(
+                                                    menuFirstFocus
+                                                )
+                                            } else Modifier,
+                                            onClick = { playEpisodeAt(idx) }
+                                        )
+                                    }
                                 }
+                            }
                             "subtitle", "audio" -> {
                                 val type = if (menu == "subtitle") {
                                     C.TRACK_TYPE_TEXT
@@ -7480,118 +7508,288 @@ private fun TvLiveExperienceScreen(
                                 )
                             }
                             "settings" -> {
-                                if (item.episodes.size > 1) {
-                                    TvFocusChip(
-                                        label = "选集",
-                                        selected = false,
-                                        onClick = { vodMenu = "episodes" }
-                                    )
-                                }
-                                TvFocusChip(
-                                    label = listOf(
-                                        "画面·适应", "画面·铺满",
-                                        "画面·拉伸"
-                                    )[vodResizeIndex],
-                                    selected = false,
-                                    onClick = {
-                                        vodResizeIndex =
-                                            (vodResizeIndex + 1) % 3
-                                        touchChrome()
-                                    }
-                                )
-                                TvFocusChip(
-                                    label = "音量",
-                                    selected = false,
-                                    onClick = { vodMenu = "volume" }
-                                )
-                                TvFocusChip(
-                                    label = if (vodVideoTrackOptions.size > 1) {
-                                        "清晰度（${vodVideoTrackOptions.size} 档可选）"
-                                    } else "清晰度（当前源仅单版本）",
-                                    selected = false,
-                                    modifier = Modifier.focusRequester(menuFirstFocus),
-                                    onClick = {
-                                        if (vodVideoTrackOptions.size > 1) {
-                                            vodMenu = "quality"
-                                        } else {
-                                            statusNotice = "当前片源仅包含单一视频版本，无额外清晰度可切"
-                                            vodMenu = null
-                                        }
-                                        touchChrome()
-                                    }
-                                )
-                                TvFocusChip(
-                                    label = "播放速度 " + trimSpeed(vodSpeed) + "×",
-                                    selected = false,
-                                    onClick = { vodMenu = "speed" }
-                                )
-                                TvFocusChip(
-                                    label = "字幕",
-                                    selected = false,
-                                    onClick = { vodMenu = "subtitle" }
-                                )
-                                TvFocusChip(
-                                    label = "音轨",
-                                    selected = false,
-                                    onClick = { vodMenu = "audio" }
-                                )
-                                TvFocusChip(
-                                    label = "跳过片头片尾 " +
-                                        if (autoSkipIntroOutro) "开" else "关",
-                                    selected = autoSkipIntroOutro,
-                                    onClick = {
-                                        autoSkipIntroOutro = !autoSkipIntroOutro
-                                        prefs.edit().putBoolean(
-                                            "pref_auto_skip_intro_outro",
-                                            autoSkipIntroOutro
-                                        ).apply()
-                                        playerAdapter.applyPlaybackPreferences(
-                                            defaultPlaybackSpeed,
-                                            adapterResolutionCap(),
-                                            autoSkipIntroOutro,
-                                            hdrPassthrough
+                                // 底部渐变层：左标签 + 行内 chips 直接选，
+                                // 清晰度/字幕/音轨/倍速不再跳子菜单。
+                                TvVodSettingRow("清晰度") {
+                                    Row(
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        TvFocusChip(
+                                            label = "自动",
+                                            selected = vodVideoTrackOptions
+                                                .none { it.selected },
+                                            modifier = Modifier
+                                                .focusRequester(
+                                                    menuFirstFocus
+                                                ),
+                                            onClick = {
+                                                applyTrackSelection(
+                                                    playerAdapter,
+                                                    C.TRACK_TYPE_VIDEO, null
+                                                )
+                                                touchChrome()
+                                            }
                                         )
-                                        touchChrome()
-                                    }
-                                )
-                                TvFocusChip(
-                                    label = "循环播放 " +
-                                        if (vodLoopEnabled) "开" else "关",
-                                    selected = vodLoopEnabled,
-                                    onClick = {
-                                        vodLoopEnabled = !vodLoopEnabled
-                                        runCatching {
-                                            playerAdapter.getOrCreatePlayer().repeatMode =
-                                                if (vodLoopEnabled) {
-                                                    androidx.media3.common.Player.REPEAT_MODE_ONE
-                                                } else {
-                                                    androidx.media3.common.Player.REPEAT_MODE_OFF
+                                        vodVideoTrackOptions.forEach { opt ->
+                                            TvFocusChip(
+                                                label = opt.label,
+                                                selected = opt.selected,
+                                                onClick = {
+                                                    applyTrackSelection(
+                                                        playerAdapter,
+                                                        C.TRACK_TYPE_VIDEO,
+                                                        opt
+                                                    )
+                                                    touchChrome()
                                                 }
+                                            )
                                         }
-                                        touchChrome()
-                                    }
-                                )
-                                TvFocusChip(
-                                    label = "睡眠计时 " +
-                                        if (vodSleepMinutes == 0) "关"
-                                        else "$vodSleepMinutes 分钟",
-                                    selected = vodSleepMinutes > 0,
-                                    onClick = {
-                                        vodSleepMinutes = when (vodSleepMinutes) {
-                                            0 -> 15; 15 -> 30; 30 -> 60; else -> 0
+                                        if (vodVideoTrackOptions.size <= 1) {
+                                            Text(
+                                                "当前源仅单版本",
+                                                color = TvTextSecondary,
+                                                style = MaterialTheme
+                                                    .typography.bodyMedium,
+                                                modifier = Modifier
+                                                    .align(
+                                                        Alignment
+                                                            .CenterVertically
+                                                    )
+                                            )
                                         }
-                                        touchChrome()
                                     }
-                                )
-                                TvFocusChip(
-                                    label = "统计资料 " +
-                                        if (vodShowStats) "开" else "关",
-                                    selected = vodShowStats,
-                                    onClick = {
-                                        vodShowStats = !vodShowStats
-                                        touchChrome()
+                                }
+                                TvVodSettingRow("字幕") {
+                                    Row(
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        val opts = vodTrackOptions.filter {
+                                            it.type == C.TRACK_TYPE_TEXT
+                                        }
+                                        TvFocusChip(
+                                            label = "关闭",
+                                            selected = opts.none {
+                                                it.selected
+                                            },
+                                            onClick = {
+                                                applyTrackSelection(
+                                                    playerAdapter,
+                                                    C.TRACK_TYPE_TEXT, null
+                                                )
+                                                playerAdapter
+                                                    .setSessionSubtitleDisabled(
+                                                        true
+                                                    )
+                                                touchChrome()
+                                            }
+                                        )
+                                        opts.forEach { opt ->
+                                            TvFocusChip(
+                                                label = opt.label,
+                                                selected = opt.selected,
+                                                onClick = {
+                                                    applyTrackSelection(
+                                                        playerAdapter,
+                                                        C.TRACK_TYPE_TEXT, opt
+                                                    )
+                                                    playerAdapter
+                                                        .setSessionSubtitleDisabled(
+                                                            false
+                                                        )
+                                                    touchChrome()
+                                                }
+                                            )
+                                        }
+                                        if (opts.isEmpty()) {
+                                            Text(
+                                                "无字幕轨",
+                                                color = TvTextSecondary,
+                                                style = MaterialTheme
+                                                    .typography.bodyMedium,
+                                                modifier = Modifier
+                                                    .align(
+                                                        Alignment
+                                                            .CenterVertically
+                                                    )
+                                            )
+                                        }
                                     }
-                                )
+                                }
+                                TvVodSettingRow("音轨") {
+                                    Row(
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        val opts = vodTrackOptions.filter {
+                                            it.type == C.TRACK_TYPE_AUDIO
+                                        }
+                                        opts.forEach { opt ->
+                                            TvFocusChip(
+                                                label = opt.label,
+                                                selected = opt.selected,
+                                                onClick = {
+                                                    applyTrackSelection(
+                                                        playerAdapter,
+                                                        C.TRACK_TYPE_AUDIO, opt
+                                                    )
+                                                    touchChrome()
+                                                }
+                                            )
+                                        }
+                                        if (opts.isEmpty()) {
+                                            Text(
+                                                "无可选音轨",
+                                                color = TvTextSecondary,
+                                                style = MaterialTheme
+                                                    .typography.bodyMedium,
+                                                modifier = Modifier
+                                                    .align(
+                                                        Alignment
+                                                            .CenterVertically
+                                                    )
+                                            )
+                                        }
+                                    }
+                                }
+                                TvVodSettingRow("倍速") {
+                                    Row(
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        listOf(
+                                            0.5f, 0.75f, 1.0f, 1.25f,
+                                            1.5f, 2.0f
+                                        ).forEach { speed ->
+                                            TvFocusChip(
+                                                label = trimSpeed(speed) + "×",
+                                                selected = kotlin.math.abs(
+                                                    vodSpeed - speed
+                                                ) < 0.01f,
+                                                onClick = {
+                                                    runCatching {
+                                                        playerAdapter
+                                                            .getOrCreatePlayer()
+                                                            .setPlaybackSpeed(
+                                                                speed
+                                                            )
+                                                    }
+                                                    vodSpeed = speed
+                                                    defaultPlaybackSpeed =
+                                                        speed
+                                                    prefs.edit().putFloat(
+                                                        "pref_default_speed",
+                                                        speed
+                                                    ).apply()
+                                                    touchChrome()
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                TvVodSettingRow("更多") {
+                                    Row(
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (item.episodes.size > 1) {
+                                            TvFocusChip(
+                                                label = "选集",
+                                                selected = false,
+                                                onClick = {
+                                                    vodMenu = "episodes"
+                                                }
+                                            )
+                                        }
+                                        TvFocusChip(
+                                            label = listOf(
+                                                "画面·适应", "画面·铺满",
+                                                "画面·拉伸"
+                                            )[vodResizeIndex],
+                                            selected = false,
+                                            onClick = {
+                                                vodResizeIndex =
+                                                    (vodResizeIndex + 1) % 3
+                                                touchChrome()
+                                            }
+                                        )
+                                        TvFocusChip(
+                                            label = "音量",
+                                            selected = false,
+                                            onClick = {
+                                                vodMenu = "volume"
+                                            }
+                                        )
+                                        TvFocusChip(
+                                            label = "跳过片头片尾 " +
+                                                if (autoSkipIntroOutro) "开"
+                                                else "关",
+                                            selected = autoSkipIntroOutro,
+                                            onClick = {
+                                                autoSkipIntroOutro =
+                                                    !autoSkipIntroOutro
+                                                prefs.edit().putBoolean(
+                                                    "pref_auto_skip_intro_outro",
+                                                    autoSkipIntroOutro
+                                                ).apply()
+                                                playerAdapter
+                                                    .applyPlaybackPreferences(
+                                                        defaultPlaybackSpeed,
+                                                        adapterResolutionCap(),
+                                                        autoSkipIntroOutro,
+                                                        hdrPassthrough
+                                                    )
+                                                touchChrome()
+                                            }
+                                        )
+                                        TvFocusChip(
+                                            label = "循环播放 " +
+                                                if (vodLoopEnabled) "开"
+                                                else "关",
+                                            selected = vodLoopEnabled,
+                                            onClick = {
+                                                vodLoopEnabled =
+                                                    !vodLoopEnabled
+                                                runCatching {
+                                                    playerAdapter
+                                                        .getOrCreatePlayer()
+                                                        .repeatMode =
+                                                        if (vodLoopEnabled) {
+                                                            androidx.media3.common.Player.REPEAT_MODE_ONE
+                                                        } else {
+                                                            androidx.media3.common.Player.REPEAT_MODE_OFF
+                                                        }
+                                                }
+                                                touchChrome()
+                                            }
+                                        )
+                                        TvFocusChip(
+                                            label = "睡眠计时 " +
+                                                if (vodSleepMinutes == 0) "关"
+                                                else "$vodSleepMinutes 分钟",
+                                            selected = vodSleepMinutes > 0,
+                                            onClick = {
+                                                vodSleepMinutes =
+                                                    when (vodSleepMinutes) {
+                                                        0 -> 15; 15 -> 30
+                                                        30 -> 60; else -> 0
+                                                    }
+                                                touchChrome()
+                                            }
+                                        )
+                                        TvFocusChip(
+                                            label = "统计资料 " +
+                                                if (vodShowStats) "开"
+                                                else "关",
+                                            selected = vodShowStats,
+                                            onClick = {
+                                                vodShowStats = !vodShowStats
+                                                touchChrome()
+                                            }
+                                        )
+                                    }
+                                }
                             }
                             else -> {
                                 val am = context.getSystemService(
@@ -9376,12 +9574,23 @@ private fun TvLiveExperienceScreen(
                 },
                 onOpenEpisodes = if (item.episodes.size > 1) {
                     { libraryEpisodeItem = item }
+                } else null,
+                resumeMsForUrl = { resumeMsForUrl(it) },
+                onPlayEpisode = if (item.episodes.size > 1) {
+                    { title, url ->
+                        libraryDetailItem = null
+                        playLibraryItem(
+                            item, title, url, resumeMsForUrl(url),
+                            fullscreen = true
+                        )
+                    }
                 } else null
             )
         }
         libraryEpisodeItem?.let { item ->
             TvEpisodeOverlay(
                 item = item,
+                posterConfig = tvPosterConfigFor(context, item),
                 resumeMsForUrl = { resumeMsForUrl(it) },
                 onDismiss = { libraryEpisodeItem = null },
                 onPlay = { title, url ->
@@ -9823,13 +10032,13 @@ private fun TvChannelPosterCard(
     val hovered by interaction.collectIsHoveredAsState()
     LaunchedEffect(hovered) { if (hovered) onHover() }
     val active = focused || hovered
-    // 滚动频道行实心半透明（不上折射玻璃，保滚动帧率）；单一青色焦点框。
+    // 低宽极简台卡：188x52，只留台标+台名+EPG/正在播一行；实心半透明保滚动帧率。
     Box(
         modifier = modifier
-            .width(168.dp)
-            .height(60.dp)
-            .graphicsLayer { val sc = if (active) 1.06f else 1f; scaleX = sc; scaleY = sc }
-            .clip(RoundedCornerShape(14.dp))
+            .width(188.dp)
+            .height(52.dp)
+            .graphicsLayer { val sc = if (active) 1.03f else 1f; scaleX = sc; scaleY = sc }
+            .clip(RoundedCornerShape(10.dp))
             .background(
                 (if (selected) TvBgElevated else TvBgSurface)
                     .copy(alpha = if (active) 0.96f else surfaceAlpha)
@@ -9837,7 +10046,7 @@ private fun TvChannelPosterCard(
             .border(
                 width = if (focused) 2.5.dp else 0.dp,
                 color = if (focused) TvAccentCyan else Color.Transparent,
-                shape = RoundedCornerShape(14.dp)
+                shape = RoundedCornerShape(10.dp)
             )
             .hoverable(interaction)
             .onFocusChanged {
@@ -9854,7 +10063,7 @@ private fun TvChannelPosterCard(
         }
         Row(
             modifier = Modifier.fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val bmp = logo
@@ -9863,11 +10072,11 @@ private fun TvChannelPosterCard(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = channel.name,
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.width(44.dp).height(30.dp)
+                    modifier = Modifier.width(38.dp).height(26.dp)
                 )
             } else {
                 Box(
-                    modifier = Modifier.width(44.dp).height(30.dp)
+                    modifier = Modifier.width(38.dp).height(26.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(TvAccentCyan.copy(alpha = 0.18f)),
                     contentAlignment = Alignment.Center
@@ -9892,10 +10101,11 @@ private fun TvChannelPosterCard(
                 )
                 val sub = when {
                     epgText.isNotBlank() -> epgText
-                    routeCount > 1 -> "${channel.group} · $routeCount 条线路"
-                    else -> channel.group
-                } + if (selected) " · 正在播" else ""
-                Text(
+                    selected -> "正在播"
+                    routeCount > 1 -> "$routeCount 条线路"
+                    else -> ""
+                }
+                if (sub.isNotBlank()) Text(
                     text = sub,
                     color = if (epgText.isNotBlank() || selected || active) {
                         TvAccentCyan
@@ -11105,5 +11315,30 @@ private fun TvMountQrImportScreen(
                 TvActionCapsule("刷新二维码") { begin() }
             }
         }
+    }
+}
+
+
+/** 点播播放设置行：左标签 + 行内横滚 chips（顶层声明，避免本地 Composable 兼容风险）。 */
+@Composable
+private fun TvVodSettingRow(
+    label: String,
+    content: @Composable () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text(
+            label,
+            color = TvTextSecondary,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.width(72.dp)
+        )
+        Box(
+            modifier = Modifier.weight(1f)
+                .horizontalScroll(rememberScrollState())
+        ) { content() }
     }
 }

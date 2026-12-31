@@ -2008,13 +2008,20 @@ fun TvMediaLibraryScreen(
                     { episodeItem = item }
                 } else null,
                 onToggleFavorite = { onToggleFilmFavorite(item) },
-                previewPlayUrl = tvResumeEpisode(item, resumeMsForUrl).second
+                previewPlayUrl = tvResumeEpisode(item, resumeMsForUrl).second,
+                resumeMsForUrl = resumeMsForUrl,
+                onPlayEpisode = if (item.episodes.size > 1) {
+                    { title, url ->
+                        onPlayVideo(item, title, url, resumeMsForUrl(url))
+                    }
+                } else null
             )
         }
 
         episodeItem?.let { item ->
             TvEpisodeOverlay(
                 item = item,
+                posterConfig = posterConfigFor(item),
                 resumeMsForUrl = resumeMsForUrl,
                 onDismiss = { episodeItem = null },
                 onPlay = { title, url ->
@@ -2473,62 +2480,252 @@ private fun TvLongPressMenu(
     }
 }
 
+/** 集标题季号解析：只认真实标题里的 Sxx/第x季/Season x，无标记返回 null 不编造分季。 */
+internal fun tvEpisodeSeason(title: String): Int? =
+    Regex("""(?i)S(\d{1,2})E\d{1,4}""").find(title)?.groupValues?.get(1)?.toIntOrNull()
+        ?: Regex("""第\s*(\d{1,2})\s*季""").find(title)?.groupValues?.get(1)?.toIntOrNull()
+        ?: Regex("""(?i)Season\s*(\d{1,2})""").find(title)?.groupValues?.get(1)?.toIntOrNull()
+
+/** 集格短标签：优先真实集号（Exx/第x集），否则序号；完整标题不塞进小格。 */
+internal fun tvEpisodeShortLabel(title: String, index: Int): String =
+    Regex("""(?i)S\d{1,2}E(\d{1,4})""").find(title)?.groupValues?.get(1)?.toIntOrNull()?.toString()
+        ?: Regex("""第\s*(\d{1,4})\s*[集话回]""").find(title)?.groupValues?.get(1)?.toIntOrNull()?.toString()
+        ?: Regex("""(?i)(?:EP?|Episode)\s*\.?\s*(\d{1,4})""").find(title)?.groupValues?.get(1)?.toIntOrNull()?.toString()
+        ?: (index + 1).toString()
+
+/**
+ * 紧凑选集格（详情/选集页共用）：多季真实标题才出季 chips；
+ * 续播集青框+进度点+「看到 mm:ss」，其余只显示集号。
+ * 无每集时长数据，不标「已看完」假状态。
+ */
+@Composable
+internal fun TvEpisodeGrid(
+    item: TvMediaItem,
+    resumeMsForUrl: (String) -> Long,
+    onPlay: (String, String) -> Unit,
+    modifier: Modifier = Modifier,
+    requestInitialFocus: Boolean = false
+) {
+    val seasons = remember(item.episodes) {
+        item.episodes.mapNotNull { tvEpisodeSeason(it.first) }.distinct().sorted()
+    }
+    val resumeUrl = remember(item.episodes) {
+        item.episodes.lastOrNull { resumeMsForUrl(it.second) > 0L }?.second
+    }
+    var season by remember(item.id) {
+        mutableStateOf(
+            resumeUrl?.let { url ->
+                item.episodes.firstOrNull { it.second == url }
+                    ?.let { tvEpisodeSeason(it.first) }
+            } ?: seasons.firstOrNull()
+        )
+    }
+    val visible = remember(item.episodes, season, seasons) {
+        item.episodes.withIndex().filter { (_, ep) ->
+            seasons.size <= 1 || tvEpisodeSeason(ep.first) == season
+        }
+    }
+    val firstFocus = remember { FocusRequester() }
+    if (requestInitialFocus) {
+        LaunchedEffect(item.id) {
+            delay(60L)
+            runCatching { firstFocus.requestFocus() }
+        }
+    }
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "选集 · 共 ${item.episodes.size} 集",
+                color = Color.White, fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (seasons.size > 1) {
+                seasons.forEach { s ->
+                    TvActionCapsule(
+                        label = "第 $s 季",
+                        accent = s == season
+                    ) { season = s }
+                }
+            }
+        }
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(8),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            itemsIndexed(
+                visible,
+                key = { _, indexed -> "${indexed.index}:${indexed.value.second}" }
+            ) { _, indexed ->
+                val (title, url) = indexed.value
+                val resume = resumeMsForUrl(url)
+                val isResume = url == resumeUrl
+                var focused by remember(url) { mutableStateOf(false) }
+                val interaction = remember(url) { MutableInteractionSource() }
+                val hovered by interaction.collectIsHoveredAsState()
+                Column(
+                    modifier = Modifier.height(46.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            when {
+                                focused -> Color(0xFF38E1FF)
+                                isResume -> Color(0xFF38E1FF).copy(alpha = 0.22f)
+                                hovered -> Color.White.copy(alpha = 0.16f)
+                                else -> Color.White.copy(alpha = 0.08f)
+                            }
+                        )
+                        .border(
+                            if (isResume && !focused) 1.5.dp else 0.dp,
+                            if (isResume) Color(0xFF38E1FF) else Color.Transparent,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .then(
+                            if (indexed.index == visible.firstOrNull {
+                                    it.value.second == resumeUrl
+                                }?.index ||
+                                (resumeUrl == null &&
+                                    indexed.index ==
+                                    visible.firstOrNull()?.index)
+                            ) Modifier.focusRequester(firstFocus) else Modifier
+                        )
+                        .onFocusChanged { focused = it.isFocused }
+                        .hoverable(interaction)
+                        .clickable { onPlay(title, url) }
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        tvEpisodeShortLabel(title, indexed.index),
+                        color = if (focused) Color(0xFF06222B) else Color.White,
+                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    if (resume > 0L) {
+                        Text(
+                            "看到 ${tvFormatMs(resume)}",
+                            color = if (focused) Color(0xFF06222B)
+                            else Color(0xFF38E1FF),
+                            fontSize = 9.sp, maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 详情/选集整屏背景：真实海报铺满 + 左暗右透渐变，无海报纯深底，不造假图。 */
+@Composable
+private fun TvDetailBackdrop(item: TvMediaItem, posterConfig: TvWebDavConfig) {
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14))) {
+        if (item.posterUrl.isNotBlank()) {
+            TvLibraryPoster(
+                item, Modifier.fillMaxSize(),
+                config = posterConfig, maxWidth = 1280
+            )
+        }
+        Box(
+            modifier = Modifier.fillMaxSize().background(
+                Brush.horizontalGradient(
+                    colors = listOf(
+                        Color(0xFF0B0E14).copy(alpha = 0.94f),
+                        Color(0xFF0B0E14).copy(alpha = 0.72f),
+                        Color(0xFF0B0E14).copy(alpha = 0.35f)
+                    )
+                )
+            )
+        )
+        Box(
+            modifier = Modifier.fillMaxSize().background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color(0xFF0B0E14).copy(alpha = 0.55f)
+                    )
+                )
+            )
+        )
+    }
+}
+
+/** 左侧竖版海报：真实海报，无则首字占位。 */
+@Composable
+private fun TvDetailPoster(item: TvMediaItem, posterConfig: TvWebDavConfig) {
+    Box(
+        modifier = Modifier.width(176.dp).aspectRatio(2f / 3f)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.08f)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (item.posterUrl.isNotBlank()) {
+            TvLibraryPoster(item, Modifier.fillMaxSize(), config = posterConfig)
+        } else {
+            Text(
+                item.title.trim().take(1).ifBlank { "影" },
+                color = Color(0xFF38E1FF), fontSize = 44.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
 @Composable
 internal fun TvEpisodeOverlay(
     item: TvMediaItem,
     resumeMsForUrl: (String) -> Long = { 0L },
     onDismiss: () -> Unit,
-    onPlay: (String, String) -> Unit
+    onPlay: (String, String) -> Unit,
+    posterConfig: TvWebDavConfig = TvWebDavConfig()
 ) {
-    val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14))
+        modifier = Modifier.fillMaxSize()
             .focusProperties { exit = { FocusRequester.Cancel } }
-            .padding(horizontal = 48.dp, vertical = 36.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(
-                item.title, color = Color.White, fontSize = 24.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                "选集 · 共 ${item.episodes.size} 集",
-                color = Color(0xB3FFFFFF), fontSize = 14.sp
-            )
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(4),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                itemsIndexed(item.episodes, key = { index, ep -> "$index:${ep.second}" }) { _, (title, url) ->
-                    val resume = resumeMsForUrl(url)
-                    TvActionCapsule(
-                        label = if (resume > 0L) {
-                            "$title · 看到 ${tvFormatMs(resume)}"
-                        } else title,
-                        modifier = if (url == item.episodes.first().second) {
-                            Modifier.focusRequester(firstFocus)
-                        } else Modifier
-                    ) { onPlay(title, url) }
-                }
+        TvDetailBackdrop(item, posterConfig)
+        Row(
+            modifier = Modifier.fillMaxSize()
+                .padding(horizontal = 48.dp, vertical = 36.dp),
+            horizontalArrangement = Arrangement.spacedBy(28.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                TvDetailPoster(item, posterConfig)
+                TvActionCapsule("‹ 返回") { onDismiss() }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                TvActionCapsule("关闭") { onDismiss() }
+                Text(
+                    item.title, color = Color.White, fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = tvMetaLine(item)
+                if (meta.isNotBlank()) {
+                    Text(meta, color = Color(0xE6FFFFFF), fontSize = 14.sp)
+                }
+                TvEpisodeGrid(
+                    item = item,
+                    resumeMsForUrl = resumeMsForUrl,
+                    onPlay = onPlay,
+                    modifier = Modifier.weight(1f),
+                    requestInitialFocus = true
+                )
             }
         }
     }
 }
 
 /**
- * 影片详情（定版）：整屏静音预览/背景连续无硬分割，标题一次，
- * 真实元数据有才显示；继续播放透明青色液态玻璃 + 真实续播位置，
- * 进度线只在主按钮下，从头播放独立，无下载按钮；
- * 相关推荐同库真实条目竖版半透明海报。默认焦点继续播放，再 OK 全屏。
+ * 影片详情：整屏真实海报背景连续无分割，左竖版海报，右标题/真实元数据
+ * （有才显示）/简介/演职；继续播放带真实续播位置与进度线；
+ * 剧集直接在详情内紧凑选集（多季 chips、续播标记），电影显示相关推荐。
+ * 默认焦点继续播放。
  */
 @Composable
 internal fun TvMediaDetailOverlay(
@@ -2544,139 +2741,133 @@ internal fun TvMediaDetailOverlay(
     onOpenEpisodes: (() -> Unit)? = null,
     previewPlayUrl: String = item.playUrl,
     posterConfig: TvWebDavConfig = TvWebDavConfig(),
-    posterConfigFor: (TvMediaItem) -> TvWebDavConfig = { posterConfig }
+    posterConfigFor: (TvMediaItem) -> TvWebDavConfig = { posterConfig },
+    resumeMsForUrl: (String) -> Long = { 0L },
+    onPlayEpisode: ((String, String) -> Unit)? = null
 ) {
     val playFocus = remember { FocusRequester() }
     LaunchedEffect(item.id) {
         delay(60L)
         runCatching { playFocus.requestFocus() }
     }
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14))) {
-        if (previewPlayUrl.isNotBlank()) {
-            TvPreviewPlayer(
-                playUrl = previewPlayUrl,
-                headers = item.headers,
-                resumeMs = resumeMs,
-                active = true,
-                modifier = Modifier.fillMaxSize(),
-                verifyCert = posterConfig.verifyCert,
-                digestUsername = posterConfig.username,
-                digestPassword = posterConfig.password
-            )
-        } else if (item.posterUrl.isNotBlank()) {
-            TvLibraryPoster(
-                item, Modifier.fillMaxSize(),
-                config = posterConfig, maxWidth = 1280
-            )
-        }
-        Box(
-            modifier = Modifier.fillMaxSize().background(
-                Brush.horizontalGradient(
-                    colors = listOf(
-                        Color(0xFF0B0E14).copy(alpha = 0.90f),
-                        Color(0xFF0B0E14).copy(alpha = 0.45f),
-                        Color.Transparent
-                    )
-                )
-            )
-        )
-        Column(
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .focusProperties { exit = { FocusRequester.Cancel } }
+    ) {
+        TvDetailBackdrop(item, posterConfig)
+        Row(
             modifier = Modifier.fillMaxSize()
-                .padding(horizontal = 48.dp, vertical = 32.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 48.dp, vertical = 32.dp),
+            horizontalArrangement = Arrangement.spacedBy(28.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                TvDetailPoster(item, posterConfig)
                 TvActionCapsule("‹ 返回") { onDismiss() }
-                TvActionCapsule(if (isFavorite) "♥ 已收藏" else "♡ 收藏") {
-                    onToggleFavorite()
-                }
             }
-            Spacer(modifier = Modifier.height(24.dp))
-            Text(
-                item.title, color = Color.White, fontSize = 40.sp,
-                fontWeight = FontWeight.Bold, maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth(0.72f)
-            )
-            val meta = tvMetaLine(item)
-            if (meta.isNotBlank()) {
-                Text(meta, color = Color(0xE6FFFFFF), fontSize = 15.sp)
-            }
-            if (item.overview.isNotBlank()) {
-                Text(
-                    item.overview, color = Color(0xCCFFFFFF), fontSize = 14.sp,
-                    maxLines = 4, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth(0.68f)
-                )
-            }
-            if (item.cast.isNotBlank()) {
-                Text(
-                    "演职：${item.cast}", color = Color(0xB3FFFFFF),
-                    fontSize = 13.sp, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth(0.68f)
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.Top
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column {
-                    TvActionCapsule(
-                        label = when {
-                            resumeMs > 0L -> "继续播放 ${tvFormatMs(resumeMs)}"
-                            item.episodes.size > 1 -> "播放"
-                            else -> "立即播放"
-                        },
-                        modifier = Modifier.focusRequester(playFocus)
-                            .widthIn(min = 200.dp),
-                        accent = true
-                    ) { onPlay() }
-                    if (resumeMs > 0L && item.durationMs > resumeMs) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Box(
-                            modifier = Modifier.width(200.dp).height(3.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(Color(0x40FFFFFF))
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(
-                                        (resumeMs.toFloat() / item.durationMs)
-                                            .coerceIn(0f, 1f)
-                                    )
-                                    .fillMaxHeight()
-                                    .background(Color(0xFF38E1FF))
-                            )
-                        }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TvActionCapsule(if (isFavorite) "♥ 已收藏" else "♡ 收藏") {
+                        onToggleFavorite()
                     }
                 }
-                if (resumeMs > 0L) {
-                    TvActionCapsule("从头播放") { onPlayFromStart() }
-                }
-                if (item.episodes.size > 1 && onOpenEpisodes != null) {
-                    TvActionCapsule("选集") { onOpenEpisodes() }
-                }
-            }
-            if (relatedItems.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(18.dp))
                 Text(
-                    "相关推荐", color = Color.White, fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold
+                    item.title, color = Color.White, fontSize = 34.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    lazyItems(relatedItems, key = { it.id }) { related ->
-                        TvPosterCard(
-                            item = related,
-                            config = posterConfigFor(related),
-                            modifier = Modifier.width(128.dp),
-                            onClick = { onSelectRelated(related) }
-                        )
+                val meta = tvMetaLine(item)
+                if (meta.isNotBlank()) {
+                    Text(meta, color = Color(0xE6FFFFFF), fontSize = 14.sp)
+                }
+                if (item.overview.isNotBlank()) {
+                    Text(
+                        item.overview, color = Color(0xCCFFFFFF),
+                        fontSize = 13.sp, maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (item.cast.isNotBlank()) {
+                    Text(
+                        "演职：${item.cast}", color = Color(0xB3FFFFFF),
+                        fontSize = 12.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column {
+                        TvActionCapsule(
+                            label = when {
+                                resumeMs > 0L ->
+                                    "继续播放 ${tvFormatMs(resumeMs)}"
+                                item.episodes.size > 1 -> "播放"
+                                else -> "立即播放"
+                            },
+                            modifier = Modifier.focusRequester(playFocus)
+                                .widthIn(min = 200.dp),
+                            accent = true
+                        ) { onPlay() }
+                        if (resumeMs > 0L && item.durationMs > resumeMs) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier.width(200.dp).height(3.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(Color(0x40FFFFFF))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(
+                                            (resumeMs.toFloat() /
+                                                item.durationMs)
+                                                .coerceIn(0f, 1f)
+                                        )
+                                        .fillMaxHeight()
+                                        .background(Color(0xFF38E1FF))
+                                )
+                            }
+                        }
+                    }
+                    if (resumeMs > 0L) {
+                        TvActionCapsule("从头播放") { onPlayFromStart() }
+                    }
+                    if (item.episodes.size > 1 && onPlayEpisode == null &&
+                        onOpenEpisodes != null
+                    ) {
+                        TvActionCapsule("选集") { onOpenEpisodes() }
+                    }
+                }
+                if (item.episodes.size > 1 && onPlayEpisode != null) {
+                    TvEpisodeGrid(
+                        item = item,
+                        resumeMsForUrl = resumeMsForUrl,
+                        onPlay = onPlayEpisode,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else if (relatedItems.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        "相关推荐", color = Color.White, fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        lazyItems(relatedItems, key = { it.id }) { related ->
+                            TvPosterCard(
+                                item = related,
+                                config = posterConfigFor(related),
+                                modifier = Modifier.width(96.dp),
+                                onClick = { onSelectRelated(related) }
+                            )
+                        }
                     }
                 }
             }
