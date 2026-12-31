@@ -106,7 +106,16 @@ class UnifiedManageHandlers(
     val onMount: (MountImportRequest) -> String?,
     val onFileImport: (name: String, content: String) -> String?,
     val settingsProvider: () -> List<ManageSettingItem>,
-    val onSettings: (Map<String,String>) -> String?
+    val onSettings: (Map<String,String>) -> String?,
+    // 手机遥控：key 为 RemoteKey.wire 白名单值；null 表示电视端未接线，
+    // 页面如实显示不可用，绝不假装按键已生效。返回 null 成功、非空错误文案。
+    val onRemoteKey: ((String) -> String?)? = null,
+    // 配置导出（脱敏 JSON，凭据永不导出）；null 表示未接线。
+    val onConfigExport: (() -> String?)? = null,
+    // 配置导入：返回展示文案（成功汇总或以「导入失败」开头的失败原因）。
+    val onConfigImport: ((String) -> String)? = null,
+    // APK 推送安装电视端开关（默认关，只能在电视设置里打开）。
+    val apkPushEnabled: () -> Boolean = { false }
 )
 
 data class UnifiedManageSessionInfo(
@@ -296,6 +305,17 @@ class QrSubscriptionServer private constructor(
     @Volatile
     private var unifiedManageSession: UnifiedManageSession? = null
 
+    // LAN-only + 限流边界（QrLanExtensions）：非局域网来源直接拒绝，
+    // 认证失败多次的来源 IP 临时封禁认证类请求。
+    private val rateLimiter = QrRateLimiter()
+    // APK 推送一次性上传令牌：prepare 阶段（已验管理会话+电视开关开）
+    // 签发，5 分钟过期、用后即焚，只认请求头不认 URL。
+    private val apkUploadLock = Any()
+    @Volatile
+    private var apkUploadToken: String? = null
+    @Volatile
+    private var apkUploadExpiresAtMs: Long = 0L
+
     private val secureRandom = SecureRandom()
 
     /** 与二维码 pairing 快照绑定的同步令牌；重启或过期时轮换，旧二维码随之失效。 */
@@ -459,9 +479,15 @@ class QrSubscriptionServer private constructor(
                 lastFailureWasHealthCheck = false
                 continue
             }
-            val exec = Executors.newCachedThreadPool { runnable ->
-                Thread(runnable, "BuluskyQrClient").apply { isDaemon = true }
-            }
+            // 有界线程池：连接洪泛时拒绝新连接而不是无限建线程拖垮电视。
+            val exec = java.util.concurrent.ThreadPoolExecutor(
+                4, 16, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                java.util.concurrent.ArrayBlockingQueue(32),
+                { runnable ->
+                    Thread(runnable, "BuluskyQrClient").apply { isDaemon = true }
+                },
+                java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
+            )
             clientExecutor = exec
             serverSocket = socket
             boundPort = socket.localPort
@@ -543,7 +569,11 @@ class QrSubscriptionServer private constructor(
                 client.soTimeout = 30_000
                 val activeExec = clientExecutor
                 if (activeExec != null && !activeExec.isShutdown) {
-                    activeExec.execute { handleClient(client) }
+                    try {
+                        activeExec.execute { handleClient(client) }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        runCatching { client.close() }
+                    }
                 } else {
                     runCatching { client.close() }
                 }
@@ -873,6 +903,12 @@ class QrSubscriptionServer private constructor(
         var input: BufferedInputStream? = null
         var responseSent: Boolean = false
         var path: String = ""
+        val clientIp: String =
+            socket.inetAddress?.hostAddress.orEmpty().ifEmpty { "unknown" }
+    }
+
+    private fun noteAuthFailure(conn: ClientConn) {
+        rateLimiter.recordAuthFailure(conn.clientIp)
     }
 
     /**
@@ -925,6 +961,13 @@ class QrSubscriptionServer private constructor(
 
     private fun handleClientInternal(conn: ClientConn) {
         val socket = conn.socket
+        // LAN-only 硬边界：绑定 0.0.0.0 时若路由器误做端口转发，公网来源
+        // 也进不来；回环健康检查不受影响。
+        if (!QrLanGuard.isLanClient(socket.inetAddress)) {
+            sendJsonError(conn, 403, "Forbidden", "lan_only",
+                "仅允许家庭局域网内访问")
+            return
+        }
         run {
             val input = BufferedInputStream(socket.getInputStream())
             conn.input = input
@@ -938,6 +981,24 @@ class QrSubscriptionServer private constructor(
                 !parts.getOrNull(2).orEmpty().startsWith("HTTP/")
             ) {
                 sendJsonError(conn, 400, "Bad Request", "bad_request", "请求格式不正确")
+                return
+            }
+            // 认证失败封禁：配对/提交/管理/挂载/跨屏类路径一律先挡，
+            // 健康检查与根表单页展示不受影响（仍可看说明，提交被挡）。
+            val authPath = path == "/api/pair" || path == "/api/push" ||
+                path == "/submit" || path == "/sync" ||
+                path.startsWith("/manage") || path.startsWith("/mount") ||
+                path.startsWith("/input")
+            // 一般限流（遥控按键走独立限流，不占此额度）。
+            if (path != "/manage/remote" &&
+                !rateLimiter.tryGeneral(conn.clientIp)) {
+                sendJsonError(conn, 429, "Too Many Requests", "rate_limited",
+                    "请求过于频繁，请稍后再试")
+                return
+            }
+            if (authPath && rateLimiter.isAuthBlocked(conn.clientIp)) {
+                sendJsonError(conn, 429, "Too Many Requests", "auth_blocked",
+                    "认证失败次数过多，已临时锁定，请稍后再试")
                 return
             }
 
@@ -1008,7 +1069,9 @@ class QrSubscriptionServer private constructor(
                     "/submit", "/sync", "/api/pair", "/api/push",
                     "/input", "/input/submit", "/mount", "/mount/submit",
                     "/manage", "/manage/subscription", "/manage/mount",
-                    "/manage/file", "/manage/settings" -> sendRawResponse(
+                    "/manage/file", "/manage/settings", "/manage/remote",
+                    "/manage/export", "/manage/import",
+                    "/manage/apk/prepare", "/manage/apk" -> sendRawResponse(
                         conn, 405, "Method Not Allowed",
                         "text/html; charset=utf-8", ByteArray(0),
                         declaredLength = errorHtml(
@@ -1029,6 +1092,13 @@ class QrSubscriptionServer private constructor(
             if (method == "GET" && path == "/health") {
                 val okBytes = """{"ok":true,"service":"BuluskyTV-LAN-Push","port":${effectivePort()},"authRequired":true,"sync":true,"syncPath":"/sync","syncVersion":2}""".toByteArray(Charsets.UTF_8)
                 sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8", okBytes)
+                return
+            }
+
+            // APK 推送上传：大文件流式落盘，不走 4MB 通用请求体。
+            // 先验一次性上传令牌（请求头）+ 电视开关，再读任何字节。
+            if (method == "POST" && path == "/manage/apk") {
+                handleApkUpload(conn, input, contentLength, chunked, tokenHeader)
                 return
             }
 
@@ -1073,6 +1143,7 @@ class QrSubscriptionServer private constructor(
                         sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8", json)
                     }
                     is PairResult.InvalidCode -> {
+                        noteAuthFailure(conn)
                         val json = """{"ok":false,"error":"invalid_code","remainingAttempts":${res.remainingAttempts}}""".toByteArray(Charsets.UTF_8)
                         sendRawResponse(conn, 401, "Unauthorized", "application/json; charset=utf-8", json)
                     }
@@ -1093,6 +1164,7 @@ class QrSubscriptionServer private constructor(
                 // token 只认请求头，URL query 中的 token 一律忽略（防日志/嗅探扩散）。
                 val token = extractToken(authorizationHeader, tokenHeader, null)
                 if (!isTokenAuthorized(token)) {
+                    noteAuthFailure(conn)
                     val json = """{"ok":false,"error":"unauthorized"}""".toByteArray(Charsets.UTF_8)
                     sendRawResponse(conn, 401, "Unauthorized", "application/json; charset=utf-8", json)
                     return
@@ -1195,6 +1267,10 @@ class QrSubscriptionServer private constructor(
                 handleManagePage(conn, rawPath, null, false)
                 return
             }
+            if (method == "GET" && path == "/manage/export") {
+                handleConfigExport(conn, rawPath)
+                return
+            }
             if (method == "POST" && path.startsWith("/manage/")) {
                 handleManageSubmit(conn, path, body, contentTypeHeader)
                 return
@@ -1214,7 +1290,9 @@ class QrSubscriptionServer private constructor(
                     "/api/pair", "/api/push", "/input", "/input/submit",
                     "/mount", "/mount/submit", "/health", "/manage",
                     "/manage/subscription", "/manage/mount",
-                    "/manage/file", "/manage/settings")
+                    "/manage/file", "/manage/settings", "/manage/remote",
+                    "/manage/export", "/manage/import",
+                    "/manage/apk/prepare", "/manage/apk")
             ) {
                 val html = errorHtml("请求方式不正确", "该页面不支持当前请求方式，请返回重试。")
                 sendRawResponse(conn, 405, "Method Not Allowed",
@@ -1237,6 +1315,7 @@ class QrSubscriptionServer private constructor(
         if (session == null || token.isEmpty() ||
             !constantTimeEquals(token, session.token)
         ) {
+            noteAuthFailure(conn)
             val html = errorHtml("链接已失效", "输入链接无效或已被使用，请在电视上重新生成二维码。")
             sendRawResponse(conn, 403, "Forbidden",
                 "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
@@ -1267,6 +1346,7 @@ class QrSubscriptionServer private constructor(
         if (session == null || token.isEmpty() ||
             !constantTimeEquals(token, session.token)
         ) {
+            noteAuthFailure(conn)
             val html = errorHtml("链接已失效", "输入链接无效或已被使用，请在电视上重新生成二维码。")
             sendRawResponse(conn, 403, "Forbidden",
                 "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
@@ -1318,6 +1398,7 @@ class QrSubscriptionServer private constructor(
         if (session == null || token.isEmpty() ||
             !constantTimeEquals(token, session.token)
         ) {
+            noteAuthFailure(conn)
             val html = errorHtml("链接已失效", "挂载添加链接无效或已被使用，请在电视上重新生成二维码。")
             sendRawResponse(conn, 403, "Forbidden",
                 "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
@@ -1455,6 +1536,7 @@ class QrSubscriptionServer private constructor(
         val session = synchronized(unifiedManageLock) { unifiedManageSession }
         if (session == null || token.isEmpty() ||
             !constantTimeEquals(token, session.token)) {
+            noteAuthFailure(conn)
             val html = errorHtml("链接已失效", "管理链接无效，请在电视上重新生成二维码。")
             sendRawResponse(conn, 403, "Forbidden",
                 "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
@@ -1477,9 +1559,135 @@ class QrSubscriptionServer private constructor(
         val session = manageSessionOrError(conn, token) ?: return
         val settings = runCatching { session.handlers.settingsProvider() }
             .getOrDefault(emptyList())
-        val html = manageHtml(token, settings, notice, isError)
+        val html = manageHtml(token, settings, notice, isError, session.handlers)
         sendRawResponse(conn, 200, "OK",
             "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    /** 配置导出下载：脱敏 JSON（凭据永不导出，见电视端导出实现）。 */
+    private fun handleConfigExport(conn: ClientConn, rawPath: String) {
+        val token = parseFormUrlEncoded(rawPath.substringAfter("?", ""))["t"].orEmpty()
+        val session = manageSessionOrError(conn, token) ?: return
+        val exporter = session.handlers.onConfigExport
+        if (exporter == null) {
+            val html = errorHtml("未接通", "配置导出尚未接通，未导出任何内容。")
+            sendRawResponse(conn, 501, "Not Implemented",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        val json = runCatching { exporter() }.getOrNull()
+        if (json.isNullOrBlank()) {
+            val html = errorHtml("导出失败", "电视端生成配置失败，未导出任何内容。")
+            sendRawResponse(conn, 500, "Internal Server Error",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return
+        }
+        sendRawResponse(
+            conn, 200, "OK", "application/json; charset=utf-8",
+            json.toByteArray(Charsets.UTF_8),
+            extraHeaders = "Content-Disposition: attachment; " +
+                "filename=\"bulusky-config.json\"\r\n"
+        )
+    }
+
+    /**
+     * APK 推送第二步：一次性上传令牌（请求头）+ 电视开关复查后流式落盘，
+     * 校验同包名/同签名/非降级（ApkPushVerifier），电视遥控确认后才经
+     * 系统 PackageInstaller 安装（系统再弹一次确认）。任一步失败删文件、
+     * 回中文原因，绝不静默安装、绝不假报成功。
+     */
+    private fun handleApkUpload(
+        conn: ClientConn, input: BufferedInputStream,
+        contentLength: Int, chunked: Boolean, tokenHeader: String?
+    ) {
+        val session = synchronized(unifiedManageLock) { unifiedManageSession }
+        val enabled = session != null &&
+            System.currentTimeMillis() <= session.expiresAtMs &&
+            runCatching { session.handlers.apkPushEnabled() }.getOrDefault(false)
+        val presented = tokenHeader.orEmpty().trim()
+        val tokenOk = synchronized(apkUploadLock) {
+            val expected = apkUploadToken
+            val ok = expected != null && presented.isNotEmpty() &&
+                constantTimeEquals(presented, expected) &&
+                System.currentTimeMillis() <= apkUploadExpiresAtMs
+            if (ok) { apkUploadToken = null; apkUploadExpiresAtMs = 0L }
+            ok
+        }
+        if (!enabled || !tokenOk) {
+            noteAuthFailure(conn)
+            sendJsonError(conn, 403, "Forbidden", "apk_push_denied",
+                "推送安装未开启或上传令牌已失效，请在电视确认开关后重新推送")
+            return
+        }
+        val context = appContext
+        if (context == null) {
+            sendJsonError(conn, 501, "Not Implemented", "not_wired",
+                "电视端未就绪，无法接收安装包")
+            return
+        }
+        if (chunked || contentLength <= 0 || contentLength > MAX_APK_BYTES) {
+            sendJsonError(conn, 413, "Payload Too Large", "too_large",
+                "安装包大小不合法（上限 300MB），已拒绝")
+            return
+        }
+        val target = File(context.cacheDir, "bulusky-apk-push.apk")
+        val written = runCatching {
+            target.outputStream().use { output ->
+                var remaining = contentLength
+                val buffer = ByteArray(64 * 1024)
+                while (remaining > 0) {
+                    val read = input.read(
+                        buffer, 0, minOf(buffer.size, remaining))
+                    if (read <= 0) error("truncated")
+                    output.write(buffer, 0, read)
+                    remaining -= read
+                }
+            }
+            target.length()
+        }.getOrElse {
+            runCatching { target.delete() }
+            sendJsonError(conn, 400, "Bad Request", "upload_incomplete",
+                "安装包上传不完整，已丢弃，请重试")
+            return
+        }
+        if (written != contentLength.toLong()) {
+            runCatching { target.delete() }
+            sendJsonError(conn, 400, "Bad Request", "upload_incomplete",
+                "安装包上传不完整，已丢弃，请重试")
+            return
+        }
+        val (candidate, verifyError) = ApkPushVerifier.verify(context, target)
+        if (candidate == null) {
+            runCatching { target.delete() }
+            sendJsonError(conn, 403, "Forbidden", "apk_verify_failed",
+                verifyError ?: "安装包校验失败，已拒绝")
+            return
+        }
+        val sizeMb = String.format(
+            java.util.Locale.US, "%.1f", candidate.sizeBytes / 1048576.0)
+        val summary = "手机推送 Bulusky 更新包：版本 ${candidate.versionName}" +
+            "（${candidate.versionCode}），$sizeMb MB，包名与签名已核对一致"
+        val confirmHandler = syncConfirmationHandler
+        val confirmed = confirmHandler != null && runCatching {
+            confirmHandler(
+                SyncConfirmationRequest("apk-push", "手机推送安装", summary))
+        }.getOrDefault(false)
+        if (!confirmed) {
+            runCatching { target.delete() }
+            sendJsonError(conn, 403, "Forbidden", "tv_rejected",
+                "电视端已拒绝或确认超时，未安装")
+            return
+        }
+        val installError = ApkPushInstaller.install(context, target)
+        runCatching { target.delete() }
+        if (installError != null) {
+            sendJsonError(conn, 500, "Internal Server Error",
+                "install_failed", installError)
+            return
+        }
+        sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8",
+            "{\"ok\":true,\"message\":\"已在电视上拉起系统安装确认\"}"
+                .toByteArray(Charsets.UTF_8))
     }
 
     private fun handleManageSubmit(
@@ -1492,6 +1700,58 @@ class QrSubscriptionServer private constructor(
         val token = params["token"].orEmpty()
         val session = manageSessionOrError(conn, token) ?: return
         val h = session.handlers
+        // 遥控按键：JSON 回执不刷新页面；白名单按键 + 独立限流。
+        if (path == "/manage/remote") {
+            if (!rateLimiter.tryRemote(conn.clientIp)) {
+                sendJsonError(conn, 429, "Too Many Requests", "rate_limited",
+                    "按键过于频繁")
+                return
+            }
+            val key = RemoteKey.fromWire(params["key"].orEmpty())
+            val handler = h.onRemoteKey
+            when {
+                key == null -> sendJsonError(conn, 400, "Bad Request",
+                    "bad_key", "不支持的按键")
+                handler == null -> sendJsonError(conn, 501, "Not Implemented",
+                    "not_wired", "手机遥控尚未接通")
+                else -> {
+                    val err = runCatching { handler(key.wire) }
+                        .getOrElse { "电视执行按键失败" }
+                    if (err == null) {
+                        sendRawResponse(conn, 200, "OK",
+                            "application/json; charset=utf-8",
+                            "{\"ok\":true}".toByteArray(Charsets.UTF_8))
+                    } else {
+                        sendJsonError(conn, 500, "Internal Server Error",
+                            "remote_failed", err)
+                    }
+                }
+            }
+            return
+        }
+        // APK 推送第一步：验管理会话（上方）+ 电视开关，签发一次性上传令牌。
+        if (path == "/manage/apk/prepare") {
+            if (!runCatching { h.apkPushEnabled() }.getOrDefault(false)) {
+                sendJsonError(conn, 403, "Forbidden", "apk_push_disabled",
+                    "电视未开启推送安装（默认关闭），请先在电视设置「更新与关于」中打开")
+                return
+            }
+            if (appContext == null) {
+                sendJsonError(conn, 501, "Not Implemented", "not_wired",
+                    "电视端未就绪，无法接收安装包")
+                return
+            }
+            val uploadToken = generateHexToken()
+            synchronized(apkUploadLock) {
+                apkUploadToken = uploadToken
+                apkUploadExpiresAtMs =
+                    System.currentTimeMillis() + APK_UPLOAD_TOKEN_TTL_MS
+            }
+            sendRawResponse(conn, 200, "OK", "application/json; charset=utf-8",
+                "{\"ok\":true,\"uploadToken\":\"$uploadToken\"}"
+                    .toByteArray(Charsets.UTF_8))
+            return
+        }
         val (notice, isError) = when (path) {
             "/manage/subscription" -> {
                 val name = params["name"].orEmpty().trim().take(64)
@@ -1591,11 +1851,30 @@ class QrSubscriptionServer private constructor(
                     .getOrElse { "电视保存设置失败，请重试" }
                 if (err == null) "设置已保存到电视" to false else err to true
             }
+            "/manage/import" -> {
+                val importer = h.onConfigImport
+                val content = params["file"].orEmpty()
+                    .ifBlank { params["content"].orEmpty() }
+                when {
+                    importer == null ->
+                        "配置导入尚未接通，未导入任何内容" to true
+                    content.isBlank() -> "请选择配置文件" to true
+                    content.length > ConfigTransferFormat.MAX_IMPORT_CHARS ->
+                        "配置文件过大，未导入" to true
+                    ConfigTransferFormat.parse(content) == null ->
+                        "不是 Bulusky 配置文件（格式/版本不符），未导入" to true
+                    else -> {
+                        val msg = runCatching { importer(content) }
+                            .getOrElse { "导入失败：电视处理配置失败" }
+                        msg to msg.startsWith("导入失败")
+                    }
+                }
+            }
             else -> "页面不存在" to true
         }
         val settings = runCatching { h.settingsProvider() }
             .getOrDefault(emptyList())
-        val html = manageHtml(token, settings, notice, isError)
+        val html = manageHtml(token, settings, notice, isError, h)
         sendRawResponse(conn, 200, "OK",
             "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
     }
@@ -1626,7 +1905,8 @@ class QrSubscriptionServer private constructor(
 
     private fun manageHtml(
         token: String, settings: List<ManageSettingItem>,
-        notice: String?, isError: Boolean
+        notice: String?, isError: Boolean,
+        handlers: UnifiedManageHandlers? = null
     ): String {
         val t = escapeHtml(token)
         val noticeHtml = if (!notice.isNullOrBlank()) {
@@ -1676,12 +1956,15 @@ class QrSubscriptionServer private constructor(
                               name="${escapeHtml(item.key)}" value="1"$checked />
                               <span class="track"></span></label>"""
                         }
+                        // 文本类设置值不回显（代理前缀等可能含凭据）：
+                        // 留空表示不修改，电视端保存逻辑须以空=保留为准。
                         "text" -> """<input type="text" inputmode="url"
                             autocomplete="off" autocapitalize="off"
                             autocorrect="off" spellcheck="false"
                             name="${escapeHtml(item.key)}"
-                            value="${escapeHtml(item.value)}"
-                            placeholder="https://proxy.example.com/" />"""
+                            value=""
+                            placeholder="${if (item.value.isNotBlank())
+                                "已设置，留空不修改" else "https://proxy.example.com/"}" />"""
                         "range" -> """<input type="range" min="0" max="100" step="10"
                             name="${escapeHtml(item.key)}"
                             value="${escapeHtml(item.value)}" />"""
@@ -1697,6 +1980,131 @@ class QrSubscriptionServer private constructor(
                 }
                 "<h3>${escapeHtml(group)}</h3>$rows"
             }
+        val remoteAvailable = handlers?.onRemoteKey != null
+        val apkEnabled = handlers != null &&
+            runCatching { handlers.apkPushEnabled() }.getOrDefault(false)
+        val configAvailable = handlers?.onConfigExport != null ||
+            handlers?.onConfigImport != null
+        val remoteSection = if (remoteAvailable) """
+              <details class="card" open>
+                <summary>遥控器<span class="hint">空中鼠标 / 按键</span><span class="chev"></span></summary>
+                <div class="body">
+                  <div class="pad">
+                    <span></span><button type="button" class="key" data-key="up">▲</button><span></span>
+                    <button type="button" class="key" data-key="left">◀</button>
+                    <button type="button" class="key ok" data-key="ok">确定</button>
+                    <button type="button" class="key" data-key="right">▶</button>
+                    <span></span><button type="button" class="key" data-key="down">▼</button><span></span>
+                  </div>
+                  <div class="keys">
+                    <button type="button" class="key" data-key="back">返回</button>
+                    <button type="button" class="key" data-key="home">主页</button>
+                    <button type="button" class="key" data-key="menu">菜单</button>
+                    <button type="button" class="key" data-key="play_pause">播放/暂停</button>
+                    <button type="button" class="key" data-key="vol_down">音量－</button>
+                    <button type="button" class="key" data-key="vol_up">音量＋</button>
+                    <button type="button" class="key" data-key="mute">静音</button>
+                    <button type="button" class="key" data-key="ch_down">频道－</button>
+                    <button type="button" class="key" data-key="ch_up">频道＋</button>
+                  </div>
+                  <p class="note" id="remoteNote"></p>
+                </div>
+              </details>
+        """ else ""
+        val configSection = if (configAvailable) """
+              <details class="card">
+                <summary>配置备份<span class="hint">导出 / 导入</span><span class="chev"></span></summary>
+                <div class="body">
+                  <p class="note">导出为脱敏配置：不含密码、令牌与带凭据的地址参数；挂载只导出类型与地址，导入后需在电视上补填账号密码。</p>
+                  <a class="dl" href="/manage/export?t=$t">导出配置到手机</a>
+                  <form method="POST" action="/manage/import" enctype="multipart/form-data">
+                    <input type="hidden" name="token" value="$t" />
+                    <label>配置文件（bulusky-config.json）</label>
+                    <div class="file"><input type="file" name="file" accept=".json,application/json" required /></div>
+                    <button type="submit">导入到电视</button>
+                  </form>
+                </div>
+              </details>
+        """ else ""
+        val apkSection = """
+              <details class="card">
+                <summary>推送安装<span class="hint">${if (apkEnabled) "已开启" else "默认关闭"}</span><span class="chev"></span></summary>
+                <div class="body">
+                  ${if (apkEnabled) """
+                  <p class="note">仅接受与电视 Bulusky 同包名、同签名的更新包；电视上会先弹确认，系统安装器还会再确认一次。</p>
+                  <label>安装包（.apk）</label>
+                  <div class="file"><input type="file" id="apkFile" accept=".apk,application/vnd.android.package-archive" /></div>
+                  <button type="button" id="apkPushBtn">推送到电视安装</button>
+                  <p class="note" id="apkNote"></p>
+                  """ else """
+                  <p class="note">推送安装默认关闭。如需使用，请先在电视「设置 → 更新与关于」中打开「允许手机推送安装」，再刷新本页。</p>
+                  """}
+                </div>
+              </details>
+        """
+        val manageScript = """
+              <script>
+              (function(){
+                var token = document.querySelector('input[name=token]').value;
+                var note = document.getElementById('remoteNote');
+                var holdTimer = null;
+                function sendKey(k){
+                  var body = 'token=' + encodeURIComponent(token) +
+                    '&key=' + encodeURIComponent(k);
+                  fetch('/manage/remote', {method:'POST',
+                    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+                    body:body}).then(function(r){ return r.json(); })
+                  .then(function(j){
+                    if(note) note.textContent = j.ok ? '' : (j.error || '按键失败');
+                  }).catch(function(){
+                    if(note) note.textContent = '与电视连接失败';
+                  });
+                }
+                document.querySelectorAll('button.key').forEach(function(b){
+                  var k = b.getAttribute('data-key');
+                  b.addEventListener('pointerdown', function(e){
+                    e.preventDefault(); sendKey(k);
+                    holdTimer = setTimeout(function(){
+                      holdTimer = setInterval(function(){ sendKey(k); }, 160);
+                    }, 450);
+                  });
+                  ['pointerup','pointercancel','pointerleave'].forEach(
+                    function(ev){ b.addEventListener(ev, function(){
+                      if(holdTimer){ clearTimeout(holdTimer);
+                        clearInterval(holdTimer); holdTimer = null; }
+                    }); });
+                });
+                var apkBtn = document.getElementById('apkPushBtn');
+                if(apkBtn){
+                  apkBtn.addEventListener('click', function(){
+                    var f = document.getElementById('apkFile').files[0];
+                    var apkNote = document.getElementById('apkNote');
+                    if(!f){ apkNote.textContent = '请先选择安装包'; return; }
+                    apkBtn.disabled = true;
+                    apkNote.textContent = '正在推送…';
+                    fetch('/manage/apk/prepare', {method:'POST',
+                      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+                      body:'token=' + encodeURIComponent(token)})
+                    .then(function(r){ return r.json(); })
+                    .then(function(j){
+                      if(!j.ok) throw new Error(j.error || '电视未开启推送安装');
+                      return fetch('/manage/apk', {method:'POST',
+                        headers:{'X-Bulusky-Token': j.uploadToken,
+                          'Content-Type':'application/vnd.android.package-archive'},
+                        body:f});
+                    }).then(function(r){ return r.json(); })
+                    .then(function(j){
+                      apkNote.textContent = j.ok ?
+                        (j.message || '已推送，请在电视上确认安装') :
+                        (j.error || '推送失败');
+                    }).catch(function(e){
+                      apkNote.textContent = e.message || '推送失败';
+                    }).finally(function(){ apkBtn.disabled = false; });
+                  });
+                }
+              })();
+              </script>
+        """
         return """
             <!doctype html>
             <html lang="zh-CN">
@@ -1782,6 +2190,19 @@ class QrSubscriptionServer private constructor(
                 .switch input:checked+.track{background:var(--accent)}
                 .switch input:checked+.track:after{left:23px}
                 footer{text-align:center;color:var(--muted);font-size:12px;margin-top:22px}
+                .pad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;
+                  max-width:300px;margin:6px auto 14px}
+                .keys{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+                button.key{margin:0;min-height:56px;background:var(--field);
+                  color:var(--text);border:1px solid var(--line);font-size:15px;
+                  touch-action:manipulation;user-select:none;-webkit-user-select:none}
+                button.key.ok{background:linear-gradient(135deg,var(--accent2),#2563eb);color:#fff}
+                button.key:active{opacity:.7}
+                .note{color:var(--muted);font-size:13px;line-height:1.6;margin:12px 0 0}
+                a.dl{display:block;text-align:center;margin-top:14px;min-height:54px;
+                  line-height:54px;border-radius:16px;text-decoration:none;
+                  background:linear-gradient(135deg,var(--accent2),#2563eb);
+                  color:#fff;font-weight:700;font-size:16px}
               </style>
             </head>
             <body><main>
@@ -1836,7 +2257,11 @@ class QrSubscriptionServer private constructor(
                   </form>
                 </div>
               </details>
+              $remoteSection
+              $configSection
+              $apkSection
               <footer>仅在家庭局域网内使用 · 链接 30 分钟后失效</footer>
+              $manageScript
             </main></body>
             </html>
         """.trimIndent()
@@ -1923,6 +2348,7 @@ class QrSubscriptionServer private constructor(
                 return
             }
             // 含旧版可信记录（只有哈希、无令牌密文）无法 v2 认证的情形：明示重新扫码。
+            noteAuthFailure(conn)
             sendJsonError(conn, 401, "Unauthorized", "decrypt_failed",
                 "同步认证失败：配对已失效或版本不兼容，请重新扫描电视二维码")
             return
@@ -2649,7 +3075,8 @@ class QrSubscriptionServer private constructor(
         statusText: String,
         contentType: String,
         body: ByteArray,
-        declaredLength: Int = body.size
+        declaredLength: Int = body.size,
+        extraHeaders: String = ""
     ) {
         val out = BufferedOutputStream(conn.socket.getOutputStream())
         val headers = buildString {
@@ -2657,6 +3084,9 @@ class QrSubscriptionServer private constructor(
             append("Content-Type: $contentType\r\n")
             append("Content-Length: $declaredLength\r\n")
             append("Cache-Control: no-store\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("Referrer-Policy: no-referrer\r\n")
+            if (extraHeaders.isNotEmpty()) append(extraHeaders)
             append("Connection: close\r\n\r\n")
         }
         out.write(headers.toByteArray(Charsets.UTF_8))
@@ -2864,6 +3294,8 @@ class QrSubscriptionServer private constructor(
         private const val SYNC_CLOCK_SKEW_MS = 10L * 60L * 1000L
         private const val SYNC_NONCE_TTL_MS = 15L * 60L * 1000L
         private const val CROSS_SCREEN_TTL_MS = 5L * 60L * 1000L
+        private const val APK_UPLOAD_TOKEN_TTL_MS = 5L * 60L * 1000L
+        private const val MAX_APK_BYTES = 300L * 1024L * 1024L
         private const val CROSS_SCREEN_MAX_CHARS = 4096
         private const val TRUSTED_PREF_NAME = "bulusky_tv_trusted_devices"
         private const val TRUSTED_PREF_KEY = "trusted_devices_json"

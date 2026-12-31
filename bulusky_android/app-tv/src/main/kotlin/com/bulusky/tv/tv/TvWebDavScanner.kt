@@ -2446,7 +2446,7 @@ object TvWebDavScanner {
      * posterUrl 的 origin 建 session，caller headers 只发给该 origin，
      * 跨主机/降级重定向剥离，401 Digest 挑战让位 digest 应答。
      * [maxWidth] 卡片默认 420，整屏背景传 1280 单独解码，避免小图铺满糊。
-     * 内存缓存 LruCache 24MB、磁盘缓存 64MB 上限（超限删最旧）。
+     * 内存缓存 LruCache 8MB、磁盘缓存 64MB 上限（超限删最旧）。
      */
     suspend fun loadPosterBitmap(
         context: Context,

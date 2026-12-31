@@ -353,6 +353,59 @@ class TvMainActivity : ComponentActivity() {
         return done && result.get()
     }
     private var onHandleBackNavigation: (() -> Boolean)? = null
+    // 手机遥控「主页」：系统 HOME 键普通应用注入不了，走应用内回直播主页。
+    @Volatile
+    private var onRemoteHomeRequest: (() -> Unit)? = null
+
+    /**
+     * 手机遥控按键真执行（主线程）：方向/确定/返回/菜单/频道/播放经
+     * dispatchKeyEvent 走与实体遥控完全相同的 onKeyDown/onKeyUp 路径；
+     * 音量走 AudioManager；主页走应用内导航回调。返回 null 成功。
+     */
+    private fun executeRemoteKey(wire: String): String? {
+        val key = RemoteKey.fromWire(wire) ?: return "不支持的按键"
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var error: String? = null
+        mainHandler.post {
+            error = runCatching {
+                when (key) {
+                    RemoteKey.HOME -> {
+                        val home = onRemoteHomeRequest
+                            ?: return@runCatching "主页导航尚未就绪"
+                        home()
+                        null
+                    }
+                    RemoteKey.VOL_UP, RemoteKey.VOL_DOWN, RemoteKey.MUTE -> {
+                        val am = getSystemService(Context.AUDIO_SERVICE)
+                            as AudioManager
+                        val direction = when (key) {
+                            RemoteKey.VOL_UP -> AudioManager.ADJUST_RAISE
+                            RemoteKey.VOL_DOWN -> AudioManager.ADJUST_LOWER
+                            else -> AudioManager.ADJUST_TOGGLE_MUTE
+                        }
+                        am.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC, direction,
+                            AudioManager.FLAG_SHOW_UI
+                        )
+                        null
+                    }
+                    else -> {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        dispatchKeyEvent(KeyEvent(
+                            now, now, KeyEvent.ACTION_DOWN, key.keyCode, 0))
+                        dispatchKeyEvent(KeyEvent(
+                            now, now, KeyEvent.ACTION_UP, key.keyCode, 0))
+                        null
+                    }
+                }
+            }.getOrElse { "电视执行按键失败" }
+            latch.countDown()
+        }
+        val done = runCatching {
+            latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        }.getOrDefault(false)
+        return if (done) error else "电视执行按键超时"
+    }
     private var isFullscreenLiveMode: (() -> Boolean)? = null
 
     private val remoteControlHelper = TvRemoteControlHelper()
@@ -465,6 +518,28 @@ class TvMainActivity : ComponentActivity() {
         // 崩溃日志落盘（此前只有手机端装了，TV 崩溃无迹可查）：
         // 写 filesDir/bulusky_crash.log 后仍交回系统默认处理。
         LocalCrashReporter.install(filesDir)
+        // 崩溃安全模式（TvSafeMode）：10 分钟内崩溃 ≥2 次则本次启动
+        // 关闭玻璃/刮削/自动播放。必须在 LocalCrashReporter 之后装，
+        // 计数处理器链式交回它写崩溃日志。刮削靠其 isEnabled 门控
+        // 全局生效（含影视库页 enqueue），故临时挂起开关并记账，
+        // 干净运行后恢复用户原设置；玻璃/自动播放只压生效值不改偏好。
+        if (TvSafeMode.beginLaunch(applicationContext) &&
+            TvMetadataScraper.isEnabled(applicationContext) &&
+            !TvSafeMode.scrapingSuspended(applicationContext)
+        ) {
+            TvMetadataScraper.setEnabled(applicationContext, false)
+            TvSafeMode.setScrapingSuspended(applicationContext, true)
+        }
+        // 稳定运行满 CLEAN_RUN_MS 视为干净运行：清崩溃计数（下次启动
+        // 恢复正常模式）并恢复被安全模式挂起的刮削开关。Activity
+        // 提前销毁时 onDestroy 清回调，本次不记干净运行。
+        mainHandler.postDelayed({
+            TvSafeMode.markCleanRun(applicationContext)
+            if (TvSafeMode.scrapingSuspended(applicationContext)) {
+                TvMetadataScraper.setEnabled(applicationContext, true)
+                TvSafeMode.setScrapingSuspended(applicationContext, false)
+            }
+        }, TvSafeMode.CLEAN_RUN_MS)
         StartupOptimizer.markAppStart()
         // 系统启动窗保留到首帧真正上屏，避免重主屏组合期间露出无 Logo 蓝底；
         // 首帧即应用内启动页（Activity 根层，默认经典版无光晕 Logo），两者同深色底衔接。
@@ -610,6 +685,10 @@ class TvMainActivity : ComponentActivity() {
                             showSplashIntro = splashIntroVisible,
                             onSplashFinished = {
                                 splashIntroVisible = false
+                            },
+                            remoteKeyExecutor = { wire -> executeRemoteKey(wire) },
+                            registerRemoteHome = { handler ->
+                                onRemoteHomeRequest = handler
                             },
                             onRestartQrServer = { onResult ->
                                 Thread({
@@ -862,7 +941,10 @@ private fun TvLiveExperienceScreen(
     // 启动层状态由 Activity 根层持有（首帧先上启动页、再组合重主屏），
     // 本屏只消费门控（焦点/返回），不再自带覆盖层。
     showSplashIntro: Boolean = true,
-    onSplashFinished: () -> Unit = {}
+    onSplashFinished: () -> Unit = {},
+    // 手机遥控按键执行（Activity 实现 dispatchKeyEvent/音量/主页分发）。
+    remoteKeyExecutor: (String) -> String? = { "手机遥控尚未接通" },
+    registerRemoteHome: ((() -> Unit)?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val uiHandler = remember { Handler(Looper.getMainLooper()) }
@@ -872,8 +954,41 @@ private fun TvLiveExperienceScreen(
     androidx.compose.runtime.SideEffect {
         (context as? TvMainActivity)?.imeVisible = { imeBottom > 0 }
     }
-    val epgEngine = remember { EnhancedEpgEngine(File(context.cacheDir, "epg")) }
+    // 安全模式生效值（TvSafeMode.beginLaunch 已在 onCreate 判定）：
+    // 玻璃/刮削/自动播放只压生效值，用户偏好不被改写。
+    val safeMode = remember { TvSafeMode.isSafeMode }
+    // EPG 缓存隔离：每订阅源一个引擎实例 + 独立缓存目录，键 =
+    // 源 id + EPG 地址哈希（源改 EPG 地址自动换新隔离区，旧区按 TTL
+    // 清理）；无源归属的频道走 global 引擎（沿用旧 cacheDir/epg，
+    // 既有缓存不丢）。单源刷新失败/空结果只影响该源，绝不清空
+    // 其它源或该源已有节目单。TTL 内非强制刷新直接复用已加载数据。
+    val epgEngines = remember { mutableMapOf<String, EnhancedEpgEngine>() }
+    val epgCountsByKey = remember { mutableStateMapOf<String, Int>() }
+    val epgUrlBySource = remember { mutableStateMapOf<String, String>() }
+    val epgInFlightKeys = remember { mutableSetOf<String>() }
+    val epgTtlMs = 6L * 60L * 60L * 1000L
+    fun epgKeyFor(sourceId: String, url: String): String {
+        if (sourceId.isBlank() || url.isBlank()) return "global"
+        val safeId = sourceId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+            .take(48).ifBlank { "src" }
+        val urlHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(url.trim().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }.take(12)
+        return "$safeId-$urlHash"
+    }
+    fun epgEngineForKey(key: String): EnhancedEpgEngine =
+        // 多源并发刷新在后台线程取引擎，注册表访问须同步。
+        synchronized(epgEngines) { epgEngines.getOrPut(key) {
+            EnhancedEpgEngine(
+                if (key == "global") File(context.cacheDir, "epg")
+                else File(context.cacheDir, "epg_src/$key")
+            )
+        } }
     val failoverAggregator = remember { MultiSourceChannelAggregator() }
+    // [TvPlaybackMemory] 播放记忆/线路健康/缓冲统计（可移除模块，
+    // 删除 TvPlaybackMemory.kt 与本文件全部 [TvPlaybackMemory] 钩子即卸载）。
+    val playbackMemory = remember { TvPlaybackMemory(context) }
+    val bufferStats = remember { TvBufferStatsCollector() }
 
     var activeTab by remember { mutableStateOf(TvTopTab.LIVE) }
     var selectedCategory by remember { mutableStateOf("全部") }
@@ -887,7 +1002,13 @@ private fun TvLiveExperienceScreen(
     var showAdvancedDiagnostics by remember { mutableStateOf(false) }
     var isFullscreenPreview by remember { mutableStateOf(false) }
     var currentChannelIndex by remember { mutableIntStateOf(0) }
-    var statusNotice by remember { mutableStateOf<String?>(null) }
+    var statusNotice by remember {
+        mutableStateOf<String?>(
+            if (safeMode) {
+                "安全模式已启用（近期多次崩溃）：液态玻璃、在线刮削、自动播放已暂停，稳定运行后下次启动自动恢复"
+            } else null
+        )
+    }
     var activeStreamUrl by remember { mutableStateOf<String?>(null) }
     var securityRevealTick by remember { mutableIntStateOf(0) }
     var securitySessionUnlocked by remember { mutableStateOf(false) }
@@ -1011,13 +1132,19 @@ private fun TvLiveExperienceScreen(
 
     var fontScaleIndex by remember { mutableIntStateOf(prefs.getInt("pref_font_scale_index", 0)) }
     var startupSound by remember { mutableStateOf(prefs.getBoolean("pref_startup_sound", true)) }
-    var autoPlayNext by remember { mutableStateOf(prefs.getBoolean("pref_auto_play_next", true)) }
+    var autoPlayNext by remember {
+        mutableStateOf(prefs.getBoolean("pref_auto_play_next", true) && !safeMode)
+    }
     var autoSkipIntroOutro by remember { mutableStateOf(prefs.getBoolean("pref_auto_skip_intro_outro", false)) }
     var defaultResolution by remember { mutableStateOf(prefs.getString("pref_default_resolution", "自动") ?: "自动") }
     var defaultPlaybackSpeed by remember { mutableFloatStateOf(prefs.getFloat("pref_default_speed", 1.0f)) }
     var hdrPassthrough by remember { mutableStateOf(prefs.getBoolean("pref_hdr_passthrough", true)) }
     var autoFailover by remember { mutableStateOf(true) } // 内部默认强制开，忽略旧偏好
     var useUpdateMirror by remember { mutableStateOf(prefs.getBoolean("pref_update_mirror", true)) }
+    // 手机推送安装开关（默认关）：与 ApkPushSettings 同一 pref，电视设置里切换。
+    var apkPushEnabled by remember {
+        mutableStateOf(prefs.getBoolean(ApkPushSettings.PREF_KEY, false))
+    }
     // 高级兼容（bulusky_compat，播放器/拉取层同读）：硬解解码器、
     // GitHub 代理、DNS、RTSP 传输。
     val compatPrefs = remember {
@@ -1090,7 +1217,9 @@ private fun TvLiveExperienceScreen(
     }
     var aiConfig by remember { mutableStateOf(com.bulusky.tv.tv.ai.BuluskyAIConfig.load(context)) }
     // 在线刮削状态（引擎在 TvMetadataScraper；此处只承载开关/密钥有无/状态文案）。
-    var scrapeEnabled by remember { mutableStateOf(TvMetadataScraper.isEnabled(context)) }
+    var scrapeEnabled by remember {
+        mutableStateOf(TvMetadataScraper.isEnabled(context) && !safeMode)
+    }
     var tmdbHasUserKey by remember { mutableStateOf(TvMetadataScraper.hasUserKey(context)) }
     var scrapeStatusText by remember { mutableStateOf(TvMetadataScraper.statusText(context)) }
     LaunchedEffect(activeTab) {
@@ -1114,7 +1243,7 @@ private fun TvLiveExperienceScreen(
     var focusedChannelIndex by remember { mutableIntStateOf(-1) }
     val uiModeNight = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
         Configuration.UI_MODE_NIGHT_YES
-    val effectiveGlass = when (glassMode) {
+    val effectiveGlass = !safeMode && when (glassMode) {
         "solid" -> false
         "system" -> uiModeNight
         else -> true
@@ -1417,7 +1546,8 @@ private fun TvLiveExperienceScreen(
     val latestActiveStreamUrl by rememberUpdatedState(activeStreamUrl)
     val latestCurrentChannelIndex by rememberUpdatedState(currentChannelIndex)
     val latestAutoFailover by rememberUpdatedState(autoFailover)
-    val latestAutoPlayNext by rememberUpdatedState(autoPlayNext)
+    // 安全模式下即使同步/设置改回 autoPlayNext，生效值仍为关。
+    val latestAutoPlayNext by rememberUpdatedState(autoPlayNext && !safeMode)
     val latestActiveTab by rememberUpdatedState(activeTab)
     val latestShowQrSplitScreen by rememberUpdatedState(showQrSplitScreen)
     val latestShowMediaLibrary by rememberUpdatedState(showMediaLibrary)
@@ -1445,6 +1575,25 @@ private fun TvLiveExperienceScreen(
     val latestSearchKeyboardOpen by rememberUpdatedState(searchKeyboardOpen)
     val latestSearchInputFocused by rememberUpdatedState(searchInputFocused)
     val latestShowSplashIntro by rememberUpdatedState(showSplashIntro)
+
+    /**
+     * 按频道所属订阅源隔离查询 EPG：优先该源自己的引擎（已加载才用），
+     * 该源无 EPG/未加载/刷新失败时退回 global 引擎；两者皆无数据返回
+     * 空表，不编造。单源失败绝不影响其它源的查询结果。
+     */
+    fun epgLookup(ch: TvChannelItem) = run {
+        val sourceUrl = epgUrlBySource[ch.sourceId]
+            ?: subscriptions.firstOrNull { it.id == ch.sourceId }?.epgUrl
+            ?: ""
+        val sourceKey = epgKeyFor(ch.sourceId, sourceUrl)
+        val key = when {
+            sourceKey != "global" && (epgCountsByKey[sourceKey] ?: 0) > 0 -> sourceKey
+            (epgCountsByKey["global"] ?: 0) > 0 -> "global"
+            else -> null
+        }
+        if (key == null) emptyList()
+        else epgEngineForKey(key).lookup(ch.tvgId.ifBlank { null }, ch.name)
+    }
 
     fun parseXmltvEpochMs(raw: String): Long? {
         val digits = raw.takeWhile { it.isDigit() }
@@ -1474,8 +1623,7 @@ private fun TvLiveExperienceScreen(
 
     /** 真实 EPG 当前/下一档/进度；无 XMLTV 数据返回空，不编造、不弹失败。 */
     fun epgNowNext(ch: TvChannelItem): Triple<String, String, Float?> {
-        if (epgProgramCount <= 0) return Triple("", "", null)
-        val progs = epgEngine.lookup(ch.tvgId.ifBlank { null }, ch.name)
+        val progs = epgLookup(ch)
         if (progs.isEmpty()) return Triple("", "", null)
         val nowMs = System.currentTimeMillis()
         var current = ""
@@ -1496,10 +1644,10 @@ private fun TvLiveExperienceScreen(
     }
 
     val currentEpgTitle = remember(activeChannel?.id, activeChannel?.name, epgRefreshTick) {
-        if (activeChannel == null || epgProgramCount <= 0) {
+        if (activeChannel == null) {
             null
         } else {
-            val progs = epgEngine.lookup(activeChannel.tvgId.ifBlank { null }, activeChannel.name)
+            val progs = epgLookup(activeChannel)
             val nowMs = System.currentTimeMillis()
             val matched = progs.firstOrNull { p ->
                 val s = parseXmltvEpochMs(p.start)
@@ -1521,8 +1669,7 @@ private fun TvLiveExperienceScreen(
 
     // 每频道 EPG 当前/下一档 + 进度（真实 XMLTV 数据；无数据返回空/null 不造假）
     fun epgTextFor(ch: TvChannelItem): String {
-        if (epgProgramCount <= 0) return ""
-        val progs = epgEngine.lookup(ch.tvgId.ifBlank { null }, ch.name)
+        val progs = epgLookup(ch)
         if (progs.isEmpty()) return ""
         val nowMs = System.currentTimeMillis()
         val current = progs.firstOrNull { prog ->
@@ -1542,9 +1689,8 @@ private fun TvLiveExperienceScreen(
         }
     }
     fun epgProgressFor(ch: TvChannelItem): Float? {
-        if (epgProgramCount <= 0) return null
         val nowMs = System.currentTimeMillis()
-        for (prog in epgEngine.lookup(ch.tvgId.ifBlank { null }, ch.name)) {
+        for (prog in epgLookup(ch)) {
             val s = parseXmltvEpochMs(prog.start) ?: continue
             val e = parseXmltvEpochMs(prog.stop) ?: continue
             if (nowMs in s until e && e > s) {
@@ -2410,6 +2556,20 @@ private fun TvLiveExperienceScreen(
             return fastest.first
         }
         if (lastSuccess != null) return lastSuccess
+        // [TvPlaybackMemory] 无测速/无上次成功时，用跨重启线路健康分
+        // 选线：只在有真实样本、未在失败冷却、且健康分不低于中性
+        // 附近时生效；全是已知差线路时落回聚合器顺序，不硬选。
+        val (healthTvgId, healthName) = aggregatorIdentity(ch)
+        candidates
+            .filter { route ->
+                (playbackMemory.lineHealth(route.url)?.samples ?: 0) > 0 &&
+                    !failoverAggregator.isInFailureCooldown(
+                        healthTvgId, healthName, route.url
+                    )
+            }
+            .maxByOrNull { playbackMemory.lineScore(it.url) }
+            ?.takeIf { playbackMemory.lineScore(it.url) >= 0.45 }
+            ?.let { return it }
         val (aggTvgId, aggName) = aggregatorIdentity(ch)
         val sequence = failoverAggregator.failoverSequence(aggTvgId, aggName)
         sequence.firstOrNull { seq ->
@@ -2434,7 +2594,13 @@ private fun TvLiveExperienceScreen(
         val others = routes.filter { r -> candidates.none { it.url == r.url } }
         fun speedOrdered(list: List<TvChannelItem>): List<TvChannelItem> =
             list.withIndex()
-                .sortedBy { routeSpeedRank(it.value.url, it.index) }
+                // [TvPlaybackMemory] 测速排序键折入线路健康分：
+                // 历史好线路提前、反复失败/卡顿线路延后（不跨测速分桶翻转）。
+                .sortedBy {
+                    playbackMemory.healthAdjustedRank(
+                        routeSpeedRank(it.value.url, it.index), it.value.url
+                    )
+                }
                 .map { it.value }
         val ordered = speedOrdered(candidates) + speedOrdered(others)
         val (aggTvgId, aggName) = aggregatorIdentity(ch)
@@ -2477,6 +2643,15 @@ private fun TvLiveExperienceScreen(
                 digestPassword = digestPassword
             )
             statusNotice = "正在播放：$channelName"
+            // [TvPlaybackMemory] 新会话开始计起播/卡顿；上一会话未结束
+            // 的缓冲中断按真实时长结算进该线路健康（切台/换线时）。
+            val prevSession = bufferStats.onSessionStart(clean)
+            if (prevSession != null) {
+                playbackMemory.recordLineRebufferByHash(
+                    prevSession.sessionLineHash,
+                    prevSession.openRebufferMs(System.currentTimeMillis())
+                )
+            }
         }.onFailure { err ->
             // 起播同步异常留脱敏痕（此前只弹提示，自动退出无迹可查）；
             // Error（如 OOM）落盘后仍上抛给全局崩溃处理器，不假装恢复。
@@ -3182,24 +3357,65 @@ private fun TvLiveExperienceScreen(
         }
     }
 
+    /**
+     * 按源隔离刷新 EPG：[sourceId] 为空走 global，其余走该源独立
+     * 引擎/缓存目录。失败或空结果（count<=0）绝不清空该源已有
+     * 节目单、更不影响其它源；非强制刷新在 TTL 内且已有数据时
+     * 直接复用，不重复拉取。引擎内部磁盘缓存策略不在本文件可见
+     * 范围：进程重启后首次非强制刷新仍调 loadUrl(forceRefresh=false)
+     * 由引擎决定读盘或拉网，TTL 只保证进程内不重复刷新。
+     */
     fun refreshEpg(
         targetUrl: String = epgUrl,
         forceRefresh: Boolean = true,
-        silent: Boolean = false
+        silent: Boolean = false,
+        sourceId: String = ""
     ) {
-        if (epgRefreshing || targetUrl.isBlank()) return
+        if (targetUrl.isBlank()) return
+        val key = epgKeyFor(sourceId, targetUrl)
+        if (sourceId.isNotBlank()) epgUrlBySource[sourceId] = targetUrl
+        if (key in epgInFlightKeys) return
+        val nowMs = System.currentTimeMillis()
+        if (!forceRefresh && (epgCountsByKey[key] ?: 0) > 0 &&
+            nowMs - prefs.getLong("epg_ok_$key", 0L) in 0 until epgTtlMs
+        ) return
+        epgInFlightKeys.add(key)
         epgRefreshing = true
         if (!silent) statusNotice = "正在更新 EPG 节目单…"
+        // 主线程先算活跃隔离键，后台清理过期孤儿目录时不读订阅快照表。
+        val activeKeys = subscriptions.map { epgKeyFor(it.id, it.epgUrl) }.toSet() +
+            epgUrlBySource.map { (id, url) -> epgKeyFor(id, url) } +
+            epgInFlightKeys + key
         Thread({
-            val count = runCatching { epgEngine.loadUrl(targetUrl, forceRefresh = forceRefresh) }.getOrElse { -1 }
+            val count = runCatching {
+                epgEngineForKey(key).loadUrl(targetUrl, forceRefresh = forceRefresh)
+            }.getOrElse { -1 }
+            if (count > 0) {
+                // 清理已删源/已改 EPG 地址留下的过期隔离目录（超 TTL
+                // 且不在活跃键内）；活跃源与 global 永不触碰。
+                runCatching {
+                    File(context.cacheDir, "epg_src").listFiles()
+                        ?.filter {
+                            it.isDirectory && it.name !in activeKeys &&
+                                nowMs - it.lastModified() > epgTtlMs
+                        }
+                        ?.forEach { it.deleteRecursively() }
+                }
+            }
             uiHandler.post {
-                epgRefreshing = false
-                if (count >= 0) {
-                    epgProgramCount = count
+                epgInFlightKeys.remove(key)
+                epgRefreshing = epgInFlightKeys.isNotEmpty()
+                if (count > 0) {
+                    epgCountsByKey[key] = count
+                    epgProgramCount = epgCountsByKey.values.sum()
                     epgRefreshTick++
+                    prefs.edit()
+                        .putLong("epg_ok_$key", System.currentTimeMillis())
+                        .apply()
                     if (!silent) statusNotice = "EPG 已更新（共 $count 条节目）"
                 } else if (!silent) {
                     // 手动刷新才提示；自动/未配置 EPG 不弹失败、不阻塞播放。
+                    // 失败/空结果保留旧节目单（计数与引擎数据均不动）。
                     statusNotice = "EPG 加载失败，已保留旧节目单"
                 }
             }
@@ -3559,7 +3775,14 @@ private fun TvLiveExperienceScreen(
         return Triple(null, null, "订阅地址不合法，已保留原频道列表")
     }
 
-    fun adoptDetectedEpg(detected: String?) {
+    fun adoptDetectedEpg(detected: String?, sourceId: String = "") {
+        // 该源自己的 EPG 先进该源隔离区刷新（TTL 内自动跳过），
+        // 与 global 互不覆盖；源无自带 EPG 时其频道查询退回 global。
+        if (sourceId.isNotBlank() && !detected.isNullOrBlank() &&
+            PlaybackUrlSafety.isHttpUrl(detected)
+        ) {
+            refreshEpg(detected, forceRefresh = false, silent = true, sourceId = sourceId)
+        }
         // 订阅自带 EPG 只在用户未手动设置时采用，不静默覆盖手动地址。
         val epgIsAuto = prefs.getBoolean("pref_epg_auto", true)
         if (epgIsAuto && !detected.isNullOrBlank() && detected != epgUrl &&
@@ -3568,7 +3791,7 @@ private fun TvLiveExperienceScreen(
             epgUrl = detected
             putEncryptedPref("pref_epg_url", epgUrl)
         }
-        if (epgProgramCount == 0 && epgUrl.isNotBlank()) {
+        if ((epgCountsByKey["global"] ?: 0) == 0 && epgUrl.isNotBlank()) {
             refreshEpg(epgUrl, forceRefresh = false, silent = true)
         }
     }
@@ -3587,6 +3810,8 @@ private fun TvLiveExperienceScreen(
         Thread({
             val collected = mutableListOf<TvChannelItem>()
             var foundEpg: String? = null
+            // 每源 EPG 分别收集、分别进隔离区刷新，不再首源赢家通吃。
+            val epgBySource = mutableMapOf<String, String>()
             val successIds = mutableSetOf<String>()
             val failures = mutableListOf<String>()
             val failureBySource = mutableMapOf<String, String>()
@@ -3597,9 +3822,10 @@ private fun TvLiveExperienceScreen(
                 if (items != null) {
                     collected.addAll(items)
                     successIds.add(sub.id)
+                    val subEpg = sub.epgUrl.ifBlank { parsedEpg.orEmpty() }
+                    if (subEpg.isNotBlank()) epgBySource[sub.id] = subEpg
                     if (foundEpg == null) {
-                        foundEpg = sub.epgUrl.ifBlank { parsedEpg.orEmpty() }
-                            .ifBlank { null }
+                        foundEpg = subEpg.ifBlank { null }
                     }
                 } else {
                     oldBySource[sub.id]?.let { collected.addAll(it) }
@@ -3689,6 +3915,7 @@ private fun TvLiveExperienceScreen(
                     silent -> "已静默更新 ${collected.size} 个频道"
                     else -> "已加载 ${collected.size} 个频道"
                 }
+                epgBySource.forEach { (id, url) -> adoptDetectedEpg(url, id) }
                 adoptDetectedEpg(foundEpg)
             }
         }, "BuluskyTvSubLoad").start()
@@ -3753,7 +3980,10 @@ private fun TvLiveExperienceScreen(
                 if (notify) {
                     statusNotice = "已更新「${sub.name}」：${items.size} 个频道"
                 }
-                adoptDetectedEpg(sub.epgUrl.ifBlank { parsedEpg.orEmpty() }.ifBlank { null })
+                adoptDetectedEpg(
+                    sub.epgUrl.ifBlank { parsedEpg.orEmpty() }.ifBlank { null },
+                    sourceId = sub.id
+                )
             }
         }, "BuluskyTvSubRefreshOne").start()
     }
@@ -3856,6 +4086,8 @@ private fun TvLiveExperienceScreen(
             prefs.edit().putBoolean("pref_epg_auto", false).apply()
             putEncryptedPref("pref_epg_url", epgUrl)
             refreshEpg(epgUrl, forceRefresh = true, silent = true)
+            // 该源隔离区同步换新地址刷新（新键新目录，旧区按 TTL 清理）。
+            refreshEpg(updated.epgUrl, forceRefresh = true, silent = true, sourceId = updated.id)
         }
         when {
             !updated.enabled && old.enabled -> {
@@ -4439,6 +4671,15 @@ private fun TvLiveExperienceScreen(
     }
 
 
+    // 手机遥控主页回调（应用内回直播主页并关扫码分屏）。
+    DisposableEffect(Unit) {
+        registerRemoteHome {
+            showQrSplitScreen = false
+            activeTab = TvTopTab.LIVE
+        }
+        onDispose { registerRemoteHome(null) }
+    }
+
     // 统一管理页回调：手机提交切主线程真保存；设置只镜像已有键，
     // 凭据（EPG/AI Key/挂载密码）永不下发到页面。
     DisposableEffect(Unit) {
@@ -4626,7 +4867,153 @@ private fun TvLiveExperienceScreen(
                     statusNotice = "手机已更新电视设置"
                 }
                 null
-            }
+            },
+            onRemoteKey = { wire -> remoteKeyExecutor(wire) },
+            // 配置导出（脱敏）：订阅地址去 userinfo/query（常含令牌），
+            // 挂载只出类型/名称/地址/路径，账号密码令牌永不导出；
+            // 设置只出白名单键，文本类与敏感键一律不出。
+            onConfigExport = {
+                runCatching {
+                    val subs = org.json.JSONArray()
+                    subscriptions.toList().forEach { sub ->
+                        val (cleanUrl, redacted) =
+                            ConfigExportSanitizer.sanitizeUrl(sub.url)
+                        subs.put(org.json.JSONObject()
+                            .put("name", sub.name)
+                            .put("url", cleanUrl)
+                            .put("urlRedacted", redacted)
+                            .put("enabled", sub.enabled)
+                            .put("isVod", sub.isVod))
+                    }
+                    val mounts = org.json.JSONArray()
+                    TvMountStore.load(context).forEach { mount ->
+                        val (cleanAddr, _) =
+                            ConfigExportSanitizer.sanitizeUrl(mount.serverUrl)
+                        mounts.put(org.json.JSONObject()
+                            .put("type", mount.type.name)
+                            .put("name", mount.name)
+                            .put("address", cleanAddr)
+                            .put("path", mount.path)
+                            .put("verifyCert", mount.verifyCert)
+                            .put("credentialsOmitted", true))
+                    }
+                    val settings = org.json.JSONObject()
+                    listOf(
+                        "quality" to qualityTierText,
+                        "buffer" to bufferModeText,
+                        "decode" to decodeMode,
+                        "speed" to defaultPlaybackSpeed.toString(),
+                        "auto_next" to if (autoPlayNext) "1" else "0",
+                        "skip" to if (autoSkipIntroOutro) "1" else "0",
+                        "hdr" to if (hdrPassthrough) "1" else "0",
+                        "glass" to glassMode,
+                        "glass_strength" to glassStrength.toString(),
+                        "logo" to logoStyle,
+                        "font" to fontScaleIndex.toString(),
+                        "startup_sound" to if (startupSound) "1" else "0",
+                        "sub_interval" to subIntervalHours.toString(),
+                        "rtsp" to if (rtspTcp) "tcp" else "udp",
+                        "dns" to dnsMode
+                    ).forEach { (k, v) ->
+                        if (!ConfigExportSanitizer.isSensitiveSettingKey(k)) {
+                            settings.put(k, v)
+                        }
+                    }
+                    org.json.JSONObject()
+                        .put("format", ConfigTransferFormat.FORMAT)
+                        .put("version", ConfigTransferFormat.VERSION)
+                        .put("exportedAt", System.currentTimeMillis())
+                        .put("subscriptions", subs)
+                        .put("mounts", mounts)
+                        .put("settings", settings)
+                        .toString(2)
+                }.getOrNull()
+            },
+            // 配置导入：只认脱敏格式；被遮蔽的订阅地址与无凭据挂载
+            // 诚实跳过并计数，绝不把残缺地址当真源存进电视。
+            onConfigImport = { raw ->
+                val root = ConfigTransferFormat.parse(raw)
+                if (root == null) {
+                    "导入失败：不是 Bulusky 配置文件"
+                } else {
+                    var subAdded = 0
+                    var subSkipped = 0
+                    val subsArr = root.optJSONArray("subscriptions")
+                    val toAdd = mutableListOf<Pair<String, String>>()
+                    if (subsArr != null) {
+                        for (i in 0 until subsArr.length()) {
+                            val item = subsArr.optJSONObject(i) ?: continue
+                            val url = item.optString("url", "").trim()
+                            if (url.isBlank() ||
+                                item.optBoolean("urlRedacted", false) ||
+                                !PlaybackUrlSafety.isHttpUrl(url)
+                            ) {
+                                subSkipped++
+                            } else {
+                                toAdd.add(
+                                    item.optString("name", "导入订阅") to url)
+                                subAdded++
+                            }
+                        }
+                    }
+                    val mountCount =
+                        root.optJSONArray("mounts")?.length() ?: 0
+                    val settingsObj = root.optJSONObject("settings")
+                    val settingsMap = mutableMapOf<String, String>()
+                    if (settingsObj != null) {
+                        val keys = settingsObj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            if (!ConfigExportSanitizer
+                                    .isSensitiveSettingKey(k)) {
+                                settingsMap[k] = settingsObj.optString(k, "")
+                            }
+                        }
+                    }
+                    uiHandler.post {
+                        toAdd.forEach { (name, url) ->
+                            addOrPushSubscription(
+                                name, url, false, closeQrScreen = false)
+                        }
+                        // 设置只落白名单 pref（与管理页 onSettings 同键）；
+                        // 播放类生效值下次打开播放/重启后完全一致。
+                        val editor = prefs.edit()
+                        settingsMap["quality"]?.takeIf {
+                            it in listOf("720P", "1080P", "2K", "4K HDR")
+                        }?.let { editor.putString("pref_quality_tier", it) }
+                        settingsMap["buffer"]?.takeIf {
+                            it in listOf("低延迟", "均衡", "流畅")
+                        }?.let { editor.putString("pref_playback_buffer", it) }
+                        settingsMap["auto_next"]?.let {
+                            editor.putBoolean("pref_auto_play_next", it == "1")
+                        }
+                        settingsMap["skip"]?.let {
+                            editor.putBoolean(
+                                "pref_auto_skip_intro_outro", it == "1")
+                        }
+                        settingsMap["hdr"]?.let {
+                            editor.putBoolean("pref_hdr_passthrough", it == "1")
+                        }
+                        settingsMap["glass"]?.takeIf {
+                            it in listOf("glass", "solid", "system")
+                        }?.let { editor.putString("pref_glass_mode", it) }
+                        settingsMap["logo"]?.takeIf {
+                            it in listOf("classic", "galaxy")
+                        }?.let { editor.putString("pref_logo_style", it) }
+                        editor.apply()
+                        statusNotice = "手机已导入配置"
+                    }
+                    "导入完成：订阅 $subAdded 个已提交" +
+                        (if (subSkipped > 0)
+                            "，$subSkipped 个因地址脱敏跳过（请手动补填）"
+                        else "") +
+                        (if (mountCount > 0)
+                            "；挂载 $mountCount 个未导入（不含账号密码，请在电视上重新添加）"
+                        else "") +
+                        "；设置 ${settingsMap.size} 项已保存"
+                }
+            },
+            apkPushEnabled = { apkPushEnabled }
         ))
         onDispose { registerManageHandlers(null) }
     }
@@ -4888,7 +5275,8 @@ private fun TvLiveExperienceScreen(
 
     // 起播：直播页签自动起播；收藏/搜索点播进全屏后同样真切流到所点频道（不看旧流）。
     LaunchedEffect(initialLoadDone, showSplashIntro) {
-        if (initialLoadDone && !showSplashIntro && !liveAutoplayReady) {
+        // 安全模式不自动起播：手动点选频道仍可播放（直达 playStreamDirect）。
+        if (!safeMode && initialLoadDone && !showSplashIntro && !liveAutoplayReady) {
             // 有缓存频道时只等 300ms 让首帧落位即起播；无缓存（首装/大表
             // 网络发布）保留 2.5s 防 ANR 门控。
             delay(if (allChannels.isNotEmpty()) 300L else 2_500L)
@@ -4967,6 +5355,8 @@ private fun TvLiveExperienceScreen(
             val (aggTvgId, aggName) = aggregatorIdentity(ch)
             failoverAggregator.markFailed(aggTvgId, aggName, url)
             markRouteFailed(url)
+            // [TvPlaybackMemory] 看门狗超时/持续卡顿记线路健康失败。
+            playbackMemory.recordLineFailure(url)
             val speedText = TvRouteSpeedTester.cached(backup.url)
                 ?.latencyMs?.let { "（响应约 ${it}ms）" } ?: ""
             statusNotice = if (firstFrameTimeout) {
@@ -5101,6 +5491,10 @@ private fun TvLiveExperienceScreen(
                         exo.currentPosition.coerceAtLeast(0L)
                     liveBufferedMs =
                         exo.bufferedPosition.coerceAtLeast(0L)
+                    // [TvPlaybackMemory] 预加载余量样本（收集器内节流）。
+                    bufferStats.onBufferSample(
+                        (liveBufferedMs - livePositionMs).coerceAtLeast(0L)
+                    )
                     val opts = buildTvTrackOptions(exo)
                     if (opts != liveTrackOptions) {
                         liveTrackOptions = opts
@@ -5287,6 +5681,9 @@ private fun TvLiveExperienceScreen(
                     val (aggTvgId, aggName) = aggregatorIdentity(ch)
                     failoverAggregator.markFailed(aggTvgId, aggName, currentUrl)
                     markRouteFailed(currentUrl)
+                    // [TvPlaybackMemory] 与死线路计数同门控记健康失败
+                    // （解码/参数集/锁线/点播错误已在上方提前返回，不记）。
+                    playbackMemory.recordLineFailure(currentUrl)
                     val backup = if (latestAutoFailover) {
                         nextRouteFor(ch, currentUrl)
                     } else null
@@ -5311,6 +5708,38 @@ private fun TvLiveExperienceScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                // [TvPlaybackMemory] 缓冲统计喂入 + 真实事件记健康：
+                // 首帧成功只记一次（卡顿恢复的 READY 不刷分），
+                // 卡顿结束记时长；点播直播放不记线路健康。
+                val bufferEvent = bufferStats.onPlaybackStateChanged(playbackState)
+                if (latestDirectPlaybackUrl == null) {
+                    val eventUrl = latestActiveStreamUrl
+                    val eventChannel = latestActiveChannel
+                    if (!eventUrl.isNullOrBlank() && eventChannel != null &&
+                        bufferStats.state.sessionLineHash ==
+                        playbackMemory.lineHash(eventUrl)
+                    ) {
+                        when (bufferEvent.kind) {
+                            TvBufferEvent.Kind.FIRST_READY -> {
+                                playbackMemory.recordLineSuccess(
+                                    eventUrl,
+                                    bufferEvent.startupMs.takeIf { it >= 0 }
+                                )
+                                playbackMemory.recordChannelPlayed(
+                                    channelRouteKey(eventChannel),
+                                    routesFor(eventChannel)
+                                        .indexOfFirst { it.url == eventUrl },
+                                    eventUrl
+                                )
+                            }
+                            TvBufferEvent.Kind.REBUFFER_ENDED ->
+                                playbackMemory.recordLineRebuffer(
+                                    eventUrl, bufferEvent.durationMs
+                                )
+                            TvBufferEvent.Kind.NONE -> Unit
+                        }
+                    }
+                }
                 if (playbackState == Player.STATE_READY) {
                     latestActiveStreamUrl?.let { url ->
                         markRouteSuccess(url)
@@ -5894,6 +6323,7 @@ private fun TvLiveExperienceScreen(
                 autoFailover = autoFailover,
                 pinLockEnabled = pinLockEnabled,
                 useUpdateMirror = useUpdateMirror,
+                apkPushEnabled = apkPushEnabled,
                 epgSummary = epgText,
                 watchHistoryCount = watchHistory.size,
                 searchHistoryCount = searchHistory.size,
@@ -5986,8 +6416,12 @@ private fun TvLiveExperienceScreen(
                 prefs.edit().putBoolean("pref_startup_sound", startupSound).apply()
             },
             onToggleAutoPlayNext = {
-                autoPlayNext = !autoPlayNext
-                prefs.edit().putBoolean("pref_auto_play_next", autoPlayNext).apply()
+                if (safeMode) {
+                    statusNotice = "安全模式中自动播放已暂停，稳定运行后下次启动恢复"
+                } else {
+                    autoPlayNext = !autoPlayNext
+                    prefs.edit().putBoolean("pref_auto_play_next", autoPlayNext).apply()
+                }
             },
             onToggleAutoSkipIntroOutro = {
                 autoSkipIntroOutro = !autoSkipIntroOutro
@@ -6096,6 +6530,15 @@ private fun TvLiveExperienceScreen(
             },
             onToggleUpdateMirror = {
                 saveCompatProxy(if (useUpdateMirror) "direct" else "ghfast")
+            },
+            onToggleApkPush = {
+                apkPushEnabled = !apkPushEnabled
+                ApkPushSettings.setEnabled(context, apkPushEnabled)
+                statusNotice = if (apkPushEnabled) {
+                    "已允许手机推送安装（仅同签名 Bulusky 更新包，安装前电视确认）"
+                } else {
+                    "已关闭手机推送安装"
+                }
             },
             onCycleHwDecoder = {
                 val options = listOf("") + hwDecoderOptions
@@ -6361,6 +6804,9 @@ private fun TvLiveExperienceScreen(
             // 打赏二维码未配置：保持空串占位，禁止编造收款信息。
             donationQrContent = "",
             onToggleScrape = {
+                if (safeMode) {
+                    statusNotice = "安全模式中在线刮削已暂停，稳定运行后自动恢复"
+                } else {
                 scrapeEnabled = !scrapeEnabled
                 TvMetadataScraper.setEnabled(context, scrapeEnabled)
                 scrapeStatusText = TvMetadataScraper.statusText(context)
@@ -6368,6 +6814,7 @@ private fun TvLiveExperienceScreen(
                     TvMetadataScraper.enqueue(
                         context, libraryItemsCache
                     )
+                }
                 }
             },
             onSaveTmdbKey = { value ->
@@ -6391,15 +6838,19 @@ private fun TvLiveExperienceScreen(
                 }
             },
             onRescrapeAll = {
-                TvMetadataScraper.requestRescrapeAll(context)
-                TvMetadataScraper.enqueue(
-                    context, libraryItemsCache
-                )
-                scrapeStatusText = TvMetadataScraper.statusText(context)
-                Toast.makeText(
-                    context, "已开始整库重新刮削（后台限速）",
-                    Toast.LENGTH_SHORT
-                ).show()
+                if (safeMode) {
+                    statusNotice = "安全模式中在线刮削已暂停，稳定运行后自动恢复"
+                } else {
+                    TvMetadataScraper.requestRescrapeAll(context)
+                    TvMetadataScraper.enqueue(
+                        context, libraryItemsCache
+                    )
+                    scrapeStatusText = TvMetadataScraper.statusText(context)
+                    Toast.makeText(
+                        context, "已开始整库重新刮削（后台限速）",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             },
             initialCategory = pendingSettingsCategory
         )
@@ -7247,6 +7698,28 @@ private fun TvLiveExperienceScreen(
                     } else {
                         "线路共 ${statRoutes.size} 条"
                     },
+                    // [TvPlaybackMemory] 本会话真实缓冲统计与线路健康，
+                    // 无样本如实显示未测/无记录，不编造数字。
+                    bufferStats.state.let { buf ->
+                        val startup = if (buf.startupMs >= 0) {
+                            "起播 ${buf.startupMs}ms"
+                        } else {
+                            "起播未测"
+                        }
+                        "$startup · 本会话卡顿 ${buf.rebufferCount} 次" +
+                            " 共 ${buf.rebufferTotalMs / 1000}s"
+                    },
+                    activeStreamUrl?.let { url ->
+                        val health = playbackMemory.lineHealth(url)
+                        if (health != null && health.samples > 0) {
+                            "线路健康 ${(playbackMemory.lineScore(url) * 100).toInt()}" +
+                                "（成功 ${health.successCount}/失败 ${health.failCount}）"
+                        } else {
+                            "线路健康 无历史记录"
+                        }
+                    },
+                    bufferStats.state.suggestedBufferMode(bufferModeText)
+                        ?.let { "缓冲建议：卡顿较多，可在设置试「$it」档" },
                     "倍速 ${trimSpeed(liveSpeed)}×"
                 ).joinToString("\n"),
                 color = TvTextPrimary,

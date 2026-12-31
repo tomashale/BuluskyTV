@@ -1486,6 +1486,16 @@ fun TvMediaLibraryScreen(
         }
     }
     val previewItem = visibleItems.firstOrNull { it.id == previewId }
+    // 海报预加载窗口：只预加载可见 + 下一行（6 列网格）；
+    // 扫描/预览播放/浮层时暂停，不与扫描、播放抢资源，
+    // 失败不清空墙面与缓存。整屏正式播放离开本页即取消。
+    TvPosterPreloadEffect(
+        items = visibleItems,
+        gridState = gridState,
+        columns = 6,
+        paused = isScanning || previewItem != null || overlayOpen,
+        configFor = { posterConfigFor(it) }
+    )
     var initialWallFocusDone by remember { mutableStateOf(false) }
     LaunchedEffect(visibleItems.isEmpty(), showMountManager) {
         if (!showMountManager && editingMount == null &&

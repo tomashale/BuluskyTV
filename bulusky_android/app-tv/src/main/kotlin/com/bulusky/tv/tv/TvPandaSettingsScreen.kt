@@ -225,7 +225,9 @@ data class PandaSettingsState(
     val githubProxyMode: String = "direct",
     val githubProxyCustom: String = "",
     val dnsMode: String = "system",
-    val rtspTcp: Boolean = true
+    val rtspTcp: Boolean = true,
+    // 手机推送安装开关（默认关，只能在电视上打开）。
+    val apkPushEnabled: Boolean = false
 )
 
 enum class PandaSubPage {
@@ -3249,6 +3251,7 @@ fun TvPandaSettingsScreen(
     onClearSearchHistory: () -> Unit,
     onClearCache: () -> Unit,
     onToggleUpdateMirror: () -> Unit,
+    onToggleApkPush: () -> Unit = {},
     onToggleSubAutoUpdate: () -> Unit = {},
     onCycleSubInterval: (Int) -> Unit = {},
     onToggleMergeChannels: () -> Unit = {},
@@ -3567,6 +3570,7 @@ fun TvPandaSettingsScreen(
                 targetFile = target,
                 expectedSha256 = res.expectedSha256,
                 expectedSizeBytes = res.assetSizeBytes,
+                context = context,
                 isCancelled = { downloadCancelFlag.get() },
                 onProgress = { pct, downloaded, total ->
                     mainHandler.post {
@@ -4319,6 +4323,13 @@ fun TvPandaSettingsScreen(
                                             title = "订阅拉取镜像加速（GitHub 源）",
                                             checked = state.useUpdateMirror,
                                             onToggle = onToggleUpdateMirror
+                                        )
+                                    }
+                                    item {
+                                        SetToggleRow(
+                                            title = "允许手机推送安装（仅 Bulusky 更新包）",
+                                            checked = state.apkPushEnabled,
+                                            onToggle = onToggleApkPush
                                         )
                                     }
                                     item {

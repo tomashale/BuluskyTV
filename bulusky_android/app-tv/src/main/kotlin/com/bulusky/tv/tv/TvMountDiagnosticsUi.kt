@@ -467,7 +467,8 @@ internal class TvPreviewHttpDataSource(
 
 /**
  * 挂载诊断页面：接 TvMountDiagnostics 真实引擎逐项增量展示；
- * 整屏连续背景、遥控器可达、运行中可取消、结果可导出 TXT 到应用目录。
+ * 整屏连续背景、遥控器可达、运行中可取消、结果可脱敏导出/分享 TXT
+ * （只含类型/结果/耗时/错误码/扫描计数，无地址账号密码）。
  * 未检测不渲染通过样式，不支持不渲染故障样式。
  */
 @Composable
@@ -595,21 +596,46 @@ internal fun TvMountDiagnosticsOverlay(
                                 scope.launch {
                                     val written = withContext(Dispatchers.IO) {
                                         runCatching {
-                                            val dir = File(
-                                                context.filesDir, "diagnostics"
-                                            ).apply { mkdirs() }
-                                            val stamp = SimpleDateFormat(
-                                                "yyyyMMdd-HHmmss", Locale.US
-                                            ).format(Date())
-                                            val file = File(
-                                                dir,
-                                                "mount-diagnostic-$stamp.txt"
-                                            )
-                                            file.writeText(
-                                                current.toTxt(),
-                                                Charsets.UTF_8
-                                            )
-                                            file.absolutePath
+                                            // 脱敏导出：只含类型/结果/耗时/
+                                            // 错误码/缓存扫描计数，不含地址
+                                            // 账号密码（见 TvMountDiagnosticsExport）。
+                                            val rows = current.items.map { item ->
+                                                TvMountDiagnosticExportRow(
+                                                    checkLabel = item.kind.label,
+                                                    resultLabel = item.status.label,
+                                                    elapsedMs = item.elapsedMs
+                                                        ?.toLong(),
+                                                    errorCode = item.httpCode
+                                                        ?.let { "HTTP $it" }
+                                                        ?: item.status.name
+                                                            .takeIf {
+                                                                item.status !=
+                                                                    TvDiagnosticStatus.PASSED &&
+                                                                    item.status !=
+                                                                    TvDiagnosticStatus.NOT_CHECKED &&
+                                                                    item.status !=
+                                                                    TvDiagnosticStatus.UNSUPPORTED
+                                                            }
+                                                )
+                                            }
+                                            val scanCount = runCatching {
+                                                TvLibraryDb.get(context)
+                                                    .countByMounts(
+                                                        listOf(mount.id)
+                                                    )
+                                            }.getOrNull()
+                                            val txt =
+                                                tvBuildDesensitizedDiagnosticTxt(
+                                                    mountTypeLabel =
+                                                        mount.type.label,
+                                                    overallLabel =
+                                                        current.overall.label,
+                                                    rows = rows,
+                                                    scanCount = scanCount
+                                                )
+                                            tvWriteDesensitizedDiagnosticTxt(
+                                                context, txt
+                                            ).absolutePath
                                         }
                                     }
                                     written.onSuccess {
@@ -620,6 +646,14 @@ internal fun TvMountDiagnosticsOverlay(
                                             "导出失败：无法写入应用目录"
                                         exportPath = ""
                                     }
+                                }
+                            }
+                            if (exportPath.isNotBlank()) {
+                                TvActionCapsule("分享 TXT") {
+                                    val shareError = tvShareDiagnosticTxt(
+                                        context, File(exportPath)
+                                    )
+                                    exportError = shareError.orEmpty()
                                 }
                             }
                         }

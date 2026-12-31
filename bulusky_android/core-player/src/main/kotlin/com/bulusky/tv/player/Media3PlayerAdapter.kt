@@ -430,16 +430,24 @@ class Media3PlayerAdapter(
     private val decodePrefs by lazy { context.getSharedPreferences("bulusky_decode", Context.MODE_PRIVATE) }
     private fun channelKey(ch: Channel): String = ch.tvgId?.ifBlank { null } ?: ch.name
     private fun renderersFactory(softPreferred: Boolean): DefaultRenderersFactory {
+        // 渲染器偏好管线（FFmpeg 兜底预备）：默认 AUTO 与旧口径一致；
+        // FFmpeg 扩展未打包时偏好回落 AUTO，不假装有该解码器。
+        // 见 core-player/FFMPEG_FALLBACK.md。
+        val rendererPreference = RendererPreferenceStore.get(context)
         val factory = DefaultRenderersFactory(context)
             .setEnableDecoderFallback(true)
             .setExtensionRendererMode(
-                if (softPreferred) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-                else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                RendererPreferenceStore.extensionRendererMode(
+                    rendererPreference, softPreferred
+                )
             )
         factory.setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
             val all = MediaCodecUtil.getDecoderInfos(
                 mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
-            if (softPreferred) {
+            if (RendererPreferenceStore.preferPlatformSoftwareCodecs(
+                    rendererPreference, softPreferred
+                )
+            ) {
                 val soft = all.filter {
                     val n = it.name.lowercase()
                     n.startsWith("c2.android.") || n.startsWith("omx.google.") ||
@@ -468,6 +476,21 @@ class Media3PlayerAdapter(
     /** 高级兼容设置（解码器等）变更后重建播放器使选择器生效。 */
     fun applyCompatSettings() {
         if (exoPlayer != null) rebuildPlayer(softwareMode)
+    }
+
+    /** 当前渲染器偏好（默认 AUTO，旧安装无此键即 AUTO）。 */
+    fun rendererPreference(): RendererPreference =
+        RendererPreferenceStore.get(context)
+
+    /**
+     * 设置渲染器偏好并重建播放器使其生效；返回该偏好当前是否
+     * 真可用（FFmpeg 扩展未打包时返回 false，偏好仍落盘待
+     * 扩展接入后生效，期间回落 AUTO 口径，不假装已启用）。
+     */
+    fun setRendererPreference(preference: RendererPreference): Boolean {
+        RendererPreferenceStore.set(context, preference)
+        if (exoPlayer != null) rebuildPlayer(softwareMode)
+        return RendererPreferenceStore.isAvailable(preference)
     }
 
     private var autoSkipIntroOutroEnabled: Boolean = false

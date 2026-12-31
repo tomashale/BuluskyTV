@@ -4224,6 +4224,7 @@ private fun OtaSettingsSection(glass: GlassState, currentVersion: String, onNoti
                                     downloadPercent = percent
                                 },
                                 expectedSizeBytes = assetSizeBytes,
+                                context = context,
                                 isCancelled = { downloadCancelRequested }
                             )
                         }

@@ -1,5 +1,9 @@
 package com.bulusky.tv.data
 
+import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,10 +33,23 @@ data class UpdateCheckResult(
     val assetMissing: Boolean = false
 )
 
+/** [UpdateChecker.verifyApkForInstall] 通过后的安装包身份（真实解析值）。 */
+data class VerifiedApk(
+    val packageName: String,
+    val versionCode: Long,
+    val versionName: String,
+    /** 签名证书 SHA-256 指纹（小写 hex），与已安装应用签名一致才通过。 */
+    val signerCertSha256: List<String>
+)
+
 /**
  * 应用内更新：只查 GitHub Releases（tomashale/BuluskyTV），不用云端服务器。
  * 安全口径：检查与下载全程只接受 https 且 host 属于 GitHub 资产域，
  * 重定向逐跳校验；第三方镜像一律不用（旧 useMirror 参数保留兼容但忽略）。
+ * 下载 fail-closed：无可信 SHA-256 或资产大小一律拒绝下载；拉起安装
+ * intent 前必须经 [verifyApkForInstall] 核对包名、签名证书与版本，
+ * 任一不符删除安装包并拒绝（系统安装器自身的签名校验是最后一道，
+ * 不是唯一一道——错包/降级包不应先弹到用户面前）。
  */
 object UpdateChecker {
     private val allowedHosts = setOf(
@@ -90,8 +107,15 @@ object UpdateChecker {
 
             val latestTag = json.optString("tag_name", "").trim()
             val releaseNotes = json.optString("body", "").trim()
-            val notesSha = Regex("(?i)sha256[:\\s]+([0-9a-f]{64})")
-                .find(releaseNotes)?.groupValues?.getOrNull(1)?.lowercase()
+            // 发布说明里的 sha256 无法归属到具体资产（多 ABI 包并存时
+            // 第一处命中可能属于别的包）：仅当说明中只有一个不同的
+            // sha256 值时才作兜底，多值视为不可信、置空后由下载
+            // fail-closed 拒绝，绝不拿错包的哈希去校验。
+            val notesShas = Regex("(?i)sha256[:\\s]+([0-9a-f]{64})")
+                .findAll(releaseNotes)
+                .map { it.groupValues[1].lowercase() }
+                .distinct().toList()
+            val notesSha = notesShas.singleOrNull()
 
             data class Asset(
                 val name: String,
@@ -176,11 +200,31 @@ object UpdateChecker {
         onProgress: (percent: Int, downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _, _ -> },
         // v18 追加：资产大小校验与取消（带默认值，旧调用点兼容）。
         expectedSizeBytes: Long = 0L,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        // 传入 Context 时，下载完成（大小+SHA-256 已核）后、返回成功前
+        // 再做包名/签名证书/版本校验，任一不符删包并失败，调用方拿到
+        // 成功结果才可拉起安装 intent。旧调用点未传时仅做大小+哈希
+        // fail-closed，包名/签名须由调用方在安装前调 verifyApkForInstall。
+        context: Context? = null
     ): Result<File> {
         if (downloadUrl.isBlank()) return Result.failure(IllegalArgumentException("下载地址为空"))
         if (!isAllowedGithubUrl(downloadUrl)) {
             return Result.failure(IllegalArgumentException("下载地址不是 GitHub 官方资产地址，已拒绝"))
+        }
+        // fail-closed：没有可信 SHA-256 / 资产大小就不下载。旧口径
+        // 「有才校验」在 GitHub 未给 digest 时等于裸装，禁止。
+        val normalizedSha = expectedSha256?.trim()?.lowercase()
+        if (normalizedSha.isNullOrBlank() ||
+            !normalizedSha.matches(Regex("[0-9a-f]{64}"))
+        ) {
+            return Result.failure(
+                IllegalStateException("更新包缺少可信 SHA-256 校验值，已拒绝下载")
+            )
+        }
+        if (expectedSizeBytes <= 0L) {
+            return Result.failure(
+                IllegalStateException("更新包缺少资产大小校验值，已拒绝下载")
+            )
         }
         return try {
             targetFile.parentFile?.mkdirs()
@@ -232,22 +276,30 @@ object UpdateChecker {
                     tmpFile.delete()
                     throw IllegalStateException("下载的安装包不完整，已删除，请重试")
                 }
-                if (expectedSizeBytes > 0L && downloaded != expectedSizeBytes) {
+                if (downloaded != expectedSizeBytes) {
                     tmpFile.delete()
                     throw IllegalStateException("安装包大小校验失败，已删除，请重试")
                 }
-                if (!expectedSha256.isNullOrBlank()) {
-                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (!actual.equals(expectedSha256.trim(), ignoreCase = true)) {
-                        tmpFile.delete()
-                        throw IllegalStateException("SHA-256 校验失败，已删除，请重试")
-                    }
+                val actualSha = digest.digest()
+                if (!MessageDigest.isEqual(
+                        actualSha, hexToBytes(normalizedSha)
+                    )
+                ) {
+                    tmpFile.delete()
+                    throw IllegalStateException("SHA-256 校验失败，已删除，请重试")
                 }
 
                 if (targetFile.exists()) targetFile.delete()
                 if (!tmpFile.renameTo(targetFile)) {
                     tmpFile.copyTo(targetFile, overwrite = true)
                     tmpFile.delete()
+                }
+                // 包名/签名/版本校验在返回成功之前：失败删包，
+                // 调用方绝无机会把未核验的包交给安装 intent。
+                if (context != null) {
+                    verifyApkForInstall(
+                        context, targetFile, normalizedSha, expectedSizeBytes
+                    ).getOrElse { throw IllegalStateException(it.message) }
                 }
                 onProgress(100, downloaded, if (total > 0L) total else downloaded)
                 Result.success(targetFile)
@@ -269,6 +321,149 @@ object UpdateChecker {
             )
         }
     }
+
+    /**
+     * 拉起安装 intent 前的最后一道核验（fail-closed，任一不符删包）：
+     * 1. 文件存在、大小与资产大小一致、SHA-256 重算一致；
+     * 2. APK 可被系统解析（损坏/伪造包在此拒绝）；
+     * 3. 包名与当前应用一致（防装错形态/错应用）；
+     * 4. 签名证书与已安装应用一致（含 v3 证书轮换谱系：新包历史证书
+     *    含当前签名亦可，口径与系统升级校验一致）；
+     * 5. versionCode 高于已安装版本（防降级覆盖）。
+     * 调用方必须只在返回 success 时才拉起安装 intent。
+     */
+    fun verifyApkForInstall(
+        context: Context,
+        apkFile: File,
+        expectedSha256: String?,
+        expectedSizeBytes: Long
+    ): Result<VerifiedApk> {
+        fun reject(message: String): Result<VerifiedApk> {
+            runCatching { apkFile.delete() }
+            return Result.failure(IllegalStateException(message))
+        }
+        val normalizedSha = expectedSha256?.trim()?.lowercase()
+        if (normalizedSha.isNullOrBlank() ||
+            !normalizedSha.matches(Regex("[0-9a-f]{64}")) ||
+            expectedSizeBytes <= 0L
+        ) {
+            return reject("更新包缺少可信校验值，已拒绝安装")
+        }
+        if (!apkFile.isFile || apkFile.length() != expectedSizeBytes) {
+            return reject("安装包大小校验失败，已删除，请重试")
+        }
+        val fileSha = runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            apkFile.inputStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            digest.digest()
+        }.getOrNull() ?: return reject("安装包读取失败，已删除，请重试")
+        if (!MessageDigest.isEqual(fileSha, hexToBytes(normalizedSha))) {
+            return reject("SHA-256 校验失败，已删除，请重试")
+        }
+
+        val pm = context.packageManager
+        val archive = archivePackageInfo(pm, apkFile)
+            ?: return reject("安装包无法解析，已删除，请重试")
+        if (archive.packageName != context.packageName) {
+            return reject("安装包与当前应用不匹配，已删除，请重试")
+        }
+        val installed = installedPackageInfo(pm, context.packageName)
+            ?: return reject("无法读取当前应用签名，已拒绝安装")
+        val archiveSigners = signerCertSha256(archive, includeHistory = false)
+        val archiveLineage = signerCertSha256(archive, includeHistory = true)
+        val installedSigners = signerCertSha256(installed, includeHistory = false)
+        if (archiveSigners.isEmpty() || installedSigners.isEmpty()) {
+            return reject("安装包签名无法核验，已删除，请重试")
+        }
+        // 同签名升级：当前签名集合一致；证书轮换：新包谱系（含历史
+        // 证书）覆盖当前签名。两者皆否即异签包，拒绝。
+        val sameSigner = archiveSigners == installedSigners ||
+            archiveLineage.containsAll(installedSigners)
+        if (!sameSigner) {
+            return reject("安装包签名与当前应用不一致，已删除，请重试")
+        }
+        val archiveVersion = versionCodeOf(archive)
+        val installedVersion = versionCodeOf(installed)
+        if (archiveVersion <= installedVersion) {
+            return reject("安装包版本不高于当前版本，已拒绝降级安装")
+        }
+        return Result.success(
+            VerifiedApk(
+                packageName = archive.packageName,
+                versionCode = archiveVersion,
+                versionName = archive.versionName.orEmpty(),
+                signerCertSha256 = archiveSigners.sorted()
+            )
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun archivePackageInfo(pm: PackageManager, apkFile: File): PackageInfo? {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        return runCatching {
+            pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun installedPackageInfo(pm: PackageManager, packageName: String): PackageInfo? {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        return runCatching { pm.getPackageInfo(packageName, flags) }.getOrNull()
+    }
+
+    /** 签名证书 SHA-256 指纹集合；includeHistory 时含轮换谱系历史证书。 */
+    @Suppress("DEPRECATION")
+    private fun signerCertSha256(
+        info: PackageInfo,
+        includeHistory: Boolean
+    ): Set<String> {
+        val certBytes: List<ByteArray> = if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        ) {
+            val signing = info.signingInfo ?: return emptySet()
+            val signatures = if (includeHistory) {
+                // signingCertificateHistory 含当前证书与全部历史证书。
+                signing.signingCertificateHistory?.toList().orEmpty()
+            } else {
+                signing.apkContentsSigners?.toList().orEmpty()
+            }
+            signatures.map { it.toByteArray() }
+        } else {
+            info.signatures?.map { it.toByteArray() }.orEmpty()
+        }
+        return certBytes.map { bytes ->
+            MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionCodeOf(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+
+    private fun hexToBytes(hex: String): ByteArray =
+        ByteArray(hex.length / 2) { i ->
+            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
 
     private fun isAllowedGithubUrl(raw: String): Boolean = runCatching {
         val url = URL(raw)
