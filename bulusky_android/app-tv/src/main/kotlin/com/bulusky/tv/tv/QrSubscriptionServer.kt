@@ -92,6 +92,28 @@ data class MountImportSessionInfo(
     val virtualAddressWarning: String? = null
 )
 
+/** 手机统一管理页设置项（只镜像电视已有设置键，凭据类永不下发）。 */
+data class ManageSettingItem(
+    val key: String, val label: String, val group: String,
+    val kind: String, // select|toggle|range
+    val options: List<Pair<String,String>> = emptyList(),
+    val value: String = ""
+)
+
+/** 统一管理回调：全部在电视进程内真保存，返回 null 成功、非空为错误文案。 */
+class UnifiedManageHandlers(
+    val onSubscription: (name: String, url: String, replaceAll: Boolean) -> String?,
+    val onMount: (MountImportRequest) -> String?,
+    val onFileImport: (name: String, content: String) -> String?,
+    val settingsProvider: () -> List<ManageSettingItem>,
+    val onSettings: (Map<String,String>) -> String?
+)
+
+data class UnifiedManageSessionInfo(
+    val qrContent: String, val expiresAtMs: Long,
+    val ready: Boolean, val errorText: String?
+)
+
 data class CrossScreenSessionInfo(
     val qrContent: String,
     val expiresAtMs: Long,
@@ -265,6 +287,14 @@ class QrSubscriptionServer private constructor(
     private val mountImportLock = Any()
     @Volatile
     private var mountImportSession: MountImportSession? = null
+
+    private class UnifiedManageSession(
+        val token: String, val expiresAtMs: Long,
+        val handlers: UnifiedManageHandlers
+    )
+    private val unifiedManageLock = Any()
+    @Volatile
+    private var unifiedManageSession: UnifiedManageSession? = null
 
     private val secureRandom = SecureRandom()
 
@@ -774,6 +804,34 @@ class QrSubscriptionServer private constructor(
     }
 
     /**
+     * 统一管理会话（订阅+挂载+本地源文件+电视设置，一个二维码）：
+     * 独立令牌 30 分钟，页面可多次提交（改完一项再改下一项），
+     * 过期/取消即失效。旧 /mount、/submit、/sync 路径保留兼容。
+     */
+    fun createUnifiedManageSession(
+        handlers: UnifiedManageHandlers
+    ): UnifiedManageSessionInfo {
+        if (!isReady()) start()
+        if (!isReady()) return UnifiedManageSessionInfo(
+            "", 0L, false, status().errorText ?: "扫码服务未就绪")
+        val ip = getLocalIpAddress() ?: return UnifiedManageSessionInfo(
+            "", 0L, false, "未获取到电视局域网地址，请检查电视网络连接")
+        val token = generateHexToken()
+        val expiresAt = System.currentTimeMillis() + SYNC_TOKEN_TTL_MS
+        synchronized(unifiedManageLock) {
+            unifiedManageSession = UnifiedManageSession(token, expiresAt, handlers)
+        }
+        return UnifiedManageSessionInfo(
+            qrContent = "http://$ip:${effectivePort()}/manage?t=" +
+                URLEncoder.encode(token, "UTF-8"),
+            expiresAtMs = expiresAt, ready = true, errorText = null)
+    }
+
+    fun cancelUnifiedManageSession() {
+        synchronized(unifiedManageLock) { unifiedManageSession = null }
+    }
+
+    /**
      * 二维码 URL：同时含 token 与 pairing（当前快照配对码），手机扫码后据此 POST /sync。
      * token 过期后调用本函数即轮换出新 token/配对码，旧二维码失效；
      * 调用方应周期性刷新展示的二维码（见 TvMainActivity 定时刷新）。
@@ -888,6 +946,7 @@ class QrSubscriptionServer private constructor(
             var expectContinue = false
             var authorizationHeader: String? = null
             var tokenHeader: String? = null
+            var contentTypeHeader: String? = null
             var headerCount = 0
             var invalidContentLength = false
             while (true) {
@@ -918,6 +977,7 @@ class QrSubscriptionServer private constructor(
                     "expect" ->
                         if (value.contains("100-continue", ignoreCase = true)) expectContinue = true
                     "authorization" -> authorizationHeader = value
+                    "content-type" -> contentTypeHeader = value
                     "x-bulusky-token", "x-token" -> tokenHeader = value
                 }
             }
@@ -946,7 +1006,9 @@ class QrSubscriptionServer private constructor(
                             .toByteArray(Charsets.UTF_8).size
                     )
                     "/submit", "/sync", "/api/pair", "/api/push",
-                    "/input", "/input/submit", "/mount", "/mount/submit" -> sendRawResponse(
+                    "/input", "/input/submit", "/mount", "/mount/submit",
+                    "/manage", "/manage/subscription", "/manage/mount",
+                    "/manage/file", "/manage/settings" -> sendRawResponse(
                         conn, 405, "Method Not Allowed",
                         "text/html; charset=utf-8", ByteArray(0),
                         declaredLength = errorHtml(
@@ -1129,6 +1191,15 @@ class QrSubscriptionServer private constructor(
                 return
             }
 
+            if (method == "GET" && path == "/manage") {
+                handleManagePage(conn, rawPath, null, false)
+                return
+            }
+            if (method == "POST" && path.startsWith("/manage/")) {
+                handleManageSubmit(conn, path, body, contentTypeHeader)
+                return
+            }
+
             // 浏览器打开根路径：不认 URL query token（二维码 token 只供 Bulusky 扫码解析，
             // 永不作为请求凭据），一律手输电视屏幕 6 位配对码。
             // 根路径带 query（通用相机打开二维码）同样返回完整表单页。
@@ -1141,7 +1212,9 @@ class QrSubscriptionServer private constructor(
             // 未知路径/方法返回正常错误页，不再把表单页冒充任意路径的响应。
             if (path in listOf("/", "/index.html", "/submit", "/sync",
                     "/api/pair", "/api/push", "/input", "/input/submit",
-                    "/mount", "/mount/submit", "/health")
+                    "/mount", "/mount/submit", "/health", "/manage",
+                    "/manage/subscription", "/manage/mount",
+                    "/manage/file", "/manage/settings")
             ) {
                 val html = errorHtml("请求方式不正确", "该页面不支持当前请求方式，请返回重试。")
                 sendRawResponse(conn, 405, "Method Not Allowed",
@@ -1371,6 +1444,378 @@ class QrSubscriptionServer private constructor(
                 </form>
               </div>
             </body>
+            </html>
+        """.trimIndent()
+    }
+
+
+    private fun manageSessionOrError(
+        conn: ClientConn, token: String
+    ): UnifiedManageSession? {
+        val session = synchronized(unifiedManageLock) { unifiedManageSession }
+        if (session == null || token.isEmpty() ||
+            !constantTimeEquals(token, session.token)) {
+            val html = errorHtml("链接已失效", "管理链接无效，请在电视上重新生成二维码。")
+            sendRawResponse(conn, 403, "Forbidden",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return null
+        }
+        if (System.currentTimeMillis() > session.expiresAtMs) {
+            cancelUnifiedManageSession()
+            val html = errorHtml("链接已过期", "管理链接已过期，请重新扫描电视二维码。")
+            sendRawResponse(conn, 410, "Gone",
+                "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            return null
+        }
+        return session
+    }
+
+    private fun handleManagePage(
+        conn: ClientConn, rawPath: String, notice: String?, isError: Boolean
+    ) {
+        val token = parseFormUrlEncoded(rawPath.substringAfter("?", ""))["t"].orEmpty()
+        val session = manageSessionOrError(conn, token) ?: return
+        val settings = runCatching { session.handlers.settingsProvider() }
+            .getOrDefault(emptyList())
+        val html = manageHtml(token, settings, notice, isError)
+        sendRawResponse(conn, 200, "OK",
+            "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun handleManageSubmit(
+        conn: ClientConn, path: String, body: String, contentType: String?
+    ) {
+        // 文件上传为 multipart；其余为表单编码。令牌只认表单字段。
+        val params = if (contentType?.contains("multipart/form-data") == true) {
+            parseMultipart(body, contentType)
+        } else parseFormUrlEncoded(body)
+        val token = params["token"].orEmpty()
+        val session = manageSessionOrError(conn, token) ?: return
+        val h = session.handlers
+        val (notice, isError) = when (path) {
+            "/manage/subscription" -> {
+                val name = params["name"].orEmpty().trim().take(64)
+                    .ifEmpty { "扫码订阅" }
+                val url = params["url"].orEmpty().trim()
+                val replace = params["replace"] == "1"
+                when {
+                    url.isEmpty() || !PlaybackUrlSafety.isHttpUrl(url) ->
+                        "请输入有效的订阅链接（http/https）" to true
+                    else -> {
+                        val err = runCatching {
+                            h.onSubscription(name, url, replace)
+                        }.getOrElse { "电视保存订阅失败，请重试" }
+                        if (err == null) "订阅已保存到电视：$name" to false
+                        else err to true
+                    }
+                }
+            }
+            "/manage/mount" -> {
+                val type = params["type"].orEmpty().trim().uppercase()
+                val address = params["address"].orEmpty().trim()
+                val req = MountImportRequest(
+                    type = type,
+                    name = params["name"].orEmpty().trim().take(64),
+                    address = address,
+                    path = params["path"].orEmpty().trim().take(512),
+                    username = params["username"].orEmpty().trim().take(128),
+                    password = params["password"].orEmpty().take(256),
+                    verifyCert = params["verifyCert"] != "0"
+                )
+                val err = when {
+                    type !in setOf("WEBDAV","EMBY","JELLYFIN","FEINIU",
+                        "ZSPACE","UGREEN","SMB","LOCAL") -> "请选择挂载类型"
+                    type == "SMB" ->
+                        "SMB 尚未接通，不能保存；请开启 WebDAV 后改用 WebDAV"
+                    type == "LOCAL" -> "本地影片请在电视上选择文件夹添加"
+                    address.isBlank() -> "请填写服务器地址"
+                    !PlaybackUrlSafety.isHttpUrl(address) ->
+                        "服务器地址须为 http/https（可带端口）"
+                    else -> runCatching { h.onMount(req) }
+                        .getOrElse { "电视保存挂载失败，旧挂载已保留" }
+                }
+                if (err == null) "挂载已保存到电视并开始扫描" to false
+                else err to true
+            }
+            "/manage/file" -> {
+                val fileName = params["__filename"].orEmpty()
+                    .substringAfterLast('/').substringAfterLast('\\')
+                    .take(80).ifBlank { "本地源文件" }
+                val content = params["file"].orEmpty()
+                val name = params["name"].orEmpty().trim().take(64)
+                    .ifEmpty { fileName.substringBeforeLast('.') }
+                val ext = fileName.substringAfterLast('.', "").lowercase()
+                val trimmed = content.trimStart()
+                val looksJson = trimmed.startsWith("{") || trimmed.startsWith("[")
+                val jsonOk = !looksJson || runCatching {
+                    if (trimmed.startsWith("{")) org.json.JSONObject(content)
+                    else org.json.JSONArray(content)
+                    true
+                }.getOrDefault(false)
+                when {
+                    content.isBlank() -> "请选择源文件" to true
+                    ext !in setOf("txt", "m3u", "m3u8", "json") ->
+                        "不支持的文件格式（仅 txt / m3u / m3u8 / json），未导入" to true
+                    content.length > 2 * 1024 * 1024 ->
+                        "源文件过大（上限 2MB），未导入" to true
+                    looksJson && !jsonOk ->
+                        "JSON 源文件解析失败，未导入" to true
+                    !content.contains("://") ->
+                        "文件里没有可识别的频道地址，未导入" to true
+                    else -> {
+                        val err = runCatching { h.onFileImport(name, content) }
+                            .getOrElse { "电视导入源文件失败，请重试" }
+                        if (err == null) "本地源文件已导入电视：$name" to false
+                        else err to true
+                    }
+                }
+            }
+            "/manage/settings" -> {
+                val err = runCatching { h.onSettings(params) }
+                    .getOrElse { "电视保存设置失败，请重试" }
+                if (err == null) "设置已保存到电视" to false else err to true
+            }
+            else -> "页面不存在" to true
+        }
+        val settings = runCatching { h.settingsProvider() }
+            .getOrDefault(emptyList())
+        val html = manageHtml(token, settings, notice, isError)
+        sendRawResponse(conn, 200, "OK",
+            "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    /** 最小 multipart 解析：只取文本字段与文件正文，文件名单存 __filename。 */
+    private fun parseMultipart(body: String, contentType: String): Map<String, String> {
+        val boundary = contentType.substringAfter("boundary=", "")
+            .trim().trim('"')
+        if (boundary.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (part in body.split("--$boundary")) {
+            val headEnd = part.indexOf("\r\n\r\n").let {
+                if (it >= 0) it to 4 else part.indexOf("\n\n") to 2
+            }
+            if (headEnd.first < 0) continue
+            val head = part.substring(0, headEnd.first)
+            var value = part.substring(headEnd.first + headEnd.second)
+            if (value.endsWith("\r\n")) value = value.dropLast(2)
+            else if (value.endsWith("\n")) value = value.dropLast(1)
+            val name = Regex("name=\"([^\"]+)\"").find(head)
+                ?.groupValues?.getOrNull(1) ?: continue
+            out[name] = value
+            Regex("filename=\"([^\"]*)\"").find(head)
+                ?.groupValues?.getOrNull(1)?.let { out["__filename"] = it }
+        }
+        return out
+    }
+
+    private fun manageHtml(
+        token: String, settings: List<ManageSettingItem>,
+        notice: String?, isError: Boolean
+    ): String {
+        val t = escapeHtml(token)
+        val noticeHtml = if (!notice.isNullOrBlank()) {
+            val cls = if (isError) "msg err" else "msg ok"
+            "<div class=\"$cls\" role=\"status\">${escapeHtml(notice)}</div>"
+        } else ""
+        val mountTypes = listOf(
+            "WEBDAV" to "WebDAV", "EMBY" to "Emby",
+            "JELLYFIN" to "Jellyfin", "FEINIU" to "飞牛影视",
+            "ZSPACE" to "极空间影视", "UGREEN" to "绿联云",
+            "SMB" to "SMB", "LOCAL" to "本地影片"
+        )
+        val mountForms = mountTypes.joinToString("") { (v, label) ->
+            """
+            <details class="sub">
+              <summary><span>$label</span><span class="chev"></span></summary>
+              <form method="POST" action="/manage/mount" accept-charset="UTF-8">
+                <input type="hidden" name="token" value="$t" />
+                <input type="hidden" name="type" value="$v" />
+                <label>名称</label>
+                <input name="name" autocomplete="off" placeholder="可不填" />
+                <label>服务器地址</label>
+                <input name="address" required inputmode="url" autocomplete="off"
+                  autocapitalize="off" autocorrect="off" spellcheck="false"
+                  placeholder="http://192.168.1.10:8096" />
+                <label>路径</label>
+                <input name="path" autocomplete="off" autocapitalize="off"
+                  autocorrect="off" placeholder="/dav" />
+                <label>账号</label>
+                <input name="username" autocomplete="off" autocapitalize="off" autocorrect="off" />
+                <label>密码</label>
+                <input name="password" type="password" autocomplete="off" />
+                <label class="check"><input type="checkbox" name="verifyCert" value="0" />
+                  <span>不校验 HTTPS 证书</span></label>
+                <button type="submit">保存到电视</button>
+              </form>
+            </details>
+            """.trimIndent()
+        }
+        val settingRows = settings.groupBy { it.group }.entries
+            .joinToString("") { (group, items) ->
+                val rows = items.joinToString("") { item ->
+                    val control = when (item.kind) {
+                        "toggle" -> {
+                            val checked = if (item.value == "1") " checked" else ""
+                            """<label class="switch"><input type="checkbox"
+                              name="${escapeHtml(item.key)}" value="1"$checked />
+                              <span class="track"></span></label>"""
+                        }
+                        "range" -> """<input type="range" min="0" max="100" step="10"
+                            name="${escapeHtml(item.key)}"
+                            value="${escapeHtml(item.value)}" />"""
+                        else -> {
+                            val opts = item.options.joinToString("") { (v, l) ->
+                                val sel = if (v == item.value) " selected" else ""
+                                "<option value=\"${escapeHtml(v)}\"$sel>${escapeHtml(l)}</option>"
+                            }
+                            "<select name=\"${escapeHtml(item.key)}\">$opts</select>"
+                        }
+                    }
+                    """<div class="row"><span>${escapeHtml(item.label)}</span>$control</div>"""
+                }
+                "<h3>${escapeHtml(group)}</h3>$rows"
+            }
+        return """
+            <!doctype html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+              <meta name="color-scheme" content="light dark" />
+              <title>Bulusky 手机管理</title>
+              <style>
+                :root{--bg:#eef2f7;--card:#ffffff;--text:#0f172a;--muted:#64748b;
+                  --line:rgba(15,23,42,.08);--field:#f1f5f9;--accent:#0891b2;
+                  --accent2:#06b6d4;--ok:#047857;--err:#b91c1c;
+                  --shadow:0 10px 30px rgba(15,23,42,.08)}
+                @media (prefers-color-scheme:dark){
+                  :root{--bg:#070b14;--card:#101827;--text:#f1f5f9;--muted:#94a3b8;
+                    --line:rgba(255,255,255,.09);--field:#0b1220;--accent:#22d3ee;
+                    --accent2:#38bdf8;--ok:#34d399;--err:#f87171;
+                    --shadow:0 12px 34px rgba(0,0,0,.45)}}
+                *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+                body{margin:0;background:
+                  radial-gradient(120% 60% at 50% -10%,rgba(34,211,238,.22),transparent 60%),
+                  var(--bg);color:var(--text);min-height:100dvh;
+                  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+                main{max-width:560px;margin:0 auto;padding:28px 18px 48px}
+                header{display:flex;align-items:center;gap:14px;margin:6px 2px 22px}
+                .logo{width:52px;height:52px;border-radius:16px;flex:none;
+                  background:linear-gradient(145deg,var(--accent2),#2563eb);
+                  display:grid;place-items:center;box-shadow:var(--shadow)}
+                .logo svg{width:26px;height:26px;fill:#fff;margin-left:3px}
+                h1{margin:0;font-size:26px;letter-spacing:.2px}
+                header p{margin:3px 0 0;color:var(--muted);font-size:14px}
+                .msg{padding:14px 16px;border-radius:16px;font-size:15px;
+                  margin-bottom:16px;background:var(--card);box-shadow:var(--shadow)}
+                .msg.ok{color:var(--ok)} .msg.err{color:var(--err)}
+                details.card{background:var(--card);border:1px solid var(--line);
+                  border-radius:22px;box-shadow:var(--shadow);margin-bottom:14px;
+                  overflow:hidden}
+                details.card>summary{list-style:none;cursor:pointer;
+                  padding:20px;display:flex;align-items:center;gap:12px;
+                  font-size:18px;font-weight:700;min-height:64px}
+                summary::-webkit-details-marker{display:none}
+                summary .hint{margin-left:auto;color:var(--muted);
+                  font-size:13px;font-weight:400}
+                .chev{width:10px;height:10px;flex:none;border-right:2px solid var(--muted);
+                  border-bottom:2px solid var(--muted);transform:rotate(45deg);
+                  transition:transform .2s}
+                details[open]>summary .chev{transform:rotate(225deg)}
+                .body{padding:0 20px 20px}
+                details.sub{border-top:1px solid var(--line)}
+                details.sub>summary{list-style:none;cursor:pointer;padding:16px 2px;
+                  display:flex;align-items:center;justify-content:space-between;
+                  font-size:16px;font-weight:600;min-height:56px}
+                label{display:block;font-size:13px;color:var(--muted);margin:14px 0 7px}
+                input,select,textarea{width:100%;padding:14px 16px;border-radius:14px;
+                  border:1px solid var(--line);background:var(--field);color:var(--text);
+                  font-size:16px;outline:none}
+                input:focus,select:focus{border-color:var(--accent)}
+                button{margin-top:18px;width:100%;min-height:54px;border:0;
+                  border-radius:16px;background:linear-gradient(135deg,var(--accent2),#2563eb);
+                  color:#fff;font-weight:700;font-size:16px;cursor:pointer}
+                button:active{opacity:.85}
+                .check{display:flex;align-items:center;gap:10px;font-size:14px;
+                  color:var(--text);margin-top:16px}
+                .check input{width:22px;height:22px;flex:none}
+                .file{border:1.5px dashed var(--line);border-radius:16px;
+                  padding:18px;text-align:center}
+                .file input{border:0;background:transparent;padding:8px}
+                h3{font-size:13px;color:var(--muted);margin:20px 0 4px;
+                  letter-spacing:.08em}
+                .row{display:flex;align-items:center;justify-content:space-between;
+                  gap:16px;padding:13px 0;border-bottom:1px solid var(--line);
+                  font-size:16px;min-height:56px}
+                .row select{width:auto;min-width:132px;padding:10px 12px}
+                .row input[type=range]{width:150px;padding:0}
+                .switch{margin:0}
+                .switch input{display:none}
+                .track{display:block;width:52px;height:32px;border-radius:999px;
+                  background:var(--field);border:1px solid var(--line);position:relative;
+                  transition:background .2s}
+                .track:after{content:"";position:absolute;top:3px;left:3px;
+                  width:24px;height:24px;border-radius:50%;background:#fff;
+                  box-shadow:0 2px 6px rgba(0,0,0,.25);transition:left .2s}
+                .switch input:checked+.track{background:var(--accent)}
+                .switch input:checked+.track:after{left:23px}
+                footer{text-align:center;color:var(--muted);font-size:12px;margin-top:22px}
+              </style>
+            </head>
+            <body><main>
+              <header>
+                <div class="logo"><svg viewBox="0 0 24 24"><path d="M6 3.8v16.4c0 .9 1 1.5 1.8 1L21 13a1.2 1.2 0 0 0 0-2L7.8 2.8C7 2.3 6 2.9 6 3.8z"/></svg></div>
+                <div><h1>Bulusky</h1><p>手机管理 · 电视已连接</p></div>
+              </header>
+              $noticeHtml
+              <details class="card" open>
+                <summary>订阅源<span class="hint">直播源地址</span><span class="chev"></span></summary>
+                <div class="body">
+                  <form method="POST" action="/manage/subscription" accept-charset="UTF-8">
+                    <input type="hidden" name="token" value="$t" />
+                    <label>名称</label>
+                    <input name="name" autocomplete="off" placeholder="例如：家庭直播源" />
+                    <label>订阅链接</label>
+                    <textarea name="url" rows="3" required inputmode="url" autocomplete="off"
+                      autocapitalize="off" autocorrect="off" spellcheck="false"
+                      placeholder="https://example.com/playlist.m3u"></textarea>
+                    <label class="check"><input type="checkbox" name="replace" value="1" />
+                      <span>替换现有全部订阅源</span></label>
+                    <button type="submit">保存到电视</button>
+                  </form>
+                </div>
+              </details>
+              <details class="card">
+                <summary>挂载<span class="hint">影视库</span><span class="chev"></span></summary>
+                <div class="body">$mountForms</div>
+              </details>
+              <details class="card">
+                <summary>导入本地源文件<span class="hint">txt / m3u / json</span><span class="chev"></span></summary>
+                <div class="body">
+                  <form method="POST" action="/manage/file" enctype="multipart/form-data">
+                    <input type="hidden" name="token" value="$t" />
+                    <label>名称</label>
+                    <input name="name" autocomplete="off" placeholder="可不填，用文件名" />
+                    <label>源文件</label>
+                    <div class="file">
+                      <input type="file" name="file" accept=".txt,.m3u,.m3u8,.json,text/plain,application/json" required />
+                    </div>
+                    <button type="submit">上传到电视</button>
+                  </form>
+                </div>
+              </details>
+              <details class="card">
+                <summary>电视设置<span class="hint">播放与显示</span><span class="chev"></span></summary>
+                <div class="body">
+                  <form method="POST" action="/manage/settings" accept-charset="UTF-8">
+                    <input type="hidden" name="token" value="$t" />
+                    $settingRows
+                    <button type="submit">保存设置</button>
+                  </form>
+                </div>
+              </details>
+              <footer>仅在家庭局域网内使用 · 链接 30 分钟后失效</footer>
+            </main></body>
             </html>
         """.trimIndent()
     }

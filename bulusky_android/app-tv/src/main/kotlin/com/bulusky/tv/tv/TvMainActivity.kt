@@ -362,6 +362,9 @@ class TvMainActivity : ComponentActivity() {
     private var qrServerReadyState by mutableStateOf(false)
     private var qrServerErrorState by mutableStateOf<String?>("扫码服务正在启动，请稍候")
     private var webImportGeneration = 0
+    // 统一管理回调（主屏注册）：订阅/挂载/文件/设置真保存入口。
+    @Volatile
+    private var manageHandlers: UnifiedManageHandlers? = null
 
     /** 把服务端就绪快照同步到 UI 状态（必须在主线程调用）。 */
     private fun applyQrStatus(status: QrServerStatus) {
@@ -378,6 +381,18 @@ class TvMainActivity : ComponentActivity() {
     private fun beginWebImport() {
         val generation = ++webImportGeneration
         Thread({
+            // 统一码：订阅与挂载入口共用同一管理页二维码。
+            val handlers = manageHandlers
+            if (handlers != null) {
+                val info = qrSubscriptionServer.createUnifiedManageSession(handlers)
+                mainHandler.post {
+                    if (generation != webImportGeneration) return@post
+                    qrServerReadyState = info.ready
+                    qrServerUrlState = if (info.ready) info.qrContent else ""
+                    qrServerErrorState = if (info.ready) null else info.errorText
+                }
+                return@Thread
+            }
             val info = qrSubscriptionServer.beginWebImportSession()
             mainHandler.post {
                 if (generation != webImportGeneration) return@post
@@ -392,6 +407,7 @@ class TvMainActivity : ComponentActivity() {
     private fun cancelWebImport() {
         webImportGeneration++
         Thread({
+            qrSubscriptionServer.cancelUnifiedManageSession()
             qrSubscriptionServer.cancelWebImportSession()
             val status = qrSubscriptionServer.status()
             mainHandler.post { applyQrStatus(status) }
@@ -404,13 +420,22 @@ class TvMainActivity : ComponentActivity() {
         onResult: (MountImportSessionInfo) -> Unit
     ) {
         Thread({
-            val info = qrSubscriptionServer.createMountImportSession(onMount)
+            // 与订阅入口同一统一管理码，不再生成挂载专用码。
+            val handlers = manageHandlers
+            val info = if (handlers != null) {
+                val u = qrSubscriptionServer.createUnifiedManageSession(handlers)
+                MountImportSessionInfo(u.qrContent, u.expiresAtMs, u.ready,
+                    u.errorText, qrSubscriptionServer.virtualAddressWarning())
+            } else {
+                qrSubscriptionServer.createMountImportSession(onMount)
+            }
             mainHandler.post { onResult(info) }
         }, "BuluskyMountImportBegin").start()
     }
 
     private fun cancelMountImport() {
         Thread({
+            qrSubscriptionServer.cancelUnifiedManageSession()
             qrSubscriptionServer.cancelMountImportSession()
         }, "BuluskyMountImportCancel").start()
     }
@@ -572,6 +597,9 @@ class TvMainActivity : ComponentActivity() {
                             },
                             registerSyncHandler = { handler ->
                                 onSyncPayloadHandler = handler
+                            },
+                            registerManageHandlers = { handlers ->
+                                manageHandlers = handlers
                             },
                             registerFullscreenCheck = { checker ->
                                 isFullscreenLiveMode = checker
@@ -825,6 +853,7 @@ private fun TvLiveExperienceScreen(
     ) -> Unit,
     registerBackHandler: (() -> Boolean) -> Unit,
     registerSyncHandler: (((String) -> Boolean)?) -> Unit = {},
+    registerManageHandlers: (UnifiedManageHandlers?) -> Unit = {},
     registerFullscreenCheck: (() -> Boolean) -> Unit,
     onRestartQrServer: ((String) -> Unit) -> Unit,
     // 启动层状态由 Activity 根层持有（首帧先上启动页、再组合重主屏），
@@ -3895,7 +3924,10 @@ private fun TvLiveExperienceScreen(
         statusNotice = "已锁定线路 ${lineIndex + 1}，不再自动换线"
     }
 
-    fun addOrPushSubscription(name: String, url: String, replaceAll: Boolean = false) {
+    fun addOrPushSubscription(
+        name: String, url: String, replaceAll: Boolean = false,
+        closeQrScreen: Boolean = true
+    ) {
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return
         val cleanName = name.trim().ifEmpty { "直播源 ${subscriptions.size + 1}" }
@@ -3920,9 +3952,11 @@ private fun TvLiveExperienceScreen(
         context.getSharedPreferences("bulusky_qr_subscriptions", Context.MODE_PRIVATE)
             .edit().remove("latest_url").remove("latest_name").remove("latest_time").apply()
         prefs.edit().putBoolean("default_sub_seeded_v1", true).apply()
-        activeTab = TvTopTab.LIVE
-        selectedCategory = "全部"
-        showQrSplitScreen = false
+        if (closeQrScreen) {
+            activeTab = TvTopTab.LIVE
+            selectedCategory = "全部"
+            showQrSplitScreen = false
+        }
         reloadAllSubscriptions()
     }
 
@@ -4307,6 +4341,153 @@ private fun TvLiveExperienceScreen(
         registerSyncHandler { json -> latestApplySyncPayload(json) }
         // 注销时传 null：服务端据此回错误且不记可信，不再静默丢弃假报成功。
         onDispose { registerSyncHandler(null) }
+    }
+
+
+    // 统一管理页回调：手机提交切主线程真保存；设置只镜像已有键，
+    // 凭据（EPG/AI Key/挂载密码）永不下发到页面。
+    DisposableEffect(Unit) {
+        registerManageHandlers(UnifiedManageHandlers(
+            onSubscription = { name, url, replace ->
+                uiHandler.post {
+                    addOrPushSubscription(name, url, replace, closeQrScreen = false)
+                    statusNotice = "手机已保存订阅：$name"
+                }
+                null
+            },
+            onMount = { request -> saveMountFromPhone(request) },
+            onFileImport = { name, content ->
+                uiHandler.post {
+                    // 源文件正文作为内联播放列表订阅真解析（fetchSourceChannels
+                    // 对 #EXTINF/含 :// 正文直接 parsePlaylistContent）。
+                    addOrPushSubscription(name, content, false, closeQrScreen = false)
+                    statusNotice = "手机已导入本地源文件：$name"
+                }
+                null
+            },
+            settingsProvider = {
+                listOf(
+                    ManageSettingItem("quality", "画质", "播放与画质", "select",
+                        listOf("720P" to "720P", "1080P" to "1080P",
+                            "2K" to "2K", "4K HDR" to "4K HDR"),
+                        qualityTierText),
+                    ManageSettingItem("buffer", "播放缓冲", "播放与画质", "select",
+                        listOf("低延迟" to "低延迟", "均衡" to "均衡",
+                            "流畅" to "流畅"), bufferModeText),
+                    ManageSettingItem("decode", "解码方式", "播放与画质", "select",
+                        listOf("smart" to "智能", "hardware" to "硬解",
+                            "software" to "软解"), decodeMode),
+                    ManageSettingItem("speed", "默认倍速", "播放与画质", "select",
+                        listOf("0.75" to "0.75×", "1.0" to "1.0×",
+                            "1.25" to "1.25×", "1.5" to "1.5×", "2.0" to "2.0×"),
+                        defaultPlaybackSpeed.toString()),
+                    ManageSettingItem("auto_next", "自动播放下一集", "播放与画质",
+                        "toggle", value = if (autoPlayNext) "1" else "0"),
+                    ManageSettingItem("skip", "自动跳过片头片尾", "播放与画质",
+                        "toggle", value = if (autoSkipIntroOutro) "1" else "0"),
+                    ManageSettingItem("hdr", "HDR 直通", "播放与画质", "toggle",
+                        value = if (hdrPassthrough) "1" else "0"),
+                    ManageSettingItem("glass", "液态玻璃", "主题", "select",
+                        listOf("glass" to "液态玻璃", "solid" to "正常",
+                            "system" to "跟随系统"), glassMode),
+                    ManageSettingItem("glass_strength", "玻璃强度", "主题", "range",
+                        value = glassStrength.toString()),
+                    ManageSettingItem("logo", "Logo 风格", "主题", "select",
+                        listOf("classic" to "经典版", "galaxy" to "星空版"),
+                        logoStyle),
+                    ManageSettingItem("font", "界面字号", "主题", "select",
+                        listOf("0" to "标准", "1" to "大", "2" to "特大"),
+                        fontScaleIndex.toString()),
+                    ManageSettingItem("startup_sound", "启动音效", "主题", "toggle",
+                        value = if (startupSound) "1" else "0"),
+                    ManageSettingItem("sub_interval", "订阅更新间隔", "网络与缓存",
+                        "select",
+                        listOf("1" to "1 小时", "3" to "3 小时", "6" to "6 小时",
+                            "12" to "12 小时", "24" to "24 小时"),
+                        subIntervalHours.toString()),
+                    ManageSettingItem("mirror", "更新镜像", "网络与缓存", "toggle",
+                        value = if (useUpdateMirror) "1" else "0")
+                )
+            },
+            onSettings = { params ->
+                uiHandler.post {
+                    params["quality"]?.takeIf {
+                        it in listOf("720P", "1080P", "2K", "4K HDR")
+                    }?.let { value ->
+                        qualityTierText = value
+                        defaultResolution = when (value) {
+                            "720P" -> "720P"
+                            "1080P", "2K" -> "1080P"
+                            else -> "4K"
+                        }
+                        prefs.edit().putString("pref_quality_tier", value)
+                            .putString("pref_default_resolution", defaultResolution)
+                            .apply()
+                    }
+                    params["buffer"]?.takeIf {
+                        it in listOf("低延迟", "均衡", "流畅")
+                    }?.let { value ->
+                        bufferModeText = value
+                        prefs.edit().putString("pref_playback_buffer", value)
+                            .putString("pref_buffer_mode", value).apply()
+                        playerAdapter.setBufferMode(value)
+                    }
+                    params["decode"]?.takeIf {
+                        it in listOf("smart", "hardware", "software")
+                    }?.let { value ->
+                        decodeMode = value
+                        context.getSharedPreferences(
+                            "bulusky_decode", Context.MODE_PRIVATE)
+                            .edit().putString("pref_decode_mode", value).apply()
+                    }
+                    params["speed"]?.toFloatOrNull()?.let { value ->
+                        defaultPlaybackSpeed = value
+                        prefs.edit().putFloat("pref_default_speed", value).apply()
+                    }
+                    autoPlayNext = params["auto_next"] == "1"
+                    prefs.edit().putBoolean("pref_auto_play_next", autoPlayNext).apply()
+                    autoSkipIntroOutro = params["skip"] == "1"
+                    prefs.edit().putBoolean(
+                        "pref_auto_skip_intro_outro", autoSkipIntroOutro).apply()
+                    hdrPassthrough = params["hdr"] == "1"
+                    prefs.edit().putBoolean("pref_hdr_passthrough", hdrPassthrough).apply()
+                    playerAdapter.applyPlaybackPreferences(
+                        defaultPlaybackSpeed, adapterResolutionCap(),
+                        autoSkipIntroOutro, hdrPassthrough)
+                    params["glass"]?.takeIf {
+                        it in listOf("glass", "solid", "system")
+                    }?.let { value ->
+                        glassMode = value
+                        prefs.edit().putString("pref_glass_mode", value).apply()
+                    }
+                    params["glass_strength"]?.toIntOrNull()?.let { value ->
+                        glassStrength = value.coerceIn(0, 100)
+                        prefs.edit().putInt("pref_glass_strength", glassStrength).apply()
+                    }
+                    params["logo"]?.takeIf {
+                        it in listOf("classic", "galaxy")
+                    }?.let { value ->
+                        logoStyle = value
+                        prefs.edit().putString("pref_logo_style", value).apply()
+                    }
+                    params["font"]?.toIntOrNull()?.let { value ->
+                        fontScaleIndex = value.coerceIn(0, 2)
+                        prefs.edit().putInt("pref_font_scale_index", fontScaleIndex).apply()
+                    }
+                    startupSound = params["startup_sound"] == "1"
+                    prefs.edit().putBoolean("pref_startup_sound", startupSound).apply()
+                    params["sub_interval"]?.toIntOrNull()?.let { value ->
+                        subIntervalHours = value
+                        prefs.edit().putInt("pref_sub_interval_hours", value).apply()
+                    }
+                    useUpdateMirror = params["mirror"] == "1"
+                    prefs.edit().putBoolean("pref_update_mirror", useUpdateMirror).apply()
+                    statusNotice = "手机已更新电视设置"
+                }
+                null
+            }
+        ))
+        onDispose { registerManageHandlers(null) }
     }
 
     LaunchedEffect(Unit) {
@@ -10080,7 +10261,7 @@ private fun TvMountQrImportScreen(
             modifier = Modifier.padding(horizontal = 32.dp, vertical = 16.dp)
         ) {
             Text(
-                "扫码添加挂载", color = Color.White, fontSize = 26.sp,
+                "手机扫码管理", color = Color.White, fontSize = 26.sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
