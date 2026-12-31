@@ -1,4 +1,4 @@
-﻿pluginManagement {
+pluginManagement {
     repositories {
         google()
         mavenCentral()
@@ -21,3 +21,5 @@ include(":core-player")
 include(":app-mobile")
 include(":app-tv")
 include(":macrobenchmark")
+// TVBUS 阶段0模拟组件：仅内部验收构建，永不随正式版分发/打包进主程序。
+include(":app-tvbus-mock")

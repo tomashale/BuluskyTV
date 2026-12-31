@@ -26,9 +26,13 @@ class TvBusCompanionService : Service() {
 
     private val messenger = Messenger(Handler(Looper.getMainLooper()) { msg ->
         // 只接受主程序调用（Binder 调用方 UID 对应包名校验）。
+        // 双向签名指纹（组件侧）：调用方包名确切且签名证书 SHA-256
+        // 与本组件一致（同签名发布）才接受；异签名一律拒绝。
         val callerOk = runCatching {
-            packageManager.getPackagesForUid(android.os.Binder.getCallingUid())
-                ?.contains("com.bulusky.tv.tv") == true
+            val pkgs = packageManager.getPackagesForUid(android.os.Binder.getCallingUid())
+            pkgs?.contains("com.bulusky.tv.tv") == true &&
+                signerDigest("com.bulusky.tv.tv") != null &&
+                signerDigest("com.bulusky.tv.tv") == signerDigest(packageName)
         }.getOrDefault(false)
         if (!callerOk) return@Handler true
         val data = msg.data ?: Bundle.EMPTY
@@ -92,11 +96,17 @@ class TvBusCompanionService : Service() {
                         } else {
                             out.write(("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n" +
                                 "X-Bulusky-Mock: test-stream\r\n\r\n").toByteArray())
-                            // 本地生成的测试 TS 空包（PID 0x1FFF），非真实节目。
-                            val packet = ByteArray(188) { 0xFF.toByte() }
-                            packet[0] = 0x47; packet[1] = 0x1F; packet[2] = 0xFF.toByte()
-                            packet[3] = 0x10
-                            while (running) { out.write(packet); out.flush(); Thread.sleep(40) }
+                            // 可解码测试流（H.264+AAC，2 秒循环），非真实节目。
+                            // 按约 160kbps 节奏发送，模拟直播码率。
+                            val stream = MockTestStream.bytes
+                            var offset = 0
+                            while (running) {
+                                val chunk = minOf(7520, stream.size - offset)
+                                out.write(stream, offset, chunk); out.flush()
+                                offset += chunk
+                                if (offset >= stream.size) offset = 0
+                                Thread.sleep(375)
+                            }
                         }
                         out.flush()
                     }
@@ -111,6 +121,22 @@ class TvBusCompanionService : Service() {
         running = false; sessionToken = null
         runCatching { server?.close() }; server = null
     }
+
+    private fun signerDigest(pkg: String): String? = runCatching {
+        val pm = packageManager
+        val certs: List<ByteArray> = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            pm.getPackageInfo(pkg, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
+                .signingInfo?.apkContentsSigners?.map { it.toByteArray() } ?: emptyList()
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkg, android.content.pm.PackageManager.GET_SIGNATURES)
+                .signatures?.map { it.toByteArray() } ?: emptyList()
+        }
+        certs.firstOrNull()?.let {
+            java.security.MessageDigest.getInstance("SHA-256").digest(it)
+                .joinToString("") { b -> "%02x".format(b) }
+        }
+    }.getOrNull()
 
     override fun onBind(intent: Intent?): IBinder = messenger.binder
     override fun onDestroy() { stopLoopback(); super.onDestroy() }

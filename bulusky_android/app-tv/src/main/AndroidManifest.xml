@@ -7,6 +7,12 @@
     <uses-feature android:name="android.software.leanback" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <!-- TVBUS 阶段0：仅声明可见独立 Companion 包（探针/绑定/签名校验），
+         不打包 SDK、不加载 libtvcore.so。 -->
+    <queries>
+        <package android:name="com.bulusky.tvbus.companion" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

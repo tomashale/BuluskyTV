@@ -112,9 +112,11 @@ class TvBusController(private val context: Context) {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            // 双向校验第一层：确切包名+组件名，之外拒绝。
+            // 双向签名指纹（主程序侧）：确切包名+组件名，且组件签名
+            // 证书 SHA-256 与主程序一致（同签名发布）才接受。
             if (name?.packageName != TvBusContract.COMPANION_PACKAGE ||
-                name.className != TvBusContract.COMPANION_SERVICE) {
+                name.className != TvBusContract.COMPANION_SERVICE ||
+                !companionSignerMatches()) {
                 status = status.copy(component = TvBusComponent.VERIFY_FAILED,
                     state = TvBusState.BLOCKED, errorText = "组件校验失败")
                 emit(); unbind(); return
@@ -149,7 +151,7 @@ class TvBusController(private val context: Context) {
             pm.getServiceInfo(
                 ComponentName(TvBusContract.COMPANION_PACKAGE, TvBusContract.COMPANION_SERVICE), 0)
         }.getOrNull()
-        status = if (service == null || !service.exported) {
+        status = if (service == null || !service.exported || !companionSignerMatches()) {
             status.copy(component = TvBusComponent.VERIFY_FAILED,
                 state = TvBusState.BLOCKED, errorText = "组件校验失败")
         } else status.copy(
@@ -221,6 +223,28 @@ class TvBusController(private val context: Context) {
         emit()
         // FAILED 后回到 ENABLED_IDLE 供换线；熔断计数保留。
         status = status.copy(state = TvBusState.ENABLED_IDLE); emit()
+    }
+
+    private fun signerDigest(pkg: String): String? = runCatching {
+        val pm = context.packageManager
+        val certs: List<ByteArray> = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+                .signingInfo?.apkContentsSigners?.map { it.toByteArray() } ?: emptyList()
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+                .signatures?.map { it.toByteArray() } ?: emptyList()
+        }
+        certs.firstOrNull()?.let {
+            java.security.MessageDigest.getInstance("SHA-256").digest(it)
+                .joinToString("") { b -> "%02x".format(b) }
+        }
+    }.getOrNull()
+
+    private fun companionSignerMatches(): Boolean {
+        val own = signerDigest(context.packageName)
+        val companion = signerDigest(TvBusContract.COMPANION_PACKAGE)
+        return own != null && companion != null && own == companion
     }
 
     private var pendingAfterBind: (() -> Unit)? = null
