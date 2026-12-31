@@ -627,7 +627,7 @@ private fun SetConfirmDialog(
     LaunchedEffect(Unit) {
         repeat(6) {
             delay(80L)
-            if (runCatching { cancelFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+            runCatching { cancelFocus.requestFocus() }
         }
     }
     Dialog(onDismissRequest = onCancel) {
@@ -3595,17 +3595,9 @@ fun TvPandaSettingsScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            // 不透明连续渐变（与整屏背景同色系）：底层文字不可读、无鬼影，
-            // 仍是整屏一块、无分块分割。
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        Color(0xFF0B0E14).copy(alpha = 0.86f),
-                        Color(0xFF101828).copy(alpha = 0.78f),
-                        Color(0xFF0D111C).copy(alpha = 0.88f)
-                    )
-                )
-            )
+            // 整屏整体：不自带渐变底，极光连续背景贯穿导航与
+            // 设置内容，无色带无分割；均匀轻压暗保可读。
+            .background(Color(0xFF0B0E14).copy(alpha = 0.45f))
             .onPreviewKeyEvent { ev ->
                 // 弹窗/内置键盘打开时 Back/Escape 由其内部先处理（结束编辑回原
                 // 控件），页面级处理不拦截，避免双重退页。

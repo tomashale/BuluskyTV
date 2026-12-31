@@ -40,6 +40,10 @@ internal class TvLibraryDb(context: Context) :
         db.execSQL(
             "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)"
         )
+        db.execSQL(
+            "CREATE TABLE scan_seen (" +
+                "id TEXT PRIMARY KEY, mount_id TEXT NOT NULL)"
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
@@ -50,11 +54,17 @@ internal class TvLibraryDb(context: Context) :
                     "ON items(updated_at DESC, sort_idx ASC)"
             )
         }
+        if (old < 3) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS scan_seen (" +
+                    "id TEXT PRIMARY KEY, mount_id TEXT NOT NULL)"
+            )
+        }
     }
 
     companion object {
         private const val DB_NAME = "bulusky_tv_library.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         @Volatile
         private var instance: TvLibraryDb? = null
@@ -195,6 +205,62 @@ internal class TvLibraryDb(context: Context) :
 
     fun clearAll() {
         writableDatabase.delete("items", null, null)
+    }
+
+    // 流式扫描 seen 集：批次 id 落表，完整成功后删该挂载未见行，
+    // 不必把几万条目/ id 集合全驻内存做 deleteStale 比对。
+    private fun ensureSeenTable(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS scan_seen (" +
+                "id TEXT PRIMARY KEY, mount_id TEXT NOT NULL)"
+        )
+    }
+
+    fun beginScanSeen(mountId: String) {
+        val db = writableDatabase
+        ensureSeenTable(db)
+        db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
+    }
+
+    fun markSeen(mountId: String, ids: List<String>) {
+        if (ids.isEmpty()) return
+        val db = writableDatabase
+        ensureSeenTable(db)
+        db.beginTransaction()
+        try {
+            val stmt = db.compileStatement(
+                "INSERT OR IGNORE INTO scan_seen(id, mount_id) VALUES(?,?)"
+            )
+            ids.forEach { id ->
+                stmt.bindString(1, id)
+                stmt.bindString(2, mountId)
+                stmt.executeInsert()
+                stmt.clearBindings()
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 完整成功：删该挂载本轮未见行并清 seen，返回删除行数。 */
+    fun deleteUnseenByMount(mountId: String): Int {
+        val db = writableDatabase
+        ensureSeenTable(db)
+        val deleted = db.delete(
+            "items",
+            "mount_id=? AND id NOT IN " +
+                "(SELECT id FROM scan_seen WHERE mount_id=?)",
+            arrayOf(mountId, mountId)
+        )
+        db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
+        return deleted
+    }
+
+    fun clearScanSeen(mountId: String) {
+        val db = writableDatabase
+        ensureSeenTable(db)
+        db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
     }
 
     fun putMeta(key: String, value: String) {

@@ -317,7 +317,9 @@ data class TvWebDavScanResult(
     val xmlErrorCount: Int = 0,
     val truncatedByLimit: Boolean = false,
     /** 部分目录失败时的首个失败分类（整体成功但不完整时供上层明示）。 */
-    val firstFailure: TvWebDavDiagnostic? = null
+    val firstFailure: TvWebDavDiagnostic? = null,
+    /** retainItems=false 时 items 为空，本字段为真实发现条目数。 */
+    val foundItems: Int = 0
 ) {
     /**
      * FAILED=无结果且整体失败（不得拿旧缓存冒充本次成功）；
@@ -325,7 +327,8 @@ data class TvWebDavScanResult(
      */
     val status: TvWebDavScanStatus
         get() = when {
-            items.isEmpty() && diagnostic.isError -> TvWebDavScanStatus.FAILED
+            items.isEmpty() && foundItems == 0 && diagnostic.isError ->
+                TvWebDavScanStatus.FAILED
             firstFailure != null || failedDirs > 0 || truncatedByLimit ->
                 TvWebDavScanStatus.PARTIAL
             else -> TvWebDavScanStatus.SUCCESS
@@ -363,7 +366,7 @@ interface TvWebDavScanCache {
 
 /** 内存版目录缓存（LRU 上限）；[onPut] 供上层节流落盘持久化。 */
 class TvWebDavMemoryCache(
-    private val maxEntries: Int = 20_000,
+    private val maxEntries: Int = 6_000,
     private val onPut: (() -> Unit)? = null
 ) : TvWebDavScanCache {
     private val map = object : LinkedHashMap<String, TvWebDavDirCacheEntry>(64, 0.75f, true) {
@@ -410,9 +413,13 @@ object TvWebDavScanner {
     private const val MAX_STRM_BYTES = 64 * 1024
     private const val MAX_REDIRECTS = 5
 
-    private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
+    // 海报内存缓存 8MB（原 24MB 在 128MB 堆盒子上占近两成）。
+    private val memoryCache = object : LruCache<String, Bitmap>(8 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
+
+    /** 扫描开始释放海报位图缓存，把堆让给扫描。 */
+    fun clearPosterMemoryCache() { memoryCache.evictAll() }
 
     /** 最近一次 WebDAV 失败（内存）：kind/状态码/分类文案/时刻，不含主机与凭据。 */
     @Volatile
@@ -808,6 +815,9 @@ object TvWebDavScanner {
         context: Context? = null,
         // 手动全量刷新：不读目录缓存（仍写回更新），真重扫每个目录。
         forceRefresh: Boolean = false,
+        // false=流式模式：不累积 allItems、不排序，条目只经 onBatch
+        // 交调用方落库，result.items 为空、foundItems 为真实计数。
+        retainItems: Boolean = true,
         onBatch: ((List<TvMediaItem>, TvWebDavProgress) -> Unit)? = null
     ): TvWebDavScanResult {
         val target = cfg.normalizedTarget()
@@ -826,7 +836,7 @@ object TvWebDavScanner {
                 scanIncrementalBlocking(
                     cfg, target, session, maxDepth, maxVideos,
                     concurrency.coerceIn(1, 8), maxDirs, cache,
-                    forceRefresh, onBatch
+                    forceRefresh, retainItems, onBatch
                 )
             }
             // 整体失败或部分目录失败都留最近失败分类（诊断页/挂载状态可查）。
@@ -850,6 +860,7 @@ object TvWebDavScanner {
         maxDirs: Int,
         cache: TvWebDavScanCache?,
         forceRefresh: Boolean,
+        retainItems: Boolean,
         onBatch: ((List<TvMediaItem>, TvWebDavProgress) -> Unit)?
     ): TvWebDavScanResult = coroutineScope {
         val probe = probeRoot(session, target, fetchListing = true)
@@ -899,7 +910,7 @@ object TvWebDavScanner {
                 mutableListOf<Pair<String, Int>>()
             )
             // 同层目录可能上万：分块创建协程，界定在途对象数（网络并发仍由 semaphore 限）。
-            for (chunk in level.chunked(256)) {
+            for (chunk in level.chunked(64)) {
             val jobs = chunk.map { (dirUrl, depth) ->
                 async(Dispatchers.IO) {
                     currentCoroutineContext().ensureActive()
@@ -942,7 +953,7 @@ object TvWebDavScanner {
                                 scannedDirs.incrementAndGet()
                                 foundVideos.addAndGet(cached.foundVideos)
                                 if (cached.items.isNotEmpty()) {
-                                    allItems.addAll(cached.items)
+                                    if (retainItems) allItems.addAll(cached.items)
                                     foundItems.addAndGet(cached.items.size)
                                     emitBatch(onBatch, cached.items, progress(queuedDirs))
                                 }
@@ -1101,7 +1112,7 @@ object TvWebDavScanner {
                         )
                     }
                     if (items.isNotEmpty()) {
-                        allItems.addAll(items)
+                        if (retainItems) allItems.addAll(items)
                         foundItems.addAndGet(items.size)
                         emitBatch(onBatch, items, progress(queuedDirs))
                     } else {
@@ -1124,11 +1135,11 @@ object TvWebDavScanner {
             queuedDirs = frontier.size
         }
 
-        val sorted = synchronized(allItems) {
+        val sorted = if (!retainItems) emptyList() else synchronized(allItems) {
             allItems.toList().sortedByDescending { it.updatedAt }
         }
         val diagnostic = when {
-            sorted.isNotEmpty() -> TvWebDavDiagnostic()
+            sorted.isNotEmpty() || foundItems.get() > 0 -> TvWebDavDiagnostic()
             firstFailure.get() != null -> firstFailure.get()!!
             else -> TvWebDavDiagnostic()
         }
@@ -1140,7 +1151,8 @@ object TvWebDavScanner {
             failedDirs = failedDirs.get(),
             xmlErrorCount = xmlErrors.get(),
             truncatedByLimit = truncated.get(),
-            firstFailure = firstFailure.get()
+            firstFailure = firstFailure.get(),
+            foundItems = foundItems.get()
         )
     }
 
@@ -1154,8 +1166,9 @@ object TvWebDavScanner {
             onBatch?.invoke(items, progress)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            // 回调方异常与扫描本身无关，继续扫描其余目录。
+        } catch (_: Throwable) {
+            // 回调方异常（含 OOM Error）与扫描本身无关，继续其余目录；
+            // 已落库批次不丢，调用方靠进度/计数感知。
         }
     }
 

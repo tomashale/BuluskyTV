@@ -43,6 +43,9 @@ object TvMetadataScraper {
     // 不与播放抢网络/CPU；队列保留，退出播放后自动续刮。
     @Volatile var playbackActive: Boolean = false
 
+    // 扫描期暂停门：与播放同口径，队列保留，扫完自动续刮。
+    @Volatile var scanActive: Boolean = false
+
     // ------------------------------------------------------------------
     // 内置 TMDB 密钥混淆槽位（当前为空，注入方式见文件头注释）
     // ------------------------------------------------------------------
@@ -430,7 +433,7 @@ object TvMetadataScraper {
         val context = appContext ?: return
         while (true) {
             if (!isEnabled(context)) return
-            while (playbackActive) delay(1000)
+            while (playbackActive || scanActive) delay(1000)
             val batch = synchronized(lock) {
                 val taken = mutableListOf<Request>()
                 while (taken.size < CONCURRENCY && queue.isNotEmpty()) {

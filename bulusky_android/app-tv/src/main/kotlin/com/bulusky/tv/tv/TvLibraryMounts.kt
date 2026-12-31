@@ -183,6 +183,12 @@ object TvWebDavSharedCache {
     private var saveJob: Job? = null
     private var dirty = false
 
+    // 扫描期禁止整库 JSON 序列化落盘（每 5 秒一份全量拷贝是
+    // 几万部扫描 OOM 主峰之一）；只记 dirty，扫完 flush 再存，
+    // 且 saveNow 有规模上限，超限放弃目录缓存持久化保扫描。
+    @Volatile
+    var scanActive: Boolean = false
+
     private fun cacheFile(context: Context) =
         java.io.File(context.filesDir, "bulusky_tv_dav_dir_cache.enc")
 
@@ -202,7 +208,10 @@ object TvWebDavSharedCache {
             withContext(Dispatchers.IO) {
                 runCatching {
                     val file = cacheFile(context)
-                    if (file.isFile) {
+                    // 大缓存文件整读+解密+JSONObject 解析是扫描前
+                    // 内存峰值；超 6MB 跳过载入（增量退化为重扫
+                    // 目录，条目仍在 SQLite，不丢库）。
+                    if (file.isFile && file.length() <= 6L * 1024 * 1024) {
                         val json = TvCrypto.decryptOrNull(
                             file.readText(Charsets.UTF_8)
                         )
@@ -255,6 +264,7 @@ object TvWebDavSharedCache {
         val context = appContext ?: return
         synchronized(this) {
             dirty = true
+            if (scanActive) return
             if (saveJob?.isActive == true) return
             saveJob = scope.launch {
                 delay(5_000L)
@@ -281,9 +291,16 @@ object TvWebDavSharedCache {
                 runCatching {
                     val snapshot = cache.snapshot()
                     if (snapshot.isEmpty()) return@runCatching
+                    // 规模上限：条目总数超 15000 时整库 JSON 峰值
+                    // 不可接受，放弃本轮目录缓存持久化（内存缓存
+                    // 本进程仍可用，条目已在 SQLite）。
+                    val totalItems = snapshot.sumOf { it.second.items.size }
+                    if (snapshot.size > 4_000 || totalItems > 15_000) {
+                        return@runCatching
+                    }
                     val root = JSONObject()
                     // 与内存 LRU 上限一致，防文件无限增长。
-                    for ((key, entry) in snapshot.takeLast(20_000)) {
+                    for ((key, entry) in snapshot.takeLast(4_000)) {
                         val items = JSONArray()
                         entry.items.forEach {
                             items.put(tvMediaItemToJson(it))
@@ -1511,6 +1528,67 @@ object TvLibraryCache {
             .putLong(KEY_SAVED_AT, System.currentTimeMillis())
             .apply()
     }
+
+    /**
+     * 同步流式落库（扫描回调线程直接调用，形成背压）：批次写
+     * SQLite + seen 集，不经协程 launch 排队积压 mapped 批次。
+     * 指纹不符不写。异常上抛由调用方隔离记录。
+     */
+    fun upsertStreamingBatchSync(
+        context: Context,
+        mounts: List<TvMount>,
+        batch: List<TvMediaItem>,
+        sortBase: Int,
+        seenMountId: String? = null
+    ) {
+        if (batch.isEmpty()) return
+        val db = TvLibraryDb.get(context)
+        val fp = fingerprint(mounts)
+        // 不因指纹变化丢批次：挂载集变更后指纹必变，行按
+        // mount_id 隔离、窗口按启用集过滤，写后推进指纹即可。
+        batch.chunked(250).forEachIndexed { idx, chunk ->
+            db.upsertBatch(chunk, sortBase + idx * 250)
+        }
+        if (seenMountId != null) {
+            db.markSeen(seenMountId, batch.map { it.id })
+        }
+        db.putMeta("fingerprint", fp)
+    }
+
+    fun beginStreamingScan(context: Context, mountId: String) {
+        TvLibraryDb.get(context).beginScanSeen(mountId)
+    }
+
+    /** 单挂载流式收尾：完整成功删未见行，否则只清 seen 保旧行。 */
+    fun finishStreamingMount(
+        context: Context, mountId: String, success: Boolean
+    ) {
+        val db = TvLibraryDb.get(context)
+        if (success) db.deleteUnseenByMount(mountId)
+        else db.clearScanSeen(mountId)
+    }
+
+    /** 流式扫描终态元数据：不整表 save，只推进指纹/完整性。 */
+    fun markScanMeta(
+        context: Context, mounts: List<TvMount>, complete: Boolean
+    ) {
+        val db = TvLibraryDb.get(context)
+        db.putMeta("fingerprint", fingerprint(mounts))
+        val now = System.currentTimeMillis()
+        val edit = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit().remove(KEY)
+            .putString(KEY_FP, fingerprint(mounts))
+            .putBoolean(KEY_COMPLETE, complete)
+            .putLong(KEY_SAVED_AT, now)
+        if (complete) edit.putLong(KEY_LAST_COMPLETE, now)
+        edit.apply()
+    }
+
+    /** DB 原始行数（启用挂载），供大库跳过全量预载判定。 */
+    fun dbCount(context: Context, mounts: List<TvMount>): Int =
+        TvLibraryDb.get(context).countByMounts(
+            mounts.filter { it.enabled }.map { it.id }
+        )
 }
 
 /**
