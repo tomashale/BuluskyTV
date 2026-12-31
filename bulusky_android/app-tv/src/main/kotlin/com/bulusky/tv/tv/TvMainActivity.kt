@@ -6908,6 +6908,11 @@ private fun TvLiveExperienceScreen(
             modifier = Modifier.align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .padding(horizontal = 36.dp, vertical = 18.dp)
+                .tvGlassSurface(
+                    LocalTvGlassSpec.current, 22,
+                    TvBgElevated.copy(alpha = 0.72f)
+                )
+                .padding(horizontal = 18.dp, vertical = 14.dp)
                 // 焦点在本层内移动即重置闲置隐藏计时，遥控浏览
                 // 控制行/面板/选台栏期间不被自动收起。
                 .onFocusChanged {
@@ -7120,13 +7125,7 @@ private fun TvLiveExperienceScreen(
                 }
                 // 控制行：每钮真接线（播放器/轨道面板/收藏/线路/
                 // 统计/选台栏），焦点青框+放大与点播同组件。
-                Box(
-                    modifier = Modifier.fillMaxWidth()
-                        .tvGlassSurface(
-                            LocalTvGlassSpec.current, 18,
-                            TvBgElevated.copy(alpha = 0.88f)
-                        )
-                ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth()
                             .padding(
@@ -7157,20 +7156,17 @@ private fun TvLiveExperienceScreen(
                             }
                             touchChrome()
                         }
-                        TvPlayerButton(label = "字幕") {
-                            liveMenu = "subtitle"
-                            touchChrome()
+                        if (liveTrackOptions.any { it.type == C.TRACK_TYPE_TEXT }) {
+                            TvPlayerButton(label = "字幕") {
+                                liveMenu = "subtitle"
+                                touchChrome()
+                            }
                         }
-                        TvPlayerButton(label = "音轨") {
-                            liveMenu = "audio"
-                            touchChrome()
-                        }
-                        TvPlayerButton(
-                            label = "倍速 " +
-                                trimSpeed(liveSpeed) + "×"
-                        ) {
-                            liveMenu = "speed"
-                            touchChrome()
+                        if (liveTrackOptions.any { it.type == C.TRACK_TYPE_AUDIO }) {
+                            TvPlayerButton(label = "音轨") {
+                                liveMenu = "audio"
+                                touchChrome()
+                            }
                         }
                         TvPlayerButton(
                             label = "线路·${routesFor(ch).size}"
@@ -7196,13 +7192,6 @@ private fun TvLiveExperienceScreen(
                                 if (liveShowStats) "开" else "关"
                         ) {
                             liveShowStats = !liveShowStats
-                            touchChrome()
-                        }
-                        TvPlayerButton(
-                            label = "选台·" +
-                                if (showOverlayBar) "开" else "关"
-                        ) {
-                            showOverlayBar = !showOverlayBar
                             touchChrome()
                         }
                     }
@@ -8687,13 +8676,21 @@ private fun TvLiveExperienceScreen(
                 }
 
                 else -> {
-                    Box(modifier = Modifier.fillMaxSize().hazeSource(hazeState)) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().hazeSource(hazeState)
+                            .background(
+                                if (isFullscreenPreview) Color.Black
+                                else Color.Transparent
+                            )
+                    ) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
                                 PlayerView(ctx).apply {
                                     player = playerAdapter.getOrCreatePlayer()
                                     useController = false
+                                    setBackgroundColor(android.graphics.Color.BLACK)
+                                    setShutterBackgroundColor(android.graphics.Color.BLACK)
                                 }
                             },
                             update = { view ->
@@ -8851,8 +8848,8 @@ private fun TvChannelPosterCard(
     // 滚动频道行实心半透明（不上折射玻璃，保滚动帧率）；单一青色焦点框。
     Box(
         modifier = modifier
-            .width(160.dp)
-            .height(100.dp)
+            .width(120.dp)
+            .height(76.dp)
             .graphicsLayer { val sc = if (active) 1.06f else 1f; scaleX = sc; scaleY = sc }
             .clip(RoundedCornerShape(14.dp))
             .background(
@@ -8878,7 +8875,7 @@ private fun TvChannelPosterCard(
             }
         }
         Column(
-            modifier = Modifier.fillMaxSize().padding(14.dp),
+            modifier = Modifier.fillMaxSize().padding(10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
