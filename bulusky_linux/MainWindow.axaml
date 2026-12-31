@@ -113,19 +113,29 @@
          Floating overlay, so it keeps a translucent carrier surface. -->
     <Border x:Name="ControlsBar" VerticalAlignment="Bottom" Margin="28,0,28,26"
             CornerRadius="18" Background="#B30A1E30" Padding="18,12" IsVisible="False">
-      <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*,Auto,Auto">
+      <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*,Auto,Auto">
         <Button x:Name="BackButton" Classes="bare" Content="返回" Margin="0,0,10,0" />
         <Button x:Name="PlayPauseButton" Classes="bare" Grid.Column="1" Content="暂停" Margin="0,0,10,0" />
         <Button x:Name="StopButton" Classes="bare" Grid.Column="2" Content="停止" Margin="0,0,10,0" />
         <Button x:Name="RouteButton" Classes="bare" Grid.Column="3" Content="线路" Margin="0,0,10,0" />
         <Button x:Name="FavButton" Classes="bare" Grid.Column="4" Content="喜欢" Margin="0,0,10,0" />
-        <TextBlock x:Name="NowPlayingText" Grid.Column="5" Text="" Foreground="#EAF7FF"
+        <Button x:Name="PlaybackSettingsButton" Classes="bare" Grid.Column="5" Content="设置" Margin="0,0,10,0" />
+        <TextBlock x:Name="NowPlayingText" Grid.Column="6" Text="" Foreground="#EAF7FF"
                    VerticalAlignment="Center" TextWrapping="Wrap" />
-        <Slider x:Name="VolumeSlider" Grid.Column="6" Width="130" Minimum="0" Maximum="100"
+        <Slider x:Name="VolumeSlider" Grid.Column="7" Width="130" Minimum="0" Maximum="100"
                 VerticalAlignment="Center" Margin="12,0" />
-        <Button x:Name="FullscreenButton" Classes="bare" Grid.Column="7" Content="全屏" />
+        <Button x:Name="FullscreenButton" Classes="bare" Grid.Column="8" Content="全屏" />
       </Grid>
     </Border>
+
+    <Border x:Name="PlaybackSettingsPanel" VerticalAlignment="Bottom" HorizontalAlignment="Right"
+            Margin="0,0,28,96" CornerRadius="18" Background="#D90A1E30" Padding="18,14"
+            Width="360" IsVisible="False">
+      <StackPanel x:Name="PlaybackSettingsStack" Spacing="8" />
+    </Border>
+    <TextBlock x:Name="StatsText" VerticalAlignment="Top" HorizontalAlignment="Left"
+               Margin="28,76,0,0" Foreground="#EAF7FF" Background="#99000000"
+               Padding="10" IsVisible="False" />
 
     <!-- Media detail overlay -->
     <Border x:Name="DetailOverlay" Background="#99040A14" IsVisible="False">

@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -108,6 +110,16 @@ fun PlayerControlsOverlay(
     var showEpisodes by remember { mutableStateOf(false) }
     var locked by remember { mutableStateOf(false) }
     var trackDialogType by remember { mutableIntStateOf(-1) } // C.TRACK_TYPE_*，-1 不显示
+    var showPlaybackSettings by remember { mutableStateOf(false) }
+    var loopEnabled by remember { mutableStateOf(false) }
+    var sleepMinutes by remember { mutableIntStateOf(0) }
+    var showStats by remember { mutableStateOf(false) }
+    val skipPrefs = remember {
+        context.getSharedPreferences("bulusky_skip_marks", Context.MODE_PRIVATE)
+    }
+    var skipEnabled by remember {
+        mutableStateOf(skipPrefs.getBoolean("enabled", false))
+    }
     var viewWidth by remember { mutableIntStateOf(1) }
     var viewHeight by remember { mutableIntStateOf(1) }
 
@@ -125,8 +137,30 @@ fun PlayerControlsOverlay(
                 seekable = exo.isCurrentMediaItemSeekable && durationMs > 0L
                 isLive = isLiveHint || exo.isCurrentMediaItemLive
                 speed = exo.playbackParameters.speed
+                if (skipEnabled && seekable && durationMs > 180_000L) {
+                    val key = exo.currentMediaItem?.mediaId?.hashCode()?.toString()
+                        ?: exo.currentMediaItem?.localConfiguration?.uri?.toString()
+                            ?.hashCode()?.toString() ?: ""
+                    val introEnd = skipPrefs.getLong("intro_$key", 0L)
+                    val outroStart = skipPrefs.getLong("outro_$key", 0L)
+                    when {
+                        introEnd > 0L && positionMs in 0 until introEnd ->
+                            exo.seekTo(introEnd)
+                        outroStart > 0L && positionMs >= outroStart &&
+                            durationMs - positionMs > 5_000L ->
+                            exo.seekTo(durationMs - 3_000L)
+                    }
+                }
             }
             delay(500L)
+        }
+    }
+    LaunchedEffect(sleepMinutes) {
+        if (sleepMinutes > 0) {
+            delay(sleepMinutes * 60_000L)
+            player()?.pause()
+            onNotice("睡眠计时结束，已暂停")
+            sleepMinutes = 0
         }
     }
     LaunchedEffect(controlsVisible, lastTapAt, isPlaying) {
@@ -338,6 +372,9 @@ fun PlayerControlsOverlay(
                     TextButton(onClick = { trackDialogType = C.TRACK_TYPE_TEXT }) {
                         Text("字幕", color = Color.White)
                     }
+                    TextButton(onClick = { showPlaybackSettings = true }) {
+                        Text("设置", color = Color.White)
+                    }
                     Box(Modifier.weight(1f))
                     if (bufferedMs > positionMs && seekable) {
                         Text("已缓冲 ${formatMs(bufferedMs)}", color = Color(0xFFB0BEC5), fontSize = 11.sp)
@@ -417,6 +454,105 @@ fun PlayerControlsOverlay(
         )
     }
 
+    if (showStats) {
+        val exo = player()
+        val vf = exo?.videoFormat
+        val af = exo?.audioFormat
+        Text(
+            listOfNotNull(
+                vf?.let { "视频 ${it.width}×${it.height} ${it.codecs ?: it.sampleMimeType ?: ""}" },
+                vf?.frameRate?.takeIf { it > 0 }?.let { "帧率 ${"%.2f".format(it)} fps" },
+                vf?.bitrate?.takeIf { it > 0 }?.let { "视频码率 ${it / 1000} kbps" },
+                af?.bitrate?.takeIf { it > 0 }?.let { "音频码率 ${it / 1000} kbps" },
+                af?.let { "音频 ${it.codecs ?: it.sampleMimeType ?: ""} ${it.channelCount} 声道" },
+                "缓冲健康 ${(bufferedMs - positionMs).coerceAtLeast(0L) / 1000}s 预加载",
+                "网络速度 ${adapter.networkBitrateBps() / 1000} kbps",
+                "丢帧 ${adapter.droppedFramesTotal}",
+                "缓冲 ${formatMs(bufferedMs)} / ${formatMs(durationMs)}"
+            ).joinToString("\n"),
+            color = Color.White, fontSize = 12.sp,
+            modifier = Modifier.padding(14.dp)
+                .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                .padding(10.dp)
+        )
+    }
+    if (showPlaybackSettings) {
+        Box(
+            modifier = Modifier.fillMaxSize().clickable { showPlaybackSettings = false },
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Column(
+                modifier = Modifier.width(330.dp).fillMaxHeight()
+                    .clickable(enabled = false) {}
+                    .then(
+                        if (glass != null) Modifier.buluskyGlassSurface(glass, 0.dp)
+                        else Modifier.background(Color(0xE6101828))
+                    )
+                    .padding(horizontal = 18.dp, vertical = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("播放设置", color = Color.White, fontSize = 19.sp)
+                @Composable
+                fun settingRow(label: String, value: String, action: () -> Unit) {
+                    TextButton(onClick = action, modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth()) {
+                            Text(label, color = Color.White, modifier = Modifier.weight(1f))
+                            Text(value, color = Color(0xFFA3B0C2))
+                        }
+                    }
+                }
+                settingRow("播放速度", "${speed}x") {
+                    showPlaybackSettings = false; showSpeed = true
+                }
+                settingRow("字幕", "") {
+                    showPlaybackSettings = false; trackDialogType = C.TRACK_TYPE_TEXT
+                }
+                settingRow("音轨", "") {
+                    showPlaybackSettings = false; trackDialogType = C.TRACK_TYPE_AUDIO
+                }
+                settingRow("循环播放", if (loopEnabled) "开" else "关") {
+                    loopEnabled = !loopEnabled
+                    player()?.repeatMode =
+                        if (loopEnabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                }
+                settingRow("跳过片头片尾", if (skipEnabled) "开" else "关") {
+                    skipEnabled = !skipEnabled
+                    skipPrefs.edit().putBoolean("enabled", skipEnabled).apply()
+                }
+                settingRow("标记片头结束", formatMs(positionMs)) {
+                    val exo = player()
+                    val key = exo?.currentMediaItem?.mediaId?.hashCode()?.toString()
+                        ?: exo?.currentMediaItem?.localConfiguration?.uri?.toString()
+                            ?.hashCode()?.toString() ?: ""
+                    if (key.isNotBlank()) {
+                        skipPrefs.edit().putLong("intro_$key", positionMs).apply()
+                        onNotice("已标记片头结束 ${formatMs(positionMs)}")
+                    }
+                }
+                settingRow("标记片尾开始", formatMs(positionMs)) {
+                    val exo = player()
+                    val key = exo?.currentMediaItem?.mediaId?.hashCode()?.toString()
+                        ?: exo?.currentMediaItem?.localConfiguration?.uri?.toString()
+                            ?.hashCode()?.toString() ?: ""
+                    if (key.isNotBlank()) {
+                        skipPrefs.edit().putLong("outro_$key", positionMs).apply()
+                        onNotice("已标记片尾开始 ${formatMs(positionMs)}")
+                    }
+                }
+                settingRow("睡眠计时", if (sleepMinutes == 0) "关" else "$sleepMinutes 分钟") {
+                    sleepMinutes = when (sleepMinutes) {
+                        0 -> 15; 15 -> 30; 30 -> 60; else -> 0
+                    }
+                }
+                settingRow("统计资料", if (showStats) "开" else "关") {
+                    showStats = !showStats
+                }
+                settingRow("锁定画面", "") {
+                    showPlaybackSettings = false; locked = true; controlsVisible = false
+                }
+            }
+        }
+    }
     if (trackDialogType >= 0) {
         val type = trackDialogType
         val exo = player()
@@ -425,24 +561,83 @@ fun PlayerControlsOverlay(
             if (group.type == type) {
                 for (i in 0 until group.length) {
                     val format = group.getTrackFormat(i)
-                    val label = listOfNotNull(
+                    val lang = format.language?.takeIf { it.isNotBlank() }?.let {
+                        java.util.Locale.forLanguageTag(it)
+                            .getDisplayLanguage(java.util.Locale.SIMPLIFIED_CHINESE)
+                            .ifBlank { it }
+                    }
+                    val codecText = listOfNotNull(format.codecs, format.sampleMimeType)
+                        .joinToString(" ").lowercase()
+                    val codec = when {
+                        "truehd" in codecText || "mlp" in codecText -> "TrueHD"
+                        "eac3" in codecText || "ec-3" in codecText -> "E-AC-3"
+                        "ac3" in codecText || "ac-3" in codecText -> "AC-3"
+                        "dts" in codecText -> "DTS"
+                        "pgs" in codecText || "hdmv" in codecText -> "PGS"
+                        "ass" in codecText -> "ASS"
+                        "vtt" in codecText -> "VTT"
+                        "srt" in codecText || "subrip" in codecText -> "SRT"
+                        "aac" in codecText -> "AAC"
+                        "opus" in codecText -> "Opus"
+                        "flac" in codecText -> "FLAC"
+                        else -> null
+                    }
+                    val atmos = if ("atmos" in codecText || "joc" in codecText ||
+                        format.label?.contains("atmos", true) == true
+                    ) "Atmos" else null
+                    val channels = when (format.channelCount) {
+                        8 -> "7.1"; 6 -> "5.1"; 2 -> "2.0"; 1 -> "1.0"
+                        else -> if (format.channelCount > 0) "${format.channelCount} 声道" else null
+                    }
+                    val base = listOfNotNull(
                         format.label?.takeIf { it.isNotBlank() },
-                        format.language?.takeIf { it.isNotBlank() },
-                        format.codecs?.takeIf { it.isNotBlank() },
-                        if (format.channelCount > 0) "${format.channelCount} 声道" else null
-                    ).joinToString(" · ").ifBlank { "轨道 ${options.size + 1}" }
+                        lang?.let { "[$it]" },
+                        codec?.let { "($it)" },
+                        atmos, channels
+                    ).distinct().joinToString(" ")
+                        .ifBlank { "轨道 ${options.size + 1}" }
+                    val dup = options.count { it.label == base || it.label.startsWith("$base ·") }
+                    val label = if (dup > 0) "$base · ${dup + 1}" else base
                     options.add(TrackOption(label, group.isTrackSelected(i), groupIndex, i))
                 }
             }
         }
-        AlertDialog(
-            onDismissRequest = { trackDialogType = -1 },
-            title = { Text(if (type == C.TRACK_TYPE_AUDIO) "选择音轨" else "选择字幕") },
-            text = {
+        Box(
+            modifier = Modifier.fillMaxSize()
+                .clickable { trackDialogType = -1 },
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Column(
+                modifier = Modifier.width(330.dp).fillMaxHeight()
+                    .clickable(enabled = false) {}
+                    .then(
+                        if (glass != null) Modifier.buluskyGlassSurface(glass, 0.dp)
+                        else Modifier.background(Color(0xE6101828))
+                    )
+                    .padding(horizontal = 18.dp, vertical = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (type == C.TRACK_TYPE_AUDIO) "音频" else "字幕",
+                        color = Color.White, fontSize = 19.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { trackDialogType = -1 }) {
+                        Text("关闭", color = Color.White)
+                    }
+                }
                 if (options.isEmpty()) {
-                    Text(if (type == C.TRACK_TYPE_AUDIO) "当前内容无可选音轨" else "当前内容无字幕轨")
+                    Text(
+                        if (type == C.TRACK_TYPE_AUDIO) "当前内容无可选音轨"
+                        else "当前内容无字幕轨",
+                        color = Color(0xFFA3B0C2)
+                    )
                 } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (type == C.TRACK_TYPE_TEXT) {
                             item {
                                 TextButton(onClick = {
@@ -454,7 +649,9 @@ fun PlayerControlsOverlay(
                                     }
                                     trackDialogType = -1
                                     onNotice("字幕已关闭")
-                                }, modifier = Modifier.fillMaxWidth()) { Text("关闭字幕") }
+                                }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("关闭字幕", color = Color.White)
+                                }
                             }
                         }
                         items(options) { option ->
@@ -472,16 +669,16 @@ fun PlayerControlsOverlay(
                                 trackDialogType = -1
                             }, modifier = Modifier.fillMaxWidth()) {
                                 Text(
-                                    option.label + if (option.selected) "（当前）" else "",
+                                    (if (option.selected) "✓ " else "") + option.label,
+                                    color = if (option.selected) Color(0xFF22D3EE) else Color.White,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
                 }
-            },
-            confirmButton = { TextButton(onClick = { trackDialogType = -1 }) { Text("关闭") } }
-        )
+            }
+        }
     }
 }
 

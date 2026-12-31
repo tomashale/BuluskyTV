@@ -518,6 +518,12 @@ class TvMainActivity : ComponentActivity() {
                             delay(60L)
                             contentStarted = true
                         }
+                        // 启动页硬超时兜底：动画协程异常/被取消时也不许
+                        // 永久卡在 Logo 页（大频道表冷启动曾卡 26 秒后退出）。
+                        LaunchedEffect(Unit) {
+                            delay(4_000L)
+                            splashIntroVisible = false
+                        }
                         val splashLogoStyle = remember {
                             getSharedPreferences(
                                 "bulusky_tv_state",
@@ -856,6 +862,11 @@ private fun TvLiveExperienceScreen(
     var chromeVisible by remember { mutableStateOf(true) }
     var lastInteractionAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var deadRouteTick by remember { mutableIntStateOf(0) }
+    // 死线路表进程内缓存：isRoutePruned 会被大频道表逐条调用，
+    // 绝不能每次都解密+解析 JSON（11199 频道曾把主线程拖到 ANR）。
+    var deadRouteCache by remember {
+        mutableStateOf<Map<String, LongArray>?>(null)
+    }
     var reloadGeneration by remember { mutableIntStateOf(0) }
     val channelListState = rememberLazyListState()
     val menuPressTimes = remember { mutableListOf<Long>() }
@@ -906,7 +917,14 @@ private fun TvLiveExperienceScreen(
         .take(160)
 
     fun deadRouteMap(): MutableMap<String, LongArray> {
-        val raw = getEncryptedPref("dead_routes_json") ?: return mutableMapOf()
+        deadRouteCache?.let { cached ->
+            return cached.mapValues { it.value.clone() }.toMutableMap()
+        }
+        val raw = getEncryptedPref("dead_routes_json")
+        if (raw == null) {
+            deadRouteCache = emptyMap()
+            return mutableMapOf()
+        }
         val out = mutableMapOf<String, LongArray>()
         runCatching {
             val obj = JSONObject(raw)
@@ -915,9 +933,11 @@ private fun TvLiveExperienceScreen(
                 out[k] = longArrayOf(a.optLong(0), a.optLong(1))
             }
         }
+        deadRouteCache = out.mapValues { it.value.clone() }
         return out
     }
     fun saveDeadRouteMap(m: Map<String, LongArray>) {
+        deadRouteCache = m.mapValues { it.value.clone() }
         val obj = JSONObject()
         m.forEach { (k, v) -> obj.put(k, JSONArray().put(v[0]).put(v[1])) }
         putEncryptedPref("dead_routes_json", obj.toString())
@@ -1006,6 +1026,9 @@ private fun TvLiveExperienceScreen(
     var settingsBackTick by remember { mutableIntStateOf(0) }
     var settingsSubPageOpen by remember { mutableStateOf(false) }
     var initialLoadDone by remember { mutableStateOf(false) }
+    // 冷启动自动起播门控：启动页结束且频道表稳定后再拉流，
+    // 避免大表发布、列表组合与解码器初始化同帧抢内存。
+    var liveAutoplayReady by remember { mutableStateOf(false) }
     var focusedChannelIndex by remember { mutableIntStateOf(-1) }
     val uiModeNight = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
         Configuration.UI_MODE_NIGHT_YES
@@ -1075,6 +1098,9 @@ private fun TvLiveExperienceScreen(
     var vodEpisodeTitle by remember { mutableStateOf<String?>(null) }
     var vodControlsVisible by remember { mutableStateOf(true) }
     var vodMenu by remember { mutableStateOf<String?>(null) }
+    var vodLoopEnabled by remember { mutableStateOf(false) }
+    var vodSleepMinutes by remember { mutableIntStateOf(0) }
+    var vodShowStats by remember { mutableStateOf(false) }
     var vodPositionMs by remember { mutableLongStateOf(0L) }
     var vodDurationMs by remember { mutableLongStateOf(0L) }
     var vodBufferedMs by remember { mutableLongStateOf(0L) }
@@ -1214,17 +1240,39 @@ private fun TvLiveExperienceScreen(
         favoriteIds.toList(), pinLockEnabled, securitySessionUnlocked,
         customLockedGroups, deadRouteTick, mergeChannels
     ) {
+        // 大频道表只做 O(n) 预计算：逐条读偏好/解密/全表扫描是
+        // 11199 频道主页卡死自动退出的主因之一。
+        val pruneEnabled = prefs.getBoolean("pref_dead_route_prune", true)
+        val nowMs = System.currentTimeMillis()
+        val prunedUrls = if (!pruneEnabled) emptySet() else {
+            deadRouteMap().entries
+                .filter { it.value[0] >= 3 && nowMs < it.value[1] }
+                .map { it.key }.toSet()
+        }
+        fun routeKeyOf(ch: TvChannelItem): String =
+            ch.routeKeyOverride.ifBlank { ch.tvgId.ifBlank { ch.name } }
+        val aliveRouteKeys = allChannels
+            .filter { it.url !in prunedUrls }
+            .map { routeKeyOf(it) }.toSet()
+        val sensitiveRegex = Regex(
+            "(?i)(成人|18\\+|福利|午夜|情色|伦理|adult|nsfw|xxx)"
+        )
+        fun isProtected(ch: TvChannelItem): Boolean {
+            if (!pinLockEnabled) return false
+            val group = ch.group.trim()
+            if (group.isNotEmpty() && group != "全部频道" &&
+                (customLockedGroups.contains(group) ||
+                    sensitiveRegex.containsMatchIn(group))
+            ) return true
+            val name = ch.name.trim()
+            return name.isNotEmpty() && sensitiveRegex.containsMatchIn(name)
+        }
         fun isAllowed(ch: TvChannelItem): Boolean {
-            val protectedCh = TvPinLockManager.isChannelProtected(context, ch.name, ch.group)
-            if (protectedCh && !(activeTab == TvTopTab.LIVE && securitySessionUnlocked)) return false
-            if (isRoutePruned(ch.url)) {
-                val key = ch.routeKeyOverride.ifBlank { ch.tvgId.ifBlank { ch.name } }
-                val hasAliveRoute = allChannels.any {
-                    it.url != ch.url &&
-                        it.routeKeyOverride.ifBlank { it.tvgId.ifBlank { it.name } } == key &&
-                        !isRoutePruned(it.url)
-                }
-                if (hasAliveRoute) return false
+            if (isProtected(ch) &&
+                !(activeTab == TvTopTab.LIVE && securitySessionUnlocked)
+            ) return false
+            if (ch.url in prunedUrls && routeKeyOf(ch) in aliveRouteKeys) {
+                return false
             }
             return true
         }
@@ -3187,9 +3235,12 @@ private fun TvLiveExperienceScreen(
     val homeCache = remember(context) { HomeCacheStore(context) }
 
     fun saveChannelsSnapshot(list: List<TvChannelItem>) {
-        runCatching {
+        // 大表序列化+落盘走后台线程，绝不阻塞主页首帧/遥控响应。
+        val copy = list.toList()
+        Thread({
+          runCatching {
             val arr = JSONArray()
-            list.filter { !TvPinLockManager.isChannelProtected(context, it.name, it.group) }.forEach { ch ->
+            copy.filter { !TvPinLockManager.isChannelProtected(context, it.name, it.group) }.forEach { ch ->
                 arr.put(
                     JSONObject()
                         .put("id", ch.id)
@@ -3204,7 +3255,8 @@ private fun TvLiveExperienceScreen(
                 )
             }
             homeCache.saveHomeMenuSnapshot(arr.toString())
-        }
+          }
+        }, "BuluskyTvSnapshotSave").start()
     }
 
     fun restoreChannelsSnapshot(): List<TvChannelItem> {
@@ -4296,7 +4348,9 @@ private fun TvLiveExperienceScreen(
                 qrPrefs.edit().remove("latest_url").remove("latest_name")
                     .remove("latest_time").apply()
             }
-            val cachedList = restoreChannelsSnapshot()
+            val cachedList = withContext(Dispatchers.IO) {
+                restoreChannelsSnapshot()
+            }
             if (cachedList.isNotEmpty() && allChannels.isEmpty()) {
                 // 快照秒开同样套用户覆盖并恢复线路记忆/手动锁。
                 publishChannels(cachedList)
@@ -4306,7 +4360,16 @@ private fun TvLiveExperienceScreen(
                 statusNotice = "已秒开本地缓存（${cachedList.size} 个频道）"
             }
             if (subscriptions.isNotEmpty()) {
-                reloadAllSubscriptions(silent = cachedList.isNotEmpty())
+                if (cachedList.isNotEmpty()) {
+                    // 缓存已秒开：静默更新延后，先让首帧与起播稳定，
+                    // 避免大表二次发布与预览抢主线程/内存。
+                    mainScope.launch {
+                        delay(5_000L)
+                        reloadAllSubscriptions(silent = true)
+                    }
+                } else {
+                    reloadAllSubscriptions(silent = false)
+                }
             }
         }
         initialLoadDone = true
@@ -4404,7 +4467,17 @@ private fun TvLiveExperienceScreen(
     }
 
     // 起播：直播页签自动起播；收藏/搜索点播进全屏后同样真切流到所点频道（不看旧流）。
-    LaunchedEffect(activeChannel?.id, activeChannel?.url, activeTab, isFullscreenPreview) {
+    LaunchedEffect(initialLoadDone, showSplashIntro) {
+        if (initialLoadDone && !showSplashIntro && !liveAutoplayReady) {
+            delay(2_500L)
+            liveAutoplayReady = true
+        }
+    }
+    LaunchedEffect(
+        activeChannel?.id, activeChannel?.url, activeTab,
+        isFullscreenPreview, liveAutoplayReady
+    ) {
+        if (!liveAutoplayReady && !isFullscreenPreview) return@LaunchedEffect
         val ch = activeChannel ?: return@LaunchedEffect
         // 影片/历史直播放期间，直播自动起播不得覆盖（搜索/收藏进全屏同理）。
         if (directPlaybackUrl != null && activeStreamUrl == directPlaybackUrl) {
@@ -4528,13 +4601,51 @@ private fun TvLiveExperienceScreen(
                     if (type == C.TRACK_TYPE_TEXT || type == C.TRACK_TYPE_AUDIO) {
                         for (ti in 0 until group.length) {
                             val format = group.getTrackFormat(ti)
-                            val label = listOfNotNull(
-                                format.label,
-                                format.language,
-                                format.codecs
-                            ).firstOrNull { !it.isNullOrBlank() }
-                                ?: if (type == C.TRACK_TYPE_TEXT) "字幕 ${ti + 1}"
+                            val lang = format.language
+                                ?.takeIf { it.isNotBlank() }?.let {
+                                    Locale.forLanguageTag(it)
+                                        .getDisplayLanguage(Locale.SIMPLIFIED_CHINESE)
+                                        .ifBlank { it }
+                                }
+                            val codecText = listOfNotNull(
+                                format.codecs, format.sampleMimeType
+                            ).joinToString(" ").lowercase()
+                            val codec = when {
+                                "truehd" in codecText || "mlp" in codecText -> "TrueHD"
+                                "eac3" in codecText || "ec-3" in codecText -> "E-AC-3"
+                                "ac3" in codecText || "ac-3" in codecText -> "AC-3"
+                                "dts" in codecText -> "DTS"
+                                "pgs" in codecText || "hdmv" in codecText -> "PGS"
+                                "ass" in codecText -> "ASS"
+                                "vtt" in codecText -> "VTT"
+                                "srt" in codecText || "subrip" in codecText -> "SRT"
+                                "aac" in codecText -> "AAC"
+                                else -> null
+                            }
+                            val atmos = if ("atmos" in codecText ||
+                                "joc" in codecText ||
+                                format.label?.contains("atmos", true) == true
+                            ) "Atmos" else null
+                            val channels = when (format.channelCount) {
+                                8 -> "7.1"; 6 -> "5.1"; 2 -> "2.0"
+                                else -> null
+                            }
+                            val baseLabel = listOfNotNull(
+                                format.label?.takeIf { it.isNotBlank() },
+                                lang?.let { "[$it]" },
+                                codec?.let { "($it)" },
+                                atmos, channels
+                            ).distinct().joinToString(" ").ifBlank {
+                                if (type == C.TRACK_TYPE_TEXT) "字幕 ${ti + 1}"
                                 else "音轨 ${ti + 1}"
+                            }
+                            val dupCount = opts.count {
+                                it.label == baseLabel ||
+                                    it.label.startsWith("$baseLabel ·")
+                            }
+                            val label = if (dupCount > 0) {
+                                "$baseLabel · ${dupCount + 1}"
+                            } else baseLabel
                             opts.add(
                                 TvTrackOption(
                                     type = type,
@@ -4564,6 +4675,13 @@ private fun TvLiveExperienceScreen(
             TvTopTab.SEARCH -> runCatching { searchFirstFilterFocus.requestFocus() }
             TvTopTab.FAVORITES -> runCatching { favFirstFocus.requestFocus() }
             else -> Unit
+        }
+    }
+    LaunchedEffect(vodSleepMinutes) {
+        if (vodSleepMinutes > 0) {
+            delay(vodSleepMinutes * 60_000L)
+            runCatching { playerAdapter.getOrCreatePlayer().pause() }
+            vodSleepMinutes = 0
         }
     }
     LaunchedEffect(digitBuffer) {
@@ -6167,16 +6285,67 @@ private fun TvLiveExperienceScreen(
                                 vodMenu = "volume"
                                 touchChrome()
                             }
+                            TvPlayerButton(label = "设置") {
+                                vodMenu = "settings"
+                                touchChrome()
+                            }
                         }
                     }
                 }
+            }
+            if (vodShowStats) {
+                val exoStats = runCatching {
+                    playerAdapter.getOrCreatePlayer()
+                }.getOrNull()
+                val vf = exoStats?.videoFormat
+                val af = exoStats?.audioFormat
+                Text(
+                    listOfNotNull(
+                        vf?.let {
+                            "视频 ${it.width}×${it.height} " +
+                                (it.codecs ?: it.sampleMimeType ?: "")
+                        },
+                        vf?.frameRate?.takeIf { it > 0 }
+                            ?.let { "帧率 ${"%.2f".format(it)} fps" },
+                        vf?.bitrate?.takeIf { it > 0 }
+                            ?.let { "视频码率 ${it / 1000} kbps" },
+                        af?.bitrate?.takeIf { it > 0 }
+                            ?.let { "音频码率 ${it / 1000} kbps" },
+                        "缓冲健康 ${(vodBufferedMs - vodPositionMs).coerceAtLeast(0L) / 1000}s 预加载",
+                        "网络速度 ${playerAdapter.networkBitrateBps() / 1000} kbps",
+                        "丢帧 ${playerAdapter.droppedFramesTotal}",
+                        af?.let {
+                            "音频 " + (it.codecs ?: it.sampleMimeType ?: "") +
+                                " ${it.channelCount} 声道"
+                        },
+                        "缓冲 ${vodBufferedMs / 1000}s / ${vodDurationMs / 1000}s"
+                    ).joinToString("\n"),
+                    color = TvTextPrimary,
+                    modifier = Modifier.align(Alignment.TopStart)
+                        .padding(28.dp)
+                        .background(
+                            Color(0x99000000),
+                            RoundedCornerShape(10.dp)
+                        )
+                        .padding(12.dp)
+                )
             }
             // 点播菜单：选集/字幕/音轨/倍速/音量，真实数据接线。
             val menu = vodMenu
             if (menu != null) {
                 Box(
-                    modifier = Modifier.align(Alignment.CenterEnd)
-                        .padding(end = 36.dp).width(380.dp)
+                    modifier = Modifier.align(
+                        if (menu == "subtitle" || menu == "audio" || menu == "settings") {
+                            Alignment.BottomCenter
+                        } else Alignment.CenterEnd
+                    )
+                        .padding(
+                            end = if (menu == "subtitle" || menu == "audio" || menu == "settings") 0.dp else 36.dp,
+                            bottom = if (menu == "subtitle" || menu == "audio" || menu == "settings") 36.dp else 0.dp
+                        )
+                        .width(
+                            if (menu == "subtitle" || menu == "audio" || menu == "settings") 920.dp else 380.dp
+                        )
                         .tvGlassSurface(
                             LocalTvGlassSpec.current, 18,
                             TvBgElevated.copy(alpha = 0.97f)
@@ -6195,6 +6364,7 @@ private fun TvLiveExperienceScreen(
                                 "subtitle" -> "字幕"
                                 "audio" -> "音轨"
                                 "speed" -> "倍速"
+                                "settings" -> "播放设置"
                                 else -> "音量"
                             },
                             color = TvTextPrimary,
@@ -6256,7 +6426,7 @@ private fun TvLiveExperienceScreen(
                                 }
                                 opts.forEachIndexed { idx, opt ->
                                     TvFocusChip(
-                                        label = opt.label,
+                                        label = (if (opt.selected) "✓ " else "") + opt.label,
                                         selected = opt.selected,
                                         modifier = if (idx == 0 &&
                                             menu == "audio"
@@ -6302,6 +6472,86 @@ private fun TvLiveExperienceScreen(
                                             "pref_default_speed", speed
                                         ).apply()
                                         vodMenu = null
+                                        touchChrome()
+                                    }
+                                )
+                            }
+                            "settings" -> {
+                                TvFocusChip(
+                                    label = "清晰度 " + qualityTierText,
+                                    selected = false,
+                                    modifier = Modifier.focusRequester(menuFirstFocus),
+                                    onClick = { vodMenu = null; touchChrome() }
+                                )
+                                TvFocusChip(
+                                    label = "播放速度 " + trimSpeed(vodSpeed) + "×",
+                                    selected = false,
+                                    onClick = { vodMenu = "speed" }
+                                )
+                                TvFocusChip(
+                                    label = "字幕",
+                                    selected = false,
+                                    onClick = { vodMenu = "subtitle" }
+                                )
+                                TvFocusChip(
+                                    label = "音轨",
+                                    selected = false,
+                                    onClick = { vodMenu = "audio" }
+                                )
+                                TvFocusChip(
+                                    label = "跳过片头片尾 " +
+                                        if (autoSkipIntroOutro) "开" else "关",
+                                    selected = autoSkipIntroOutro,
+                                    onClick = {
+                                        autoSkipIntroOutro = !autoSkipIntroOutro
+                                        prefs.edit().putBoolean(
+                                            "pref_auto_skip_intro_outro",
+                                            autoSkipIntroOutro
+                                        ).apply()
+                                        playerAdapter.applyPlaybackPreferences(
+                                            defaultPlaybackSpeed,
+                                            adapterResolutionCap(),
+                                            autoSkipIntroOutro,
+                                            hdrPassthrough
+                                        )
+                                        touchChrome()
+                                    }
+                                )
+                                TvFocusChip(
+                                    label = "循环播放 " +
+                                        if (vodLoopEnabled) "开" else "关",
+                                    selected = vodLoopEnabled,
+                                    onClick = {
+                                        vodLoopEnabled = !vodLoopEnabled
+                                        runCatching {
+                                            playerAdapter.getOrCreatePlayer().repeatMode =
+                                                if (vodLoopEnabled) {
+                                                    androidx.media3.common.Player.REPEAT_MODE_ONE
+                                                } else {
+                                                    androidx.media3.common.Player.REPEAT_MODE_OFF
+                                                }
+                                        }
+                                        touchChrome()
+                                    }
+                                )
+                                TvFocusChip(
+                                    label = "睡眠计时 " +
+                                        if (vodSleepMinutes == 0) "关"
+                                        else "$vodSleepMinutes 分钟",
+                                    selected = vodSleepMinutes > 0,
+                                    onClick = {
+                                        vodSleepMinutes = when (vodSleepMinutes) {
+                                            0 -> 15; 15 -> 30; 30 -> 60; else -> 0
+                                        }
+                                        touchChrome()
+                                    }
+                                )
+                                TvFocusChip(
+                                    label = "统计资料 " +
+                                        if (vodShowStats) "开" else "关",
+                                    selected = vodShowStats,
+                                    onClick = {
+                                        vodShowStats = !vodShowStats
                                         touchChrome()
                                     }
                                 )

@@ -201,13 +201,20 @@ fun Modifier.buluskyGlassSurface(glass: GlassState, cornerRadius: Dp = 18.dp): M
             style = HazeStyle(
                 backgroundColor = if (glass.dark) Color(0xFF101828) else Color(0xFFF4F6FA),
                 tints = listOf(HazeTint(
-                    if (glass.dark) Color.White.copy(alpha = 0.03f + 0.10f * s)
+                    if (glass.dark) Color.White.copy(alpha = 0.08f + 0.14f * s)
                     else Color.White.copy(alpha = 0.18f + 0.34f * s)
                 )),
                 blurRadius = (8f + 32f * s).dp,
                 noiseFactor = 0f
             )
-        }
+        }.background(
+            Brush.verticalGradient(
+                listOf(
+                    Color.White.copy(alpha = if (glass.dark) 0.10f else 0.22f),
+                    Color.Transparent
+                )
+            )
+        )
     } else {
         clipped.background(glass.solidSurface)
     }

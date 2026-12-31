@@ -57,12 +57,19 @@ fun PosterImage(entry: LibraryEntry, glass: GlassState, modifier: Modifier = Mod
     var bitmap by remember(entry.posterUrl, entry.posterVerifyCert) {
         mutableStateOf<Bitmap?>(null)
     }
-    LaunchedEffect(entry.posterUrl, entry.posterVerifyCert) {
+    LaunchedEffect(entry.posterUrl, entry.posterVerifyCert, entry.title) {
         if (entry.posterUrl.isNotBlank()) {
             bitmap = MobilePosterLoader.load(
                 context, entry.posterUrl, entry.posterHeaders,
                 verifyCert = entry.posterVerifyCert
             )
+        }
+        if (bitmap == null) {
+            // 挂载无海报时 TMDB 刮削填空（内置/自填密钥），无匹配保留占位不造假
+            val scraped = MobileTmdb.posterUrlFor(context, entry.title, entry.year)
+            if (scraped.isNotBlank()) {
+                bitmap = MobilePosterLoader.load(context, scraped, emptyMap())
+            }
         }
     }
     Box(

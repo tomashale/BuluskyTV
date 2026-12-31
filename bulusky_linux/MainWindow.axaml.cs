@@ -129,6 +129,7 @@ public partial class MainWindow : Window
         RouteButton.Click += (_, _) => NextRoute(manual: true);
         FavButton.Click += (_, _) => ToggleFavoriteCurrent();
         FullscreenButton.Click += (_, _) => ToggleFullscreen();
+        PlaybackSettingsButton.Click += (_, _) => TogglePlaybackSettingsPanel();
         VolumeSlider.ValueChanged += (_, e) =>
         {
             if (_player is not null) _player.Volume = (int)e.NewValue;

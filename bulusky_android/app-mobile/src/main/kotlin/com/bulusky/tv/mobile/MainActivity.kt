@@ -258,7 +258,7 @@ private fun MobileAppShell() {
     val likedIds = remember { mutableStateListOf<String>().apply { addAll(store.likedLibraryIds) } }
     val history = remember { mutableStateListOf<HistoryEntry>().apply { addAll(store.history) } }
     // 首次使用空态（无订阅且无任何挂载）：直播/影视库空态突出扫码同步/导入入口（v16 F）
-    val onboardingEmpty = subscriptions.isEmpty() && store.mountCount() == 0
+    val onboardingEmpty = subscriptions.isEmpty() && channels.isEmpty() && store.mountCount() == 0
 
     var notice by remember { mutableStateOf<String?>(if (store.loadFailed) "配置读取失败，已保留原文件，请在设置中处理" else null) }
     // 提示条自动消失：不再永久压列表/画面（v16 A2）。新提示重置计时。
@@ -1296,19 +1296,24 @@ private fun MobileAppShell() {
                             modifier = Modifier.align(Alignment.TopStart)
                                 .statusBarsPadding()
                                 .padding(start = 14.dp, top = 6.dp)
-                                .size(34.dp)
+                                .size(40.dp)
+                                .buluskyGlassSurface(glass, 999.dp)
+                                .padding(4.dp)
                                 .zIndex(2f)
                         )
 
                         Box(
                             modifier = Modifier.fillMaxSize()
-                                // 内容层是玻璃采样源：顶栏/底栏/胶囊采样列表与海报真实画面
+                                // 采样源铺满全屏并延伸到悬浮底栏/顶栏图标下方，
+                                // 否则玻璃只能采样空白，视觉上等于实心块。
                                 .buluskyHazeSource(glass)
-                                .padding(
-                                    top = if (tab == MobileTab.LIVE && nowPlaying != null) 8.dp else 76.dp,
-                                    bottom = 86.dp
-                                )
                         ) {
+                          Box(
+                            modifier = Modifier.fillMaxSize().padding(
+                                top = if (tab == MobileTab.LIVE && nowPlaying != null) 8.dp else 76.dp,
+                                bottom = 86.dp
+                            )
+                          ) {
                             when {
                                 tab == MobileTab.SEARCH -> SearchTab(
                                     glass = glass,
@@ -1731,6 +1736,7 @@ private fun MobileAppShell() {
                             }
                         }
 
+                          }
                         notice?.let { text ->
                             Text(
                                 text, color = glass.textPrimary, fontSize = 13.sp,
@@ -1745,8 +1751,10 @@ private fun MobileAppShell() {
                         // 底栏五按钮带真实图标，收藏居中（手机/平板一致，沉浸播放时整栏隐藏）
                         NavigationBar(
                             containerColor = Color.Transparent,
+                            tonalElevation = 0.dp,
                             modifier = Modifier.align(Alignment.BottomCenter)
-                                .buluskyGlassSurface(glass, 0.dp)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .buluskyGlassSurface(glass, 26.dp)
                                 .navigationBarsPadding()
                         ) {
                             MobileTab.entries.forEach { item ->
@@ -2008,9 +2016,9 @@ private fun SplashOverlay(onFinished: () -> Unit) {
                         }
                         .drawWithContent {
                             clipRect(
-                                left = size.width * startFrac,
+                                left = size.width * (startFrac - 0.004f).coerceAtLeast(0f),
                                 top = 0f,
-                                right = size.width * endFrac,
+                                right = size.width * (endFrac + 0.004f).coerceAtMost(1f),
                                 bottom = size.height
                             ) {
                                 this@drawWithContent.drawContent()
@@ -2374,10 +2382,6 @@ private fun LiveTab(
                         resizeModeName = resizeModeName,
                         onCycleResizeMode = onCycleResizeMode
                     )
-                } else {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("选择频道开始播放", color = Color(0xFFA3B0C2), fontSize = 14.sp)
-                    }
                 }
             }
             if (nowPlaying != null) {
@@ -2410,7 +2414,7 @@ private fun LiveTab(
                 modifier = Modifier.weight(0.58f).fillMaxHeight()
                     .padding(start = 6.dp, end = 16.dp, top = 8.dp)
             ) {
-                playerPane(Modifier.fillMaxWidth())
+                if (nowPlaying != null) playerPane(Modifier.fillMaxWidth())
                 val selected = channels.firstOrNull { it.key == selectedKey }
                 if (selected != null) {
                     Text(
@@ -2425,10 +2429,11 @@ private fun LiveTab(
             }
         }
     } else {
-        // 手机竖屏单列：播放区在上、分类与列表在下
+        // 手机竖屏：没播放不预留黑播放区；空状态整屏居中，
+        // 有频道时分类悬浮行 + 列表整屏连续，播放后顶部 16:9 预览。
         Column(modifier = Modifier.fillMaxSize()) {
-            playerPane(Modifier.fillMaxWidth())
-            categoryRow()
+            if (nowPlaying != null) playerPane(Modifier.fillMaxWidth())
+            if (channels.isNotEmpty()) categoryRow()
             channelList(Modifier.weight(1f).fillMaxWidth())
         }
     }
@@ -2969,10 +2974,13 @@ private fun SearchTab(
 private fun SettingsSection(glass: GlassState, title: String, content: @Composable () -> Unit) {
     // v16 A：设置去卡片堆叠，整屏连续背景上的无框行组（标题+内容），不做板块分割。
     Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        modifier = Modifier.fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .buluskyGlassSurface(glass, 24.dp)
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text(title, color = glass.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        Text(title, color = glass.textPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
         content()
     }
 }
@@ -3313,10 +3321,6 @@ private fun SettingsTab(
         if (settingsCategory == "订阅与节目单") {
 item {
             SettingsSection(glass, "订阅与节目单") {
-                Text(
-                    "支持 M3U、TXT、JSON 与 Xtream，多源同名频道自动合并为多线路，失败保留原列表。当前共 $channelCount 个频道。",
-                    color = glass.textSecondary, fontSize = 13.sp
-                )
                 OutlinedTextField(subName, { subName = it }, label = { Text("订阅名称（可不填）") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(subUrl, { subUrl = it }, label = { Text("订阅地址") },
@@ -3367,7 +3371,7 @@ item {
                             Text(sub.name, color = glass.textPrimary, fontSize = 14.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                com.bulusky.tv.core.SecurityUtils.redactUrl(sub.url),
+                                "••••••••",
                                 color = glass.textSecondary, fontSize = 11.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis
                             )
@@ -3434,8 +3438,6 @@ item {
         if (settingsCategory == "影视库与网盘") {
 item {
             SettingsSection(glass, "影视库与网盘") {
-                Text("点图标切换挂载类型，下面只填对应表单；扫描生成海报墙，优先读取 NFO，海报与目录离线缓存。账号密码只加密存本机。",
-                    color = glass.textSecondary, fontSize = 13.sp)
                 // 扫码入口醒目置顶：手机是扫码主控端，扫挂载码导入/扫其他设备同步
                 Button(onClick = onOpenScan, modifier = Modifier.fillMaxWidth()) {
                     Text("扫码添加 / 同步到其他设备")
@@ -3453,9 +3455,9 @@ item {
                 }
                 MobileMountTypeGrid(glass, addMountType) { selectMountType(it) }
                 val mountSpec = mobileMountSpec(addMountType)
-                Text(mountSpec.hint,
-                    color = if (addMountType == "SMB") Color(0xFFF28B82) else glass.textSecondary,
-                    fontSize = 12.sp)
+                if (addMountType == "SMB") {
+                    Text("SMB 尚未接通", color = Color(0xFFF28B82), fontSize = 12.sp)
+                }
                 if (editingMountKey != null) {
                     Text("正在编辑已挂载，保存后写回原挂载；点其他图标退出编辑。",
                         color = glass.accent, fontSize = 12.sp)
@@ -3487,8 +3489,6 @@ item {
                             verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("证书校验", color = glass.textPrimary, fontSize = 14.sp)
-                                Text("自签证书登录失败时关闭，只对这一挂载生效",
-                                    color = glass.textSecondary, fontSize = 12.sp)
                             }
                             Switch(checked = formVerifyCert,
                                 onCheckedChange = { formVerifyCert = it })
@@ -3553,10 +3553,7 @@ item {
                     store.extraWebDavMounts.isNotEmpty() ||
                     store.extraMediaServers.isNotEmpty() ||
                     store.localMounts.isNotEmpty()
-                if (!hasAnyMount) {
-                    Text("还没有挂载：扫码添加，或点上方图标手动填写。",
-                        color = glass.textSecondary, fontSize = 13.sp)
-                }
+
                 if (store.webDav.serverUrl.isNotBlank()) {
                     MobileMountListRow(
                         glass = glass,
@@ -3680,8 +3677,6 @@ item {
         if (settingsCategory == "主题") {
 item {
             SettingsSection(glass, "主题") {
-                Text("液态玻璃为真实背景模糊；正常为实心；跟随系统随系统深浅切换。",
-                    color = glass.textSecondary, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     listOf(
                         GlassMode.GLASS to "液态玻璃",
@@ -3692,7 +3687,7 @@ item {
                             label = label)
                     }
                 }
-                Text("玻璃强度 ${(glassStrength * 100).toInt()}%（模糊与染色浓度，立即生效并保存）",
+                Text("玻璃强度 ${(glassStrength * 100).toInt()}%",
                     color = glass.textSecondary, fontSize = 13.sp)
                 Slider(
                     value = glassStrength,
@@ -3756,7 +3751,7 @@ item {
         if (settingsCategory == "播放与画质") {
 item {
             SettingsSection(glass, "播放与画质") {
-                Text("画质（只选真实线路/轨道，不假升分辨率）", color = glass.textPrimary, fontSize = 14.sp)
+                Text("画质", color = glass.textPrimary, fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     listOf("720", "1080", "2K", "4K HDR").forEach { tier ->
@@ -3800,7 +3795,6 @@ item {
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("自动播放下一集", color = glass.textPrimary, fontSize = 14.sp)
-                        Text("剧集播完后自动续下一集", color = glass.textSecondary, fontSize = 12.sp)
                     }
                     Switch(checked = store.autoPlayNext, onCheckedChange = { enabled ->
                         store.autoPlayNext = enabled
@@ -3814,8 +3808,6 @@ item {
         if (settingsCategory == "网络与缓存") {
 item {
             SettingsSection(glass, "局域网同步") {
-                Text("无云端：另一台设备扫二维码或打开地址，输入配对码即可推送订阅到本机；也可从对方设备拉取订阅。",
-                    color = glass.textSecondary, fontSize = 13.sp)
                 if (!lanRunning) {
                     Button(onClick = {
                         scope.launch(Dispatchers.IO) {
@@ -3879,8 +3871,6 @@ if (securityRevealed) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("隐藏受保护分组", color = glass.textPrimary, fontSize = 14.sp)
-                            Text("受保护频道不进搜索、喜欢、历史与首页，解锁后仅在直播中显示，切到普通频道自动上锁。",
-                                color = glass.textSecondary, fontSize = 12.sp)
                         }
                         Switch(checked = protectedEnabled, onCheckedChange = onProtectedEnabled)
                     }
@@ -3924,8 +3914,6 @@ if (securityRevealed) {
         if (settingsCategory == "订阅与节目单") {
 item {
             SettingsSection(glass, "节目单 EPG") {
-                Text("订阅声明的 EPG 地址会自动填入；也可手动填写 XMLTV 地址。直播列表显示当前与下一档节目。",
-                    color = glass.textSecondary, fontSize = 13.sp)
                 OutlinedTextField(
                     epgUrlInput, { epgUrlInput = it },
                     label = { Text("EPG 地址（XMLTV）") },
@@ -3979,8 +3967,6 @@ item {
                     Spacer(Modifier.width(12.dp))
                     Text("版本 $versionName", color = glass.textSecondary, fontSize = 13.sp)
                 }
-                Text("纯播放器：不内置内容源，所有频道与影片均来自你的订阅与挂载。",
-                    color = glass.textSecondary, fontSize = 13.sp)
                 if (store.loadFailed) {
                     Text("配置读取失败，原文件已保留未覆盖。确认后可按当前内容重新保存。",
                         color = Color(0xFFF28B82), fontSize = 13.sp)
@@ -3996,7 +3982,6 @@ item {
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("显示字幕", color = glass.textPrimary, fontSize = 14.sp)
-                        Text("关闭后播放器不渲染字幕轨", color = glass.textSecondary, fontSize = 12.sp)
                     }
                     Switch(checked = store.subtitleEnabled, onCheckedChange = { enabled ->
                         store.subtitleEnabled = enabled
@@ -4041,8 +4026,6 @@ item {
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("订阅拉取镜像加速（GitHub 源）", color = glass.textPrimary, fontSize = 14.sp)
-                        Text("仅对 GitHub 托管订阅生效；拉取失败时可关闭改直连",
-                            color = glass.textSecondary, fontSize = 12.sp)
                     }
                     Switch(checked = store.mirrorEnabled, onCheckedChange = { enabled ->
                         store.mirrorEnabled = enabled
@@ -4080,10 +4063,6 @@ item {
         if (settingsCategory == "支持与打赏") {
 item {
             SettingsSection(glass, "支持与打赏") {
-                Text("感谢使用 Bulusky。打赏完全自愿，不解锁任何功能，也不影响播放。",
-                    color = glass.textSecondary, fontSize = 13.sp)
-                Text("打赏二维码尚未配置，配置后将在此显示；当前不提供假二维码或收款链接。",
-                    color = glass.textSecondary, fontSize = 13.sp)
             }
         }
         }
@@ -4091,10 +4070,6 @@ item {
         if (settingsCategory == "更新与关于") {
 item {
             SettingsSection(glass, "海报与元数据") {
-                Text("海报优先使用挂载内的 NFO/海报文件与媒体服务器真实元数据；无真实海报时只显示片名占位，不生成假海报或假评分。",
-                    color = glass.textSecondary, fontSize = 13.sp)
-                Text("手机端暂无内置 TMDB 刮削槽：电影海报依赖挂载元数据；电视端刮削与手机端互不冒充。",
-                    color = glass.textSecondary, fontSize = 13.sp)
             }
         }
         }

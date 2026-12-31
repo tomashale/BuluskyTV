@@ -22,6 +22,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.bulusky.tv.core.Channel
@@ -390,6 +392,21 @@ class Media3PlayerAdapter(
         getOrCreatePlayer()
     }
     private var autoSkipIntroOutroEnabled: Boolean = false
+    // 码率统计真实数据：BandwidthMeter 实时带宽 + AnalyticsListener 丢帧计数
+    private val bandwidthMeter: DefaultBandwidthMeter =
+        DefaultBandwidthMeter.getSingletonInstance(context)
+    @Volatile var droppedFramesTotal: Long = 0L
+        private set
+    fun networkBitrateBps(): Long = bandwidthMeter.bitrateEstimate
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onDroppedVideoFrames(
+            eventTime: AnalyticsListener.EventTime,
+            droppedFrames: Int,
+            elapsedMs: Long
+        ) {
+            droppedFramesTotal += droppedFrames.toLong()
+        }
+    }
     private var hdrPassthroughEnabled: Boolean = true
     private var onAutoSkipNextCallback: (() -> Unit)? = null
     private var preferredMaxResolution: String = "自动"
@@ -470,6 +487,7 @@ class Media3PlayerAdapter(
             else -> intArrayOf(15_000, 60_000, 2_500, 5_000)
         }
         return exoPlayer ?: ExoPlayer.Builder(context, renderersFactory(softwareMode))
+            .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(durations[0], durations[1], durations[2], durations[3])
@@ -477,6 +495,7 @@ class Media3PlayerAdapter(
             )
             .build()
             .also { player ->
+                player.addAnalyticsListener(analyticsListener)
                 // 音频焦点（v21）：来电/其他应用抢焦点时 Media3 按
                 // 策略暂停（transient）或降音（can-duck），焦点恢复
                 // 且此前在播时自动续播；用户手动暂停不被误恢复。
