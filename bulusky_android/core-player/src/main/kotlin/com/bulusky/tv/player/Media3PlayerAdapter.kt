@@ -917,7 +917,7 @@ class Media3PlayerAdapter(
                 val candidates = display.supportedModes.orEmpty().filter { mode ->
                     mode.physicalWidth == currentMode.physicalWidth &&
                         mode.physicalHeight == currentMode.physicalHeight &&
-                        mode.refreshRate >= frameRate - 0.5f
+                        mode.refreshRate >= maxOf(frameRate - 0.5f, 50f)
                 }
                 if (candidates.isEmpty()) return@runCatching
                 // 抖动最小优先（刷新率/帧率最接近整数倍），其次刷新率低者。

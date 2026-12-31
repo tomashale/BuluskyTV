@@ -421,6 +421,23 @@ object TvWebDavScanner {
     /** 扫描开始释放海报位图缓存，把堆让给扫描。 */
     fun clearPosterMemoryCache() { memoryCache.evictAll() }
 
+    private val posterFailures = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** 同步查内存海报缓存（零闪烁首帧）；与 loadPosterBitmap 同键。 */
+    fun peekPosterMemoryCache(
+        posterUrl: String,
+        cfg: TvWebDavConfig,
+        headers: Map<String, String> = emptyMap(),
+        maxWidth: Int = 420
+    ): Bitmap? {
+        if (posterUrl.isBlank()) return null
+        val effectiveHeaders = headers.ifEmpty { cfg.authHeaders() }
+        val cacheKey = posterUrl + "|" +
+            sha256Short(effectiveHeaders["Authorization"].orEmpty()) +
+            "|w" + maxWidth.coerceIn(64, 1920)
+        return memoryCache.get(cacheKey)
+    }
+
     /** 最近一次 WebDAV 失败（内存）：kind/状态码/分类文案/时刻，不含主机与凭据。 */
     @Volatile
     var lastFailure: TvWebDavDiagnostic? = null
@@ -2462,6 +2479,11 @@ object TvWebDavScanner {
         val cacheKey = posterUrl + "|" +
             sha256Short(effectiveHeaders["Authorization"].orEmpty()) + "|w" + widthBucket
         memoryCache.get(cacheKey)?.let { return@withContext it }
+        // 失败负缓存 10 分钟：失败卡不反复回源闪烁。
+        val failedAt = posterFailures[cacheKey]
+        if (failedAt != null &&
+            System.currentTimeMillis() - failedAt < 600_000L
+        ) return@withContext null
 
         val cacheDir = File(context.cacheDir, "bulusky_posters").apply { mkdirs() }
         val file = File(cacheDir, sha256Short(cacheKey.substringBefore("|w")) + ".img")
@@ -2551,7 +2573,12 @@ object TvWebDavScanner {
             runCatching { file.writeBytes(bytes) }
             prunePosterDiskCache(cacheDir)
         }
-        if (bmp != null) memoryCache.put(cacheKey, bmp)
+        if (bmp != null) {
+            memoryCache.put(cacheKey, bmp)
+            posterFailures.remove(cacheKey)
+        } else {
+            posterFailures[cacheKey] = System.currentTimeMillis()
+        }
         bmp
     }
 

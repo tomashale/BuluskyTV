@@ -76,6 +76,27 @@ import java.util.Locale
 /** 墙面窗口原始行页大小（6 列网格约 40 行，焦点近尾提前续读）。 */
 private const val TV_WALL_PAGE_SIZE = 240
 
+/**
+ * 扫描状态进程级持有者：切导航页面 dispose 不取消扫描、不丢进度/墙面。
+ * 页面只是观察者；取消只走显式按钮。状态用 Compose MutableState
+ * 跨组合存活，作用域独立于页面生命周期。
+ */
+internal object TvLibraryScanHolder {
+    val scope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.Main
+    )
+    val items = mutableStateOf<List<TvMediaItem>>(emptyList())
+    val statusText = mutableStateOf("正在加载影视库...")
+    val isScanning = mutableStateOf(false)
+    val selectedId = mutableStateOf<String?>(null)
+    val lastFocusedItemId = mutableStateOf<String?>(null)
+    var scanJob: Job? = null
+    /** 单调显示计数：扫描进度只增不减，切走回来不回退。 */
+    var displayCount: Int = 0
+    var gridIndex: Int = 0
+    var gridOffset: Int = 0
+}
+
 /** 按堆分档扫描并发：低堆盒子（armeabi-v7a 常见 128-192MB）降并发保命。 */
 internal fun tvScanConcurrency(context: android.content.Context): Int {
     val am = context.getSystemService(
@@ -350,17 +371,15 @@ fun TvMediaLibraryScreen(
     initialEditMountId: String? = null
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val scope = TvLibraryScanHolder.scope
 
     var mounts by remember { mutableStateOf(TvMountStore.load(context)) }
-    var items by remember { mutableStateOf<List<TvMediaItem>>(emptyList()) }
-    var statusText by remember {
-        mutableStateOf(
-            tvSanitizeStatus(null, TvMountStore.lastLoadError ?: "正在加载影视库...")
-        )
-    }
-    var isScanning by remember { mutableStateOf(false) }
-    var scanJob by remember { mutableStateOf<Job?>(null) }
+    var items by TvLibraryScanHolder.items
+    var statusText by TvLibraryScanHolder.statusText
+    var isScanning by TvLibraryScanHolder.isScanning
+    var scanJob: Job?
+        get() = TvLibraryScanHolder.scanJob
+        set(value) { TvLibraryScanHolder.scanJob = value }
     // WebDAV 目录缓存跨扫描复用（ETag/修改时间校验，进程内 LRU）。
     val webDavDirCache = TvWebDavSharedCache.cache
     var showMountManager by remember { mutableStateOf(initialShowMountManager) }
@@ -372,16 +391,27 @@ fun TvMediaLibraryScreen(
     var episodeItem by remember { mutableStateOf<TvMediaItem?>(null) }
     var detailItem by remember { mutableStateOf<TvMediaItem?>(null) }
     var menuItem by remember { mutableStateOf<TvMediaItem?>(null) }
-    var selectedId by remember { mutableStateOf<String?>(null) }
+    var selectedId by TvLibraryScanHolder.selectedId
     var previewId by remember { mutableStateOf<String?>(null) }
-    var lastFocusedItemId by remember { mutableStateOf<String?>(null) }
+    var lastFocusedItemId by TvLibraryScanHolder.lastFocusedItemId
     // 扫描结束后不自动恢复预览：必须等用户把焦点移到另一张卡，
     // 避免没动遥控器时突然拉流。焦点恢复到同一张卡不解除阻断。
     var previewBlockedAfterScan by remember { mutableStateOf(false) }
     var focusIdWhenScanBlocked by remember { mutableStateOf<String?>(null) }
     val cardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val initialFocus = remember { FocusRequester() }
-    val gridState = rememberLazyGridState()
+    val gridState = rememberLazyGridState(
+        TvLibraryScanHolder.gridIndex, TvLibraryScanHolder.gridOffset
+    )
+    LaunchedEffect(gridState) {
+        snapshotFlow {
+            gridState.firstVisibleItemIndex to
+                gridState.firstVisibleItemScrollOffset
+        }.collect { (i, o) ->
+            TvLibraryScanHolder.gridIndex = i
+            TvLibraryScanHolder.gridOffset = o
+        }
+    }
     var overlayWasOpen by remember { mutableStateOf(false) }
     // 墙面窗口读：打开只解密首窗（240 行原始行），焦点近尾再
     // 从 SQLite 读下一窗追加，整库不进内存。wallWindowed=true
@@ -692,6 +722,7 @@ fun TvMediaLibraryScreen(
             }
             return
         }
+        if (fullRefresh) TvLibraryScanHolder.displayCount = 0
         scanJob = scope.launch {
             isScanning = true
             // 扫描内存瘦身（v28）：刮削暂停、海报位图缓存释放、
@@ -701,7 +732,6 @@ fun TvMediaLibraryScreen(
             // 扫完重读首窗上墙。
             TvMetadataScraper.scanActive = true
             TvWebDavSharedCache.scanActive = true
-            TvWebDavScanner.clearPosterMemoryCache()
             wallGeneration++
             if (items.size > TV_WALL_PAGE_SIZE) {
                 items = items.take(TV_WALL_PAGE_SIZE)
@@ -856,10 +886,15 @@ fun TvMediaLibraryScreen(
                                         if (TvMountScanGate
                                                 .isCurrent(gateToken)
                                         ) {
+                                            TvLibraryScanHolder.displayCount =
+                                                maxOf(
+                                                    TvLibraryScanHolder.displayCount,
+                                                    progress.foundItems
+                                                )
                                             statusText =
                                                 "${mount.displayName()}：正在扫描，" +
                                                 "本轮已扫 ${progress.scannedDirs} 个目录，" +
-                                                "已发现 ${progress.foundItems} 部"
+                                                "已发现 ${TvLibraryScanHolder.displayCount} 部"
                                         }
                                     }
                                 }
@@ -1410,11 +1445,9 @@ fun TvMediaLibraryScreen(
             showMountManager = true
             openAddForm(directType)
         }
-        if (needAutoScan) triggerScan()
+        if (needAutoScan && !isScanning) triggerScan()
     }
-    DisposableEffect(Unit) {
-        onDispose { scanJob?.cancel() }
-    }
+    // 切导航不取消扫描：扫描归进程级持有者，回来继续看进度。
     // 设置页点「编辑」直达该挂载表单（id 可带 #tick 重复定位）。
     LaunchedEffect(initialEditMountId) {
         val targetId = initialEditMountId?.substringBefore('#')?.takeIf { it.isNotBlank() }
@@ -1614,7 +1647,7 @@ fun TvMediaLibraryScreen(
                 Spacer(modifier = Modifier.height(10.dp))
                 Column(
                     modifier = Modifier.fillMaxWidth(0.72f)
-                        .heightIn(max = 148.dp)
+                        .height(148.dp)
                 ) {
                     Text(
                         tvDisplayTitle(selectedItem), color = Color.White,
@@ -1688,7 +1721,8 @@ fun TvMediaLibraryScreen(
                     modifier = Modifier.fillMaxWidth().weight(1f)
                 ) {
                     itemsIndexed(
-                        visibleItems, key = { _, item -> item.id }
+                        visibleItems, key = { _, item -> item.id },
+                        contentType = { _, _ -> "poster" }
                     ) { index, item ->
                         TvPosterCard(
                             item = item,
@@ -2175,36 +2209,42 @@ internal fun TvLibraryPoster(
     enabled: Boolean = true
 ) {
     val context = LocalContext.current
-    var posterBitmap by remember(item.posterUrl, maxWidth, enabled) {
-        mutableStateOf<Bitmap?>(null)
+    var posterBitmap by remember(item.posterUrl, maxWidth) {
+        mutableStateOf(
+            TvWebDavScanner.peekPosterMemoryCache(
+                item.posterUrl, config, item.headers, maxWidth
+            )
+        )
     }
     LaunchedEffect(item.posterUrl, item.headers, config, maxWidth, enabled) {
-        posterBitmap = if (enabled && item.posterUrl.isNotBlank()) {
+        // enabled 只门控新加载，扫描期间保留已显示海报不退占位。
+        if (enabled && item.posterUrl.isNotBlank() &&
+            posterBitmap == null
+        ) {
+            posterBitmap =
             // 传真实挂载配置回源；空配置时扫描器以 posterUrl origin 建
             // session，caller headers 只发给该 origin。
             TvWebDavScanner.loadPosterBitmap(
                 context, item.posterUrl, config, item.headers, maxWidth
             )
-        } else null
+        }
     }
-    val bmp = posterBitmap
-    if (bmp != null) {
-        Image(
-            bitmap = bmp.asImageBitmap(),
-            contentDescription = item.title,
-            contentScale = contentScale,
-            modifier = modifier
-        )
-    } else if (maxWidth <= 640) {
-        // 海报未到/加载失败：首字占位，不留空格子冒充无海报。
-        Box(
-            modifier = modifier.background(Color(0xFF1A2130)),
-            contentAlignment = Alignment.Center
-        ) {
+    // 占位常驻底层、海报到了直接盖上：无空白帧、无长相跳变。
+    Box(modifier = modifier.background(Color(0xFF1A2130))) {
+        if (maxWidth <= 640) {
             Text(
                 tvDisplayTitle(item).take(1).ifBlank { "影" },
                 color = Color(0x8CFFFFFF), fontSize = 28.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+        posterBitmap?.let { bmp ->
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = item.title,
+                contentScale = contentScale,
+                modifier = Modifier.matchParentSize()
             )
         }
     }
@@ -2281,11 +2321,15 @@ internal fun TvPosterCard(
                     enabled = loadPoster
                 )
             } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier.fillMaxSize()
+                        .background(Color(0xFF1A2130)),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(
-                        tvDisplayTitle(item).take(2),
-                        color = Color(0x66FFFFFF),
-                        fontSize = 26.sp, fontWeight = FontWeight.Bold
+                        tvDisplayTitle(item).take(1).ifBlank { "影" },
+                        color = Color(0x8CFFFFFF),
+                        fontSize = 28.sp, fontWeight = FontWeight.Bold
                     )
                 }
             }

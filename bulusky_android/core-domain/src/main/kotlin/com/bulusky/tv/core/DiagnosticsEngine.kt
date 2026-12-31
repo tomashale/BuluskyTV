@@ -152,6 +152,7 @@ object M3uSubscriptionParser {
                     (line.length == 7 || line[7] in ": \t-0123456789.,") -> {
                     if (pendingAttrs != null) {
                         // 上一条 EXTINF 没有等到 URL 行就被下一条覆盖：条目残缺。
+                        pendingGroup = null
                         dangling++
                         issues.add(ImportIssue(pendingLine, "频道条目缺少播放地址"))
                     }
@@ -246,7 +247,9 @@ object M3uSubscriptionParser {
                     val attrs = pendingAttrs.orEmpty()
                     val name = pendingName.ifBlank { attrs["tvg-name"].orEmpty().ifBlank { "Channel $total" } }
                     val tvgId = attrs["tvg-id"]
-                    val rawGroup = attrs["group-title"]?.ifBlank { null } ?: pendingGroup
+                    val rawGroup = listOf("group-title", "group_title", "group", "category")
+                        .firstNotNullOfOrNull { attrs[it]?.trim()?.ifBlank { null } }
+                        ?: pendingGroup
                     val category = ChannelClassifier.classify(name, rawGroup)
                     val key = sha1Short((tvgId ?: name).lowercase())
                     if (!seenKeys.add(key)) duplicates++
@@ -439,11 +442,13 @@ object M3uSubscriptionParser {
     }
 
     private fun findSplitComma(body: String): Int {
-        var inQuotes = false
+        var quote: Char? = null
         for (i in body.indices) {
-            when (body[i]) {
-                '"' -> inQuotes = !inQuotes
-                ',' -> if (!inQuotes) return i
+            val ch = body[i]
+            when {
+                quote != null -> if (ch == quote) quote = null
+                ch == '"' || ch == '\'' -> quote = ch
+                ch == ',' -> return i
             }
         }
         return -1

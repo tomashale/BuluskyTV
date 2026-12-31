@@ -1339,6 +1339,9 @@ private fun TvLiveExperienceScreen(
     var liveTrackOptions by remember {
         mutableStateOf<List<TvTrackOption>>(emptyList())
     }
+    var liveVideoTrackOptions by remember {
+        mutableStateOf<List<TvTrackOption>>(emptyList())
+    }
     val livePlayFocus = remember { FocusRequester() }
     val liveMenuFirstFocus = remember { FocusRequester() }
     // 画质档位/缓冲：读设置页定版键（协调者对齐键名），旧 defaultResolution 兼容。
@@ -1400,7 +1403,24 @@ private fun TvLiveExperienceScreen(
     val capability = remember { playerAdapter.probeVideoCapability() }
     val deviceInfo = remember { AndroidDeviceDetector.detect(Platform.ANDROID_TV, appVersion, 1) }
 
-    val categories = listOf("全部", "国家", "语言", "电影", "体育", "新闻", "少儿", "时尚旅游")
+    // 分类以订阅真实 group-title 为准（按频道数降序），无真实分组时
+    // 回退固定关键词分类；「未分类」只在确有无分组频道时出现。
+    val categories = remember(channelsVersion) {
+        val realGroups = allChannels.map { it.group.trim() }
+            .filter { it.isNotEmpty() && it != "默认分组" && it != "全部频道" }
+            .groupingBy { it }.eachCount()
+            .entries.sortedByDescending { it.value }.map { it.key }
+        if (realGroups.isEmpty()) {
+            listOf("全部", "国家", "语言", "电影", "体育", "新闻", "少儿", "时尚旅游")
+        } else {
+            listOf("全部") + realGroups.take(40) +
+                if (allChannels.any {
+                        it.group.isBlank() || it.group == "默认分组" ||
+                            it.group == "全部频道"
+                    }
+                ) listOf("未分类") else emptyList()
+        }
+    }
     fun fixedCategoryOf(ch: TvChannelItem): Set<String> {
         val t = (ch.group + " " + ch.name).lowercase()
         val out = mutableSetOf<String>()
@@ -1521,6 +1541,14 @@ private fun TvLiveExperienceScreen(
                 selectedSubCategory.isNotBlank() -> allChannels.filter {
                     isAllowed(it) && matchesTvSubFilter(selectedCategory, selectedSubCategory, it)
                 }
+                selectedCategory == "未分类" -> allChannels.filter {
+                    isAllowed(it) && (it.group.isBlank() ||
+                        it.group == "默认分组" || it.group == "全部频道")
+                }
+                allChannels.any { it.group.trim() == selectedCategory } ->
+                    allChannels.filter {
+                        isAllowed(it) && it.group.trim() == selectedCategory
+                    }
                 else -> allChannels.filter { isAllowed(it) && fixedCategoryOf(it).contains(selectedCategory) }
             }
         }.let { list ->
@@ -3902,11 +3930,11 @@ private fun TvLiveExperienceScreen(
                 val matchedIdx = if (!targetUrl.isNullOrBlank()) {
                     effective.indexOfFirst { it.url == targetUrl }
                 } else -1
-                if (!silent) {
-                    selectedCategory = "全部"
-                    currentChannelIndex = if (matchedIdx >= 0) matchedIdx else 0
-                } else if (matchedIdx >= 0) {
-                    currentChannelIndex = matchedIdx
+                // 刷新不重置用户分类/频道位置：索引只做边界钳制，
+                // 分类与焦点由现有状态保持（切导航回来不丢）。
+                if (collected.isNotEmpty()) {
+                    currentChannelIndex = currentChannelIndex
+                        .coerceIn(0, collected.lastIndex)
                 }
                 statusNotice = when {
                     failures.isNotEmpty() && successIds.isNotEmpty() ->
@@ -5499,9 +5527,53 @@ private fun TvLiveExperienceScreen(
                     if (opts != liveTrackOptions) {
                         liveTrackOptions = opts
                     }
+                    val vopts = mutableListOf<TvTrackOption>()
+                    exo.currentTracks.groups.forEachIndexed { gi, group ->
+                        if (group.type == C.TRACK_TYPE_VIDEO) {
+                            for (ti in 0 until group.length) {
+                                if (!group.isTrackSupported(ti)) continue
+                                val f = group.getTrackFormat(ti)
+                                val label = when {
+                                    f.height > 0 && f.width > 0 ->
+                                        "${f.height}P (${f.width}×${f.height})"
+                                    f.height > 0 -> "${f.height}P"
+                                    else -> "视频轨 ${ti + 1}"
+                                } + (f.bitrate.takeIf { it > 0 }
+                                    ?.let {
+                                        " · ${"%.1f".format(it / 1_000_000.0)}Mbps"
+                                    } ?: "")
+                                vopts.add(
+                                    TvTrackOption(
+                                        C.TRACK_TYPE_VIDEO, gi, ti,
+                                        label, group.isTrackSelected(ti)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    if (vopts != liveVideoTrackOptions) {
+                        liveVideoTrackOptions = vopts
+                    }
                 }
             }
             delay(500L)
+        }
+    }
+    // 切导航回直播：恢复频道滚动位置与焦点卡，不回第一张。
+    LaunchedEffect(activeTab, showMediaLibrary) {
+        if (activeTab == TvTopTab.LIVE && !showMediaLibrary &&
+            displayedChannels.isNotEmpty()
+        ) {
+            delay(80L)
+            val idx = currentChannelIndex
+                .coerceIn(0, displayedChannels.lastIndex)
+            runCatching { channelListState.scrollToItem(idx) }
+            val targetId = lastFocusedChannelId
+                ?.takeIf { id -> displayedChannels.any { it.id == id } }
+                ?: displayedChannels[idx].id
+            runCatching {
+                channelCardFocusRequesters[targetId]?.requestFocus()
+            }
         }
     }
     // 每页初始焦点：搜索第一行分类、收藏第一行、直播当前频道卡。
@@ -6220,7 +6292,6 @@ private fun TvLiveExperienceScreen(
                         showMediaLibrary = false
                         mountManagerRequested = false
                         activeTab = tab
-                        currentChannelIndex = 0
                     }
                 }
             }
@@ -6297,7 +6368,6 @@ private fun TvLiveExperienceScreen(
                     TvTopTab.LIBRARY -> showMediaLibrary = true
                     else -> {
                         activeTab = tab
-                        currentChannelIndex = 0
                     }
                 }
             }
@@ -7132,7 +7202,7 @@ private fun TvLiveExperienceScreen(
                         )
                         Row(
                             horizontalArrangement =
-                                Arrangement.spacedBy(10.dp),
+                                Arrangement.spacedBy(6.dp),
                             verticalAlignment =
                                 Alignment.CenterVertically
                         ) {
@@ -7173,40 +7243,14 @@ private fun TvLiveExperienceScreen(
                                 ) { playEpisodeAt(episodeIndex + 1) }
                             }
                         }
-                        Spacer(modifier = Modifier.width(120.dp))
-                    }
-                    // 右排功能钮独立一行右对齐，窄逻辑宽不溢出。
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment =
-                            Alignment.CenterVertically
-                    ) {
                         Row(
                             horizontalArrangement =
-                                Arrangement.spacedBy(10.dp),
+                                Arrangement.spacedBy(6.dp),
                             verticalAlignment =
                                 Alignment.CenterVertically
                         ) {
-                            if (item.episodes.size > 1) {
-                                TvPlayerButton(label = "选集") {
-                                    vodMenu = "episodes"
-                                    touchChrome()
-                                }
-                            }
-                            TvPlayerButton(label = "字幕") {
-                                vodMenu = "subtitle"
-                                touchChrome()
-                            }
-                            TvPlayerButton(label = "音轨") {
-                                vodMenu = "audio"
-                                touchChrome()
-                            }
-                            TvPlayerButton(
-                                label = "倍速 " +
-                                    trimSpeed(vodSpeed) + "×"
-                            ) {
-                                vodMenu = "speed"
+                            TvPlayerButton(label = "清晰度") {
+                                vodMenu = "quality"
                                 touchChrome()
                             }
                             val isFavFilm = filmFavorites
@@ -7216,20 +7260,6 @@ private fun TvLiveExperienceScreen(
                                     else "♡ 收藏"
                             ) {
                                 toggleFilmFavorite(item)
-                                touchChrome()
-                            }
-                            TvPlayerButton(
-                                label = listOf(
-                                    "画面·适应", "画面·铺满",
-                                    "画面·拉伸"
-                                )[vodResizeIndex]
-                            ) {
-                                vodResizeIndex =
-                                    (vodResizeIndex + 1) % 3
-                                touchChrome()
-                            }
-                            TvPlayerButton(label = "音量") {
-                                vodMenu = "volume"
                                 touchChrome()
                             }
                             TvPlayerButton(label = "设置") {
@@ -7450,6 +7480,30 @@ private fun TvLiveExperienceScreen(
                                 )
                             }
                             "settings" -> {
+                                if (item.episodes.size > 1) {
+                                    TvFocusChip(
+                                        label = "选集",
+                                        selected = false,
+                                        onClick = { vodMenu = "episodes" }
+                                    )
+                                }
+                                TvFocusChip(
+                                    label = listOf(
+                                        "画面·适应", "画面·铺满",
+                                        "画面·拉伸"
+                                    )[vodResizeIndex],
+                                    selected = false,
+                                    onClick = {
+                                        vodResizeIndex =
+                                            (vodResizeIndex + 1) % 3
+                                        touchChrome()
+                                    }
+                                )
+                                TvFocusChip(
+                                    label = "音量",
+                                    selected = false,
+                                    onClick = { vodMenu = "volume" }
+                                )
                                 TvFocusChip(
                                     label = if (vodVideoTrackOptions.size > 1) {
                                         "清晰度（${vodVideoTrackOptions.size} 档可选）"
@@ -7764,7 +7818,7 @@ private fun TvLiveExperienceScreen(
                     // 面板首项可聚焦判定：无首项时焦点落「关闭」，
                     // 遥控焦点不消失（点播面板空音轨的已知缺口在此补齐）。
                     val panelHasFirstItem = when (menu) {
-                        "subtitle", "speed" -> true
+                        "subtitle", "speed", "clarity" -> true
                         "audio" -> trackOpts.isNotEmpty()
                         "line" -> menuRoutes.isNotEmpty()
                         else -> false
@@ -7788,6 +7842,7 @@ private fun TvLiveExperienceScreen(
                                     "subtitle" -> "字幕"
                                     "audio" -> "音轨"
                                     "speed" -> "倍速"
+                                    "clarity" -> "清晰度"
                                     else -> "切换线路（共 ${menuRoutes.size} 条）" +
                                         if (routeSpeedTick < 0) "" else ""
                                 },
@@ -7797,6 +7852,84 @@ private fun TvLiveExperienceScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             when (menu) {
+                                "clarity" -> {
+                                    TvFocusChip(
+                                        label = (if (liveVideoTrackOptions
+                                                .none { it.selected }
+                                            ) "✓ " else "") +
+                                            "自动（按网络自适应）",
+                                        selected = liveVideoTrackOptions
+                                            .none { it.selected },
+                                        modifier = Modifier
+                                            .focusRequester(liveMenuFirstFocus),
+                                        onClick = {
+                                            applyTrackSelection(
+                                                playerAdapter,
+                                                C.TRACK_TYPE_VIDEO, null
+                                            )
+                                            liveMenu = null
+                                            touchChrome()
+                                        }
+                                    )
+                                    liveVideoTrackOptions.forEach { opt ->
+                                        TvFocusChip(
+                                            label = (if (opt.selected) "✓ "
+                                                else "") + opt.label,
+                                            selected = opt.selected,
+                                            onClick = {
+                                                applyTrackSelection(
+                                                    playerAdapter,
+                                                    C.TRACK_TYPE_VIDEO, opt
+                                                )
+                                                liveMenu = null
+                                                touchChrome()
+                                            }
+                                        )
+                                    }
+                                    // 真实线路画质档：同频道多线路带
+                                    // 画质标记时按档选线，无标记不编造。
+                                    val lineHeights = menuRoutes
+                                        .mapNotNull { r ->
+                                            inferHeight(
+                                                r.name, r.group, r.url
+                                            )?.let { it to r }
+                                        }
+                                        .distinctBy { it.first }
+                                        .sortedByDescending { it.first }
+                                    if (liveVideoTrackOptions.size <= 1 &&
+                                        lineHeights.size > 1
+                                    ) {
+                                        lineHeights.forEach { (h, route) ->
+                                            TvFocusChip(
+                                                label = "${h}P 线路",
+                                                selected =
+                                                    route.url == activeStreamUrl,
+                                                onClick = {
+                                                    manualRouteUrl = route.url
+                                                    directPlaybackUrl = null
+                                                    vodItem = null
+                                                    playStreamDirect(
+                                                        route.url, ch.name,
+                                                        ch.group, ch.tvgId,
+                                                        route.headers
+                                                    )
+                                                    liveMenu = null
+                                                    touchChrome()
+                                                }
+                                            )
+                                        }
+                                    }
+                                    if (liveVideoTrackOptions.size <= 1 &&
+                                        lineHeights.size <= 1
+                                    ) {
+                                        Text(
+                                            "当前源仅单版本，无额外清晰度可切",
+                                            color = TvTextSecondary,
+                                            style = MaterialTheme
+                                                .typography.bodyLarge
+                                        )
+                                    }
+                                }
                                 "subtitle", "audio" -> {
                                     if (menu == "subtitle") {
                                         TvFocusChip(
@@ -7964,7 +8097,7 @@ private fun TvLiveExperienceScreen(
                             ),
                         horizontalArrangement =
                             Arrangement.spacedBy(
-                                8.dp, Alignment.CenterHorizontally
+                                6.dp, Alignment.CenterHorizontally
                             ),
                         verticalAlignment =
                             Alignment.CenterVertically
@@ -7987,13 +8120,23 @@ private fun TvLiveExperienceScreen(
                             }
                             touchChrome()
                         }
-                        if (liveTrackOptions.any { it.type == C.TRACK_TYPE_TEXT }) {
+                        TvPlayerButton(label = "清晰度") {
+                            liveMenu = "clarity"
+                            touchChrome()
+                        }
+                        if (liveTrackOptions.count {
+                                it.type == C.TRACK_TYPE_TEXT
+                            } > 1
+                        ) {
                             TvPlayerButton(label = "字幕") {
                                 liveMenu = "subtitle"
                                 touchChrome()
                             }
                         }
-                        if (liveTrackOptions.any { it.type == C.TRACK_TYPE_AUDIO }) {
+                        if (liveTrackOptions.count {
+                                it.type == C.TRACK_TYPE_AUDIO
+                            } > 1
+                        ) {
                             TvPlayerButton(label = "音轨") {
                                 liveMenu = "audio"
                                 touchChrome()
@@ -8216,8 +8359,8 @@ private fun TvLiveExperienceScreen(
         Column(
             modifier = Modifier.fillMaxSize()
                 .padding(
-                    start = 36.dp, end = 36.dp,
-                    top = 14.dp, bottom = 88.dp
+                    start = 48.dp, end = 48.dp,
+                    top = 24.dp, bottom = 88.dp
                 ),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -8625,7 +8768,7 @@ private fun TvLiveExperienceScreen(
         Column(
             modifier = Modifier.fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 36.dp, vertical = 14.dp),
+                .padding(start = 48.dp, end = 48.dp, top = 24.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             TvMainTopBar(
@@ -8968,7 +9111,7 @@ private fun TvLiveExperienceScreen(
         // ---------- 直播浏览：全屏画面 + 底部悬浮频道卡 ----------
         Column(
             modifier = Modifier.fillMaxSize()
-                .padding(horizontal = 36.dp, vertical = 18.dp),
+                .padding(start = 48.dp, end = 48.dp, top = 24.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             TvMainTopBar(
@@ -9508,7 +9651,7 @@ private fun TvLiveExperienceScreen(
 
                 else -> {
                     Box(
-                        modifier = Modifier.fillMaxSize().hazeSource(hazeState)
+                        modifier = Modifier.fillMaxSize()
                             .background(
                                 if (isFullscreenPreview) Color.Black
                                 else Color.Transparent
@@ -9525,8 +9668,12 @@ private fun TvLiveExperienceScreen(
                                 }
                             },
                             update = { view ->
-                                view.player = playerAdapter.getOrCreatePlayer()
-                                view.resizeMode = when (vodResizeIndex) {
+                                val p = playerAdapter.getOrCreatePlayer()
+                                if (view.player !== p) view.player = p
+                                // 直播默认适应不裁剪；铺满/拉伸只属于点播。
+                                view.resizeMode = when (
+                                    if (vodItem == null) 0 else vodResizeIndex
+                                ) {
                                     1 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                     2 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
                                     else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -9651,7 +9798,7 @@ private suspend fun loadTvChannelLogo(url: String, headers: Map<String, String>)
 @Composable
 private fun TvPersistentTopBar(logoStyle: String, activeTab: TvTopTab, onTab: (TvTopTab) -> Unit) {
     // v18：边距与设置页页边距 32dp 对齐，纵向 18→12dp 收轻。
-    Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 12.dp)) {
+    Box(modifier = Modifier.fillMaxWidth().padding(start = 48.dp, end = 48.dp, top = 24.dp, bottom = 12.dp)) {
         TvMainTopBar(logoStyle = logoStyle, activeTab = activeTab, onTab = onTab)
     }
 }
@@ -9679,8 +9826,8 @@ private fun TvChannelPosterCard(
     // 滚动频道行实心半透明（不上折射玻璃，保滚动帧率）；单一青色焦点框。
     Box(
         modifier = modifier
-            .width(120.dp)
-            .height(76.dp)
+            .width(168.dp)
+            .height(60.dp)
             .graphicsLayer { val sc = if (active) 1.06f else 1f; scaleX = sc; scaleY = sc }
             .clip(RoundedCornerShape(14.dp))
             .background(
@@ -9705,72 +9852,61 @@ private fun TvChannelPosterCard(
                 logo = loadTvChannelLogo(channel.logoUrl, channel.headers)
             }
         }
-        Column(
-            modifier = Modifier.fillMaxSize().padding(10.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+        Row(
+            modifier = Modifier.fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val bmp = logo
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = channel.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.width(48.dp).height(34.dp)
-                    )
-                    Spacer(Modifier.width(10.dp))
-                } else {
-                    Box(
-                        modifier = Modifier.width(48.dp).height(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(TvAccentCyan.copy(alpha = 0.18f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            channel.name.trim().take(1).ifBlank { "台" },
-                            color = TvAccentCyan,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                }
-                Text(
-                    text = channel.name,
-                    color = TvTextPrimary,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+            val bmp = logo
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = channel.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.width(44.dp).height(30.dp)
                 )
-                if (selected) {
+            } else {
+                Box(
+                    modifier = Modifier.width(44.dp).height(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(TvAccentCyan.copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(
-                        "正在播",
+                        channel.name.trim().take(1).ifBlank { "台" },
                         color = TvAccentCyan,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
                 }
             }
-            Column {
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = channel.name,
+                    color = TvTextPrimary,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 val sub = when {
                     epgText.isNotBlank() -> epgText
                     routeCount > 1 -> "${channel.group} · $routeCount 条线路"
                     else -> channel.group
-                }
+                } + if (selected) " · 正在播" else ""
                 Text(
                     text = sub,
                     color = if (epgText.isNotBlank() || selected || active) {
                         TvAccentCyan
                     } else TvTextSecondary,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 if (epgProgress != null) {
                     Box(
-                        modifier = Modifier.fillMaxWidth().padding(top = 5.dp)
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
                             .height(3.dp).clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.18f))
                     ) {
@@ -10367,11 +10503,7 @@ private fun TvMainTopBar(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
-                .background(Color.White.copy(alpha = 0.08f))
-                .border(
-                    1.dp, Color.White.copy(alpha = 0.14f),
-                    RoundedCornerShape(999.dp)
-                )
+                .background(Color.White.copy(alpha = 0.12f))
                 .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
             TvTopTab.entries.forEach { tab ->
@@ -10503,7 +10635,7 @@ private fun TvPlayerButton(
             .hoverable(interaction)
             .onFocusChanged { focused = it.isFocused }
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 9.dp)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
         Text(
             label,
