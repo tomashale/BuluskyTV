@@ -1018,6 +1018,20 @@ object TvWebDavScanner {
                     for (entry in parsed.entries) {
                         when {
                             entry.isDir -> {
+                                // NAS 噪音目录剪枝：回收站/缩略图缓存
+                                // 不入队，省 PROPFIND 往返（BDMV 不剪，
+                                // 蓝光原盘结构可能含正片）。
+                                val dirName = entry.name.trim()
+                                    .trimEnd('/').lowercase()
+                                if (dirName in setOf(
+                                        "@eadir", "#recycle",
+                                        "\$recycle.bin",
+                                        "system volume information",
+                                        ".trashes", "@tmp"
+                                    )
+                                ) {
+                                    continue
+                                }
                                 val nextUrl = if (entry.fullUrl.endsWith("/")) {
                                     entry.fullUrl
                                 } else {

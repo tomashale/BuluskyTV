@@ -1156,31 +1156,10 @@ object TvLibraryCache {
             sp.getLong(KEY_LAST_COMPLETE, 0L)
     }
 
-    suspend fun loadSnapshot(
-        context: Context, mounts: List<TvMount>
-    ): TvLibraryCacheSnapshot = withContext(Dispatchers.IO) {
-        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-        if (sp.getString(KEY_FP, "") != fingerprint(mounts)) {
-            return@withContext TvLibraryCacheSnapshot()
-        }
-        // 几万部缓存走文件（SharedPreferences 大字符串会卡主线程/超限）；
-        // 旧版 prefs 缓存作回退读取，保存时迁移到文件。
-        val enc = runCatching {
-            cacheFile(context).takeIf { it.isFile }?.readText(Charsets.UTF_8)
-        }.getOrNull() ?: sp.getString(KEY, null)
-            ?: return@withContext TvLibraryCacheSnapshot()
-        val json = TvCrypto.decryptOrNull(enc)
-            ?: return@withContext TvLibraryCacheSnapshot()
-        val rawItems = runCatching {
-            val arr = JSONArray(json)
-            (0 until arr.length()).mapNotNull { i ->
-                arr.optJSONObject(i)?.let { tvMediaItemFromJson(it) }
-            }
-        }.getOrDefault(emptyList())
-        // 旧缓存清洗（v21，同手机口径）：推广条目剔除、纯数字/季
-        // 目录标题按播放地址路径段补真实剧名、选集自然排序。
-        // 只清洗展示列表，不回写覆盖缓存文件。
-        val items = rawItems.mapNotNull { item ->
+    /** 旧缓存清洗（v21）：推广剔除、数字标题补剧名、选集自然排序。 */
+    private fun cleanLibraryItems(
+        rawItems: List<TvMediaItem>
+    ): List<TvMediaItem> = rawItems.mapNotNull { item ->
             if (LibraryNameRules.isPromoJunkName(item.title)) {
                 null
             } else {
@@ -1213,7 +1192,67 @@ object TvLibraryCache {
                         )
                 )
             }
+    }
+
+    suspend fun loadSnapshot(
+        context: Context, mounts: List<TvMount>
+    ): TvLibraryCacheSnapshot = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        // prefs 指纹不符但 SQLite 指纹相符（流式写后进程被杀、
+        // 元数据未及更新）仍读库，已扫部分不丢。
+        if (sp.getString(KEY_FP, "") != fingerprint(mounts) &&
+            TvLibraryDb.get(context).getMeta("fingerprint") !=
+            fingerprint(mounts)
+        ) {
+            return@withContext TvLibraryCacheSnapshot()
         }
+        // SQLite 流式库优先：分页逐行解密，不构造整库大字符串。
+        val db = TvLibraryDb.get(context)
+        if (db.getMeta("fingerprint") == fingerprint(mounts) &&
+            db.count() > 0
+        ) {
+            val paged = ArrayList<TvMediaItem>()
+            // 偏移按原始行推进：解密失败行被 page 跳过时按返回
+            // 数推进会重复读/提前截断。
+            val rawTotal = db.count()
+            var offset = 0
+            while (offset < rawTotal) {
+                paged.addAll(db.page(offset, 1000))
+                offset += 1000
+            }
+            val savedAtDb = sp.getLong(KEY_SAVED_AT, 0L)
+            return@withContext TvLibraryCacheSnapshot(
+                items = cleanLibraryItems(paged),
+                complete = if (savedAtDb == 0L) paged.isNotEmpty()
+                    else sp.getBoolean(KEY_COMPLETE, false),
+                savedAtMs = savedAtDb,
+                lastCompleteAtMs = sp.getLong(KEY_LAST_COMPLETE, 0L)
+            )
+        }
+        // 旧版整库加密 JSON：解密一次迁移进 SQLite（分批写入），
+        // 旧文件保留作备份不删，迁移失败仍返回旧条目不丢库。
+        val enc = runCatching {
+            cacheFile(context).takeIf { it.isFile }?.readText(Charsets.UTF_8)
+        }.getOrNull() ?: sp.getString(KEY, null)
+            ?: return@withContext TvLibraryCacheSnapshot()
+        val json = TvCrypto.decryptOrNull(enc)
+            ?: return@withContext TvLibraryCacheSnapshot()
+        val rawItems = runCatching {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { tvMediaItemFromJson(it) }
+            }
+        }.getOrDefault(emptyList())
+        // 迁移：分批 upsert 进 SQLite；失败不影响本次返回旧条目。
+        runCatching {
+            rawItems.chunked(500).forEachIndexed { idx, chunk ->
+                db.upsertBatch(chunk, idx * 500)
+            }
+            if (rawItems.isNotEmpty()) {
+                db.putMeta("fingerprint", fingerprint(mounts))
+            }
+        }
+        val items = cleanLibraryItems(rawItems)
         val savedAt = sp.getLong(KEY_SAVED_AT, 0L)
         TvLibraryCacheSnapshot(
             items = items,
@@ -1231,6 +1270,165 @@ object TvLibraryCache {
     ): List<TvMediaItem> = loadSnapshot(context, mounts).items
 
     /**
+     * 墙面窗口一页：[items] 为本页清洗后条目，[nextOffset] 为下页
+     * 原始行偏移（只计启用挂载行），[total] 为启用挂载原始行总数
+     * （清洗/去重/受保护隐藏后可见数可少于它），[hasMore] 为真
+     * 表示 DB 里还有未读行，焦点近尾时再读下一页。
+     */
+    data class TvLibraryWindow(
+        val items: List<TvMediaItem> = emptyList(),
+        val nextOffset: Int = 0,
+        val total: Int = 0,
+        val hasMore: Boolean = false,
+        val complete: Boolean = false,
+        val savedAtMs: Long = 0L,
+        val lastCompleteAtMs: Long = 0L
+    )
+
+    /**
+     * 窗口读：只解密本页行，整库不进内存。清洗（推广剔除等）会
+     * 缩页，故循环补读原始行直到凑够 [limit] 或读尽；偏移按原始
+     * 行推进，解密失败行跳过不卡死、不重复读。
+     * 旧版整库 JSON 尚未迁移时先走 loadSnapshot 一次性迁移进
+     * SQLite 再窗口读；迁移失败则整表返回且 hasMore=false，
+     * 如实全量、不假装分页截断墙面。
+     */
+    suspend fun loadWindow(
+        context: Context, mounts: List<TvMount>,
+        offset: Int, limit: Int
+    ): TvLibraryWindow = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val db = TvLibraryDb.get(context)
+        val fp = fingerprint(mounts)
+        if (db.getMeta("fingerprint") != fp || db.count() == 0) {
+            // 无 DB 权威数据：旧 JSON 迁移（loadSnapshot 内分批落库）
+            // 或指纹不符返回空，与 loadSnapshot 同口径不残留旧墙。
+            val snap = loadSnapshot(context, mounts)
+            if (db.getMeta("fingerprint") != fp || db.count() == 0) {
+                val enabledIds = mounts.filter { it.enabled }
+                    .map { it.id }.toSet()
+                val all = snap.items.filter {
+                    it.id.removePrefix("mount:")
+                        .substringBefore(':') in enabledIds
+                }.sortedByDescending { it.updatedAt }
+                return@withContext TvLibraryWindow(
+                    items = all, nextOffset = all.size,
+                    total = all.size, hasMore = false,
+                    complete = snap.complete,
+                    savedAtMs = snap.savedAtMs,
+                    lastCompleteAtMs = snap.lastCompleteAtMs
+                )
+            }
+        }
+        val enabledIds = mounts.filter { it.enabled }.map { it.id }
+        val total = db.countByMounts(enabledIds)
+        val collected = ArrayList<TvMediaItem>()
+        var rawOffset = offset.coerceIn(0, total)
+        while (collected.size < limit && rawOffset < total) {
+            val rawChunk = minOf(limit, total - rawOffset)
+            val raw = db.page(rawOffset, rawChunk, enabledIds)
+            rawOffset += rawChunk
+            collected.addAll(cleanLibraryItems(raw))
+        }
+        val savedAt = sp.getLong(KEY_SAVED_AT, 0L)
+        TvLibraryWindow(
+            items = collected, nextOffset = rawOffset, total = total,
+            hasMore = rawOffset < total,
+            complete = if (savedAt == 0L) total > 0
+                else sp.getBoolean(KEY_COMPLETE, false),
+            savedAtMs = savedAt,
+            lastCompleteAtMs = sp.getLong(KEY_LAST_COMPLETE, 0L)
+        )
+    }
+
+    /**
+     * 单挂载撤墙落盘：只删该挂载行并把指纹推进到 [nextMounts]，
+     * 不整表 save（窗口模式内存只有一页，整表 save 在 complete
+     * 时会误删未加载行）。旧 JSON 未迁移时先按 [mountsBefore]
+     * 迁移进 DB 再删；迁移失败则全量过滤保存兜底，不丢其他挂载。
+     */
+    suspend fun removeMount(
+        context: Context, mountsBefore: List<TvMount>,
+        nextMounts: List<TvMount>, mountId: String,
+        complete: Boolean
+    ): Unit = withContext(Dispatchers.IO) {
+        val db = TvLibraryDb.get(context)
+        if (db.count() == 0) {
+            val snap = loadSnapshot(context, mountsBefore)
+            if (db.count() == 0 && snap.items.isNotEmpty()) {
+                save(
+                    context, nextMounts,
+                    snap.items.filter {
+                        it.id.removePrefix("mount:")
+                            .substringBefore(':') != mountId
+                    },
+                    complete = complete
+                )
+                return@withContext
+            }
+        }
+        runCatching { db.deleteByMount(mountId) }
+        db.putMeta("fingerprint", fingerprint(nextMounts))
+        // 旧整库 JSON 必须失效：否则删空 DB（或 DB 本空而旧
+        // JSON 指纹不符本不可读）后指纹推进到 nextMounts，
+        // 下次 loadSnapshot 会把旧 JSON 迁移回来，已删/旧凭据
+        // 挂载复活。迁移失败全量兜底分支已在上方 return。
+        runCatching { cacheFile(context).delete() }
+        val now = System.currentTimeMillis()
+        val edit = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit().remove(KEY)
+            .putString(KEY_FP, fingerprint(nextMounts))
+            .putBoolean(KEY_COMPLETE, complete)
+            .putLong(KEY_SAVED_AT, now)
+        if (complete) edit.putLong(KEY_LAST_COMPLETE, now)
+        edit.apply()
+    }
+
+    /**
+     * 详情相关推荐走 DB 分页扫描：逐页解密、凑够 [limit] 即停，
+     * 不为详情把整库拉进内存；受保护条目未解锁不进推荐。
+     * DB 无权威数据（旧 JSON 未迁移）时回退快照过滤。
+     */
+    suspend fun related(
+        context: Context, mounts: List<TvMount>, item: TvMediaItem,
+        securityUnlocked: Boolean, limit: Int = 10
+    ): List<TvMediaItem> = withContext(Dispatchers.IO) {
+        if (item.category.isBlank() && item.genre.isBlank()) {
+            return@withContext emptyList()
+        }
+        fun matches(candidate: TvMediaItem): Boolean =
+            candidate.id != item.id &&
+                (securityUnlocked ||
+                    !tvIsProtectedItem(context, candidate)) &&
+                ((item.category.isNotBlank() &&
+                    candidate.category == item.category) ||
+                    (item.genre.isNotBlank() &&
+                        candidate.genre == item.genre))
+        val db = TvLibraryDb.get(context)
+        if (db.getMeta("fingerprint") != fingerprint(mounts) ||
+            db.count() == 0
+        ) {
+            return@withContext loadSnapshot(context, mounts).items
+                .filter { matches(it) }.take(limit)
+        }
+        val enabledIds = mounts.filter { it.enabled }.map { it.id }
+        val total = db.countByMounts(enabledIds)
+        val out = ArrayList<TvMediaItem>(limit)
+        var rawOffset = 0
+        while (out.size < limit && rawOffset < total) {
+            val rawChunk = minOf(500, total - rawOffset)
+            val raw = db.page(rawOffset, rawChunk, enabledIds)
+            rawOffset += rawChunk
+            cleanLibraryItems(raw).forEach { candidate ->
+                if (out.size < limit && matches(candidate)) {
+                    out.add(candidate)
+                }
+            }
+        }
+        out
+    }
+
+    /**
      * 保存缓存。[complete]=true 仅当全量扫描完整成功（或单挂载成功且
      * 此前已完整）；partial 保存不刷新 lastCompleteAt。完整扫描真空库
      * 清缓存；partial 空结果不覆盖旧缓存。
@@ -1242,10 +1440,14 @@ object TvLibraryCache {
         complete: Boolean = true
     ): Unit = withContext(Dispatchers.IO) {
         val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val db = TvLibraryDb.get(context)
         if (items.isEmpty()) {
             if (complete) {
+                // 完整扫描真空库才清库；partial 空结果绝不覆盖旧库。
+                runCatching { db.clearAll() }
                 runCatching { cacheFile(context).delete() }
                 val now = System.currentTimeMillis()
+                db.putMeta("fingerprint", fingerprint(mounts))
                 sp.edit().remove(KEY)
                     .putString(KEY_FP, fingerprint(mounts))
                     .putBoolean(KEY_COMPLETE, true)
@@ -1255,19 +1457,15 @@ object TvLibraryCache {
             }
             return@withContext
         }
-        val arr = JSONArray()
-        // 几万部全量缓存，不截断（旧 take(3000) 重启只剩 3000 部）。
-        items.forEach { arr.put(tvMediaItemToJson(it)) }
-        val enc = TvCrypto.encrypt(arr.toString())
-        if (enc.isEmpty()) return@withContext // 加密失败不写明文、不覆盖旧缓存
-        // 临时文件+重命名原子落盘；指纹与元数据存 prefs。
+        // 分批 upsert（500/批事务）：不再整库 JSONArray+加密+Base64
+        // 数份全量拷贝。完整扫描后删已消失条目；partial 只增不删，
+        // 失败/中断绝不让库变空。
         runCatching {
-            val target = cacheFile(context)
-            val tmp = java.io.File(context.filesDir, target.name + ".tmp")
-            tmp.writeText(enc, Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                target.writeText(enc, Charsets.UTF_8); tmp.delete()
+            items.chunked(500).forEachIndexed { idx, chunk ->
+                db.upsertBatch(chunk, idx * 500)
             }
+            if (complete) db.deleteStale(items.map { it.id })
+            db.putMeta("fingerprint", fingerprint(mounts))
             val now = System.currentTimeMillis()
             val edit = sp.edit().remove(KEY)
                 .putString(KEY_FP, fingerprint(mounts))
@@ -1276,6 +1474,42 @@ object TvLibraryCache {
             if (complete) edit.putLong(KEY_LAST_COMPLETE, now)
             edit.apply()
         }
+    }
+
+    /**
+     * 扫描批次流式落库：批次到达即写 SQLite，进程被杀已写部分
+     * 不丢，下次打开显示已扫部分并增量续扫。指纹不符（挂载已
+     * 变更）不写，避免旧扫描污染新库。只增不删。
+     */
+    suspend fun upsertStreamingBatch(
+        context: Context,
+        mounts: List<TvMount>,
+        batch: List<TvMediaItem>,
+        sortBase: Int
+    ): Unit = withContext(Dispatchers.IO) {
+        if (batch.isEmpty()) return@withContext
+        val db = TvLibraryDb.get(context)
+        val fp = fingerprint(mounts)
+        val existing = db.getMeta("fingerprint")
+        if (existing != null && existing != fp) return@withContext
+        runCatching {
+            batch.chunked(500).forEachIndexed { idx, chunk ->
+                db.upsertBatch(chunk, sortBase + idx * 500)
+            }
+            db.putMeta("fingerprint", fp)
+        }
+    }
+
+    /** 扫描中途只更新元数据（批次已流式落库，不再整库序列化）。 */
+    suspend fun markPartial(
+        context: Context, mounts: List<TvMount>
+    ): Unit = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        sp.edit()
+            .putString(KEY_FP, fingerprint(mounts))
+            .putBoolean(KEY_COMPLETE, false)
+            .putLong(KEY_SAVED_AT, System.currentTimeMillis())
+            .apply()
     }
 }
 

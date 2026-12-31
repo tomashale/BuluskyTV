@@ -30,6 +30,7 @@ import com.bulusky.tv.core.Channel
 import com.bulusky.tv.core.DiagnosticsEngine
 import com.bulusky.tv.core.DolbyVisionMode
 import com.bulusky.tv.core.HdrType
+import com.bulusky.tv.core.LocalCrashReporter
 import com.bulusky.tv.core.Platform
 import com.bulusky.tv.core.PlaybackErrorInfo
 import com.bulusky.tv.core.PlaybackErrorKind
@@ -343,6 +344,38 @@ class Media3PlayerAdapter(
     @Volatile
     var onPlaybackErrorInfo: ((PlaybackErrorInfo) -> Unit)? = null
 
+    /**
+     * 播放相关异常脱敏落盘（与 TV/影视库同口径）：只记异常类与
+     * 堆栈帧，Error 只记类型名，防流地址/请求头/凭据入日志；
+     * 落盘失败绝不二次崩溃。未捕获 Error 仍上抛，由应用已装的
+     * LocalCrashReporter 全局处理器落盘后交回系统。
+     */
+    private fun logPlaybackFailure(where: String, err: Throwable) {
+        val logged = if (err is Exception) err
+            else RuntimeException(err.javaClass.simpleName)
+        runCatching {
+            LocalCrashReporter.append(context.filesDir, where, logged)
+        }
+    }
+
+    /** 起播同步失败：落盘 + 通用提示（不含地址），应用不自动退出。 */
+    private fun reportPlaybackStartFailure(
+        err: Exception,
+        message: String = "播放启动失败，请稍后重试",
+        // 重建类失败不是线路故障：只走结构化分类回调提示，
+        // 不走字符串错误回调（手机端该回调会记死线路/自动换线）。
+        notifyErrorCallback: Boolean = true
+    ) {
+        logPlaybackFailure("Playback start", err)
+        val info = PlaybackErrorInfo(
+            PlaybackErrorKind.UNKNOWN, null, message
+        )
+        runCatching { onPlaybackErrorInfo?.invoke(info) }
+        if (notifyErrorCallback) {
+            runCatching { onPlaybackError(info.message) }
+        }
+    }
+
     // 403/428 换 UA 只重试一次（按 URL 记录，成功起播后清除）。
     private var uaRetryDoneForUrl: String? = null
     private var softRetryDoneForUrl: String? = null
@@ -395,6 +428,9 @@ class Media3PlayerAdapter(
         getOrCreatePlayer()
     }
     private var autoSkipIntroOutroEnabled: Boolean = false
+    private var introAutoSkipConsumed: Boolean = false
+    private var outroAutoSkipConsumed: Boolean = false
+    private var internalAutoSkipSeekInFlight: Boolean = false
     // 码率统计真实数据：BandwidthMeter 实时带宽 + AnalyticsListener 丢帧计数
     private val bandwidthMeter: DefaultBandwidthMeter =
         DefaultBandwidthMeter.getSingletonInstance(context)
@@ -409,11 +445,58 @@ class Media3PlayerAdapter(
         ) {
             droppedFramesTotal += droppedFrames.toLong()
         }
+
+        override fun onMediaItemTransition(
+            eventTime: AnalyticsListener.EventTime,
+            mediaItem: androidx.media3.common.MediaItem?,
+            reason: Int
+        ) {
+            // 切集/切台丢帧清零，统计口径只算当前条目。
+            droppedFramesTotal = 0L
+        }
     }
     private var hdrPassthroughEnabled: Boolean = true
     private var onAutoSkipNextCallback: (() -> Unit)? = null
     private var preferredMaxResolution: String = "自动"
     private var subtitleEnabledPref: Boolean = true
+    // 会话级字幕覆写：用户在播放中手动关/开字幕后，偏好重下发
+    // 不得把手动选择重置；新播放会话由 resetTransientPlaybackSession 清除。
+    private var sessionSubtitleDisabledOverride: Boolean? = null
+    fun setSessionSubtitleDisabled(disabled: Boolean) {
+        sessionSubtitleDisabledOverride = disabled
+        // 播放器重建/释放瞬间下发轨道参数可能抛 IllegalState：
+        // 落盘留痕不崩，覆写状态已保存、重建时由偏好下发恢复。
+        runCatching {
+            exoPlayer?.let { player ->
+                val b = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disabled)
+                if (disabled) b.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                player.trackSelectionParameters = b.build()
+            }
+        }.onFailure { err ->
+            if (err is Error) throw err
+            logPlaybackFailure("Playback subtitle toggle", err)
+        }
+    }
+    fun clearSessionSubtitleOverride() {
+        sessionSubtitleDisabledOverride = null
+    }
+    fun resetPlaybackStats() { droppedFramesTotal = 0L }
+    fun resetTransientPlaybackSession(stopPlayer: Boolean) {
+        exoPlayer?.let { player ->
+            player.repeatMode = Player.REPEAT_MODE_OFF
+            if (stopPlayer) {
+                player.playWhenReady = false
+                player.stop()
+                player.clearMediaItems()
+            }
+        }
+        introAutoSkipConsumed = false
+        outroAutoSkipConsumed = false
+        internalAutoSkipSeekInFlight = false
+        clearSessionSubtitleOverride()
+        resetPlaybackStats()
+    }
     private var preferredAudioLanguagePref: String = ""
     private var preferredTextLanguagePref: String = ""
 
@@ -450,6 +533,19 @@ class Media3PlayerAdapter(
      * 直接往播放器塞的媒体（如影视库预览）不冒充当前频道重播。
      */
     fun setBufferMode(mode: String) {
+        // 重建播放器失败此前未捕获（设置页回调直达）会自动退出；
+        // 落盘 + 提示，Error 上抛全局崩溃处理器。
+        try {
+            setBufferModeImpl(mode)
+        } catch (e: Exception) {
+            reportPlaybackStartFailure(
+                e, "播放器重建失败，请重新选择频道",
+                notifyErrorCallback = false
+            )
+        }
+    }
+
+    private fun setBufferModeImpl(mode: String) {
         if (mode !in listOf("低延迟", "均衡", "流畅")) return
         if (mode == bufferMode) { preferredBufferMode = mode; return }
         bufferMode = mode
@@ -545,6 +641,23 @@ class Media3PlayerAdapter(
                     true
                 )
                 player.addListener(object : Player.Listener {
+                    override fun onPositionDiscontinuity(
+                        oldPosition: Player.PositionInfo,
+                        newPosition: Player.PositionInfo,
+                        reason: Int
+                    ) {
+                        if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                            if (internalAutoSkipSeekInFlight) {
+                                internalAutoSkipSeekInFlight = false
+                            } else {
+                                // 手动拖动后本集不再自动拽走。
+                                introAutoSkipConsumed = true
+                                if (newPosition.positionMs < oldPosition.positionMs) {
+                                    outroAutoSkipConsumed = true
+                                }
+                            }
+                        }
+                    }
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         // 成功起播后清掉该 URL 的软解重试标记，后续再失败可再次重试。
                         if (playbackState == Player.STATE_READY) {
@@ -609,7 +722,21 @@ class Media3PlayerAdapter(
                                 if (playGeneration == generationAtError &&
                                     currentChannel?.streamUrl == ch.streamUrl
                                 ) {
-                                    rebuildPlayer(softPreferred = true)
+                                    // 重建失败落盘+提示，不在主线程
+                                    // Handler 回调里未捕获自动退出。
+                                    runCatching {
+                                        rebuildPlayer(softPreferred = true)
+                                    }.onFailure { err ->
+                                        if (err is Error) throw err
+                                        if (err is Exception) {
+                                            reportPlaybackStartFailure(
+                                                err,
+                                                "播放器重建失败，请重新选择频道",
+                                                notifyErrorCallback = false
+                                            )
+                                        }
+                                        return@post
+                                    }
                                     playChannelInternal(
                                         ch, lastUaOverride,
                                         lastVerifyCert, lastDigestUsername,
@@ -765,6 +892,16 @@ class Media3PlayerAdapter(
 
     /** 把已保存的播放约束应用到（可能刚重建的）播放器实例。 */
     private fun applyStoredPreferencesTo(player: ExoPlayer) {
+        // 已释放实例下发参数抛 IllegalState 时落盘不崩；
+        // 约束已存字段，下次重建重新下发。
+        runCatching { applyStoredPreferencesToImpl(player) }
+            .onFailure { err ->
+                if (err is Error) throw err
+                logPlaybackFailure("Playback preferences", err)
+            }
+    }
+
+    private fun applyStoredPreferencesToImpl(player: ExoPlayer) {
         player.setPlaybackSpeed(preferredPlaybackSpeed)
         val builder = player.trackSelectionParameters.buildUpon()
         // 画质档位只约束真实轨道上限（选最接近的真实线路/版本），绝不假升分辨率。
@@ -777,7 +914,7 @@ class Media3PlayerAdapter(
             else -> builder.clearVideoSizeConstraints()
         }
         // 声音与字幕偏好真下发：默认字幕开关 + 偏好语言（空=不强制）。
-        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitleEnabledPref)
+        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, sessionSubtitleDisabledOverride ?: !subtitleEnabledPref)
         builder.setPreferredAudioLanguage(
             preferredAudioLanguagePref.ifBlank { null }
         )
@@ -940,6 +1077,27 @@ class Media3PlayerAdapter(
         digestPassword: String = "",
         subtitleUrl: String = ""
     ) {
+        // 起播全路径（公开入口/换 UA 重试/软解重试/缓冲重建恢复）
+        // 同步异常统一在此捕获：脱敏落盘 + 提示，不自动退出；
+        // Error（如 OOM）上抛全局崩溃处理器落盘。
+        try {
+            playChannelInternalImpl(
+                rawChannel, uaOverride, verifyCert,
+                digestUsername, digestPassword, subtitleUrl
+            )
+        } catch (e: Exception) {
+            reportPlaybackStartFailure(e)
+        }
+    }
+
+    private fun playChannelInternalImpl(
+        rawChannel: Channel,
+        uaOverride: String?,
+        verifyCert: Boolean = true,
+        digestUsername: String = "",
+        digestPassword: String = "",
+        subtitleUrl: String = ""
+    ) {
         // URL 注入拒绝（第十四节第 6 项）：file:// 等非播放 scheme、控制字符
         // 一律不交给播放引擎；content:// 本地 SAF 挂载放行。
         val safety = PlaybackUrlSafety.validateStreamUrl(
@@ -981,6 +1139,10 @@ class Media3PlayerAdapter(
         // 传空时沿用上次字幕，新播放显式传空才清除由调用方决定——
         // playChannel 公开入口恒传参，故此处直接赋值。
         lastSubtitleUrl = subtitleUrl
+        introAutoSkipConsumed = false
+        outroAutoSkipConsumed = false
+        internalAutoSkipSeekInFlight = false
+        resetPlaybackStats()
         lastVideoUnsupportedKey = null
         val wantSoft = when (decodeMode()) {
             "software" -> true
@@ -1230,26 +1392,48 @@ class Media3PlayerAdapter(
     fun evaluateAutoSkipIntroOutro(introSkipSec: Long = 90L, outroLeadSec: Long = 90L) {
         if (!autoSkipIntroOutroEnabled) return
         val player = exoPlayer ?: return
+        if (player.playbackState == Player.STATE_IDLE) return
         if (player.isCurrentMediaItemLive) return
         val durationMs = player.duration
         val posMs = player.currentPosition
-        if (durationMs <= 180_000L || posMs < 0L) return
-
-        val introMs = introSkipSec * 1000L
-        if (posMs < introMs && durationMs > introMs + 30_000L) {
-            player.seekTo(introMs)
-            return
+        if (durationMs < 600_000L || posMs < 0L) return
+        // 无章节标记兜底：仅从头起播（pos<=5s）触发一次；
+        // 续播/回拖进片头区不再被拽走（手动 seek 亦锁定，见监听）。
+        if (!introAutoSkipConsumed && introSkipSec > 0L) {
+            val introMs = introSkipSec * 1000L
+            if (posMs in 0L..5_000L && durationMs > introMs + 120_000L) {
+                introAutoSkipConsumed = true
+                internalAutoSkipSeekInFlight = true
+                runCatching { player.seekTo(introMs) }
+                    .onFailure { err ->
+                        internalAutoSkipSeekInFlight = false
+                        if (err is Error) throw err
+                        logPlaybackFailure("Playback auto-skip", err)
+                    }
+                return
+            } else if (posMs > 5_000L) {
+                introAutoSkipConsumed = true
+            }
         }
-
-        val remainingMs = durationMs - posMs
-        if (remainingMs in 1L..(outroLeadSec * 1000L)) {
-            onAutoSkipNextCallback?.invoke()
+        if (!outroAutoSkipConsumed && outroLeadSec > 0L) {
+            val remainingMs = durationMs - posMs
+            if (remainingMs in 1L..(outroLeadSec * 1000L)) {
+                outroAutoSkipConsumed = true
+                runCatching { onAutoSkipNextCallback?.invoke() }
+                    .onFailure { err ->
+                        if (err is Error) throw err
+                        logPlaybackFailure("Playback auto-skip", err)
+                    }
+            }
         }
     }
 
     fun release() {
-        exoPlayer?.stop()
-        exoPlayer?.release()
+        // 销毁路径异常不二次崩溃，落盘留痕后继续释放引用。
+        runCatching { exoPlayer?.stop() }
+            .onFailure { logPlaybackFailure("Playback release", it) }
+        runCatching { exoPlayer?.release() }
+            .onFailure { logPlaybackFailure("Playback release", it) }
         exoPlayer = null
         resetFrameRateMatch()
     }

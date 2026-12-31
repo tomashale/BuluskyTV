@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 系统启动窗背景（v18）：星空版同深色底 + 居中星空图标。
+<!-- 系统启动窗背景（v18）：同深色底 + 居中经典版无光晕图标
+     （星空版图标素材自带辉光，系统启动窗固定用经典版，与应用内默认一致）。
      Android 12 以下 / 厂商定制启动窗只认 windowBackground 时，
      首帧也是深色+图标，不出现无 Logo 蓝屏。 -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
@@ -8,5 +9,5 @@
         android:width="220dp"
         android:height="220dp"
         android:gravity="center"
-        android:drawable="@drawable/bulusky_icon_galaxy" />
+        android:drawable="@drawable/bulusky_icon_3d" />
 </layer-list>

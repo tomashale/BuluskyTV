@@ -217,8 +217,8 @@ data class PandaSettingsState(
     val tmdbHasUserKey: Boolean = false,
     val tmdbBuiltInKey: Boolean = false,
     val scrapeStatusText: String = "",
-    // Logo 风格："星空版"（默认）/ "经典版"（旧版备份素材）。
-    val logoStyle: String = "星空版"
+    // Logo 风格："经典版"（默认，无光晕素材）/ "星空版"（素材自带辉光，可选）。
+    val logoStyle: String = "经典版"
 )
 
 enum class PandaSubPage {
