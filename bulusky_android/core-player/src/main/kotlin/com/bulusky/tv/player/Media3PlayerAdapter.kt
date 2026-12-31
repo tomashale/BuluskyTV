@@ -316,7 +316,10 @@ class Media3PlayerAdapter(
         .followRedirects(true)
         .followSslRedirects(true)
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        // NAS/WebDAV 高码率分片间隔可超 20s，旧读超时会掐断流
+        // 造成反复重连卡顿；放宽到 60s，连接池复用保活。
+        .readTimeout(60, TimeUnit.SECONDS)
+        .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
         .build()
 
     private var exoPlayer: ExoPlayer? = null
@@ -491,6 +494,10 @@ class Media3PlayerAdapter(
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(durations[0], durations[1], durations[2], durations[3])
+                    // 高码率片源按字节上限会先于时长触顶导致反复
+                    // 重缓冲；以时长阈值为准，字节上限放宽到 256MB。
+                    .setTargetBufferBytes(256 * 1024 * 1024)
+                    .setPrioritizeTimeOverSizeThresholds(true)
                     .build()
             )
             .build()

@@ -326,7 +326,7 @@ fun PandaPillButton(
     // v18 追加（带默认值）：分类行/返回等紧凑胶囊尺寸，默认保持原尺寸。
     fontSizeSp: Int = 14,
     horizontalPaddingDp: Int = 16,
-    verticalPaddingDp: Int = 7
+    verticalPaddingDp: Int = 10
 ) {
     var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
@@ -624,7 +624,12 @@ private fun SetConfirmDialog(
     onConfirm: () -> Unit
 ) {
     val cancelFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(60L); runCatching { cancelFocus.requestFocus() } }
+    LaunchedEffect(Unit) {
+        repeat(6) {
+            delay(80L)
+            if (runCatching { cancelFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
     Dialog(onDismissRequest = onCancel) {
         Surface(
             shape = RoundedCornerShape(20.dp),

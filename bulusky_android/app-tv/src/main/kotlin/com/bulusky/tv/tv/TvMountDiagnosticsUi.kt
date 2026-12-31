@@ -83,12 +83,26 @@ import javax.net.ssl.X509TrustManager
 internal object TvMountScanGate {
     private var running = false
     private var generation = 0
+    private var pending = false
+
+    /** 锁忙时登记待扫请求：只登记一次，调用方轮询等锁后重发，
+     * 请求不丢失（旧逻辑直接丢弃，影视库永远停在空墙）。 */
+    @Synchronized
+    fun markPending(): Boolean {
+        if (pending) return false
+        pending = true
+        return true
+    }
+
+    @Synchronized
+    fun clearPending() { pending = false }
 
     /** 抢锁成功返回代次令牌；已有扫描在跑返回 null。 */
     @Synchronized
     fun tryAcquire(): Int? {
         if (running) return null
         running = true
+        pending = false
         return ++generation
     }
 

@@ -802,7 +802,7 @@ object TvWebDavScanner {
         maxDepth: Int = 10,
         // 几万部规模：视频数量不设硬上限；maxDirs 仅作防死循环安全上限。
         maxVideos: Int = Int.MAX_VALUE,
-        concurrency: Int = 6,
+        concurrency: Int = 4,
         maxDirs: Int = 100_000,
         cache: TvWebDavScanCache? = null,
         context: Context? = null,
@@ -1500,6 +1500,7 @@ object TvWebDavScanner {
         var redirects = 0
         var digestAttempts = 0
         var rateLimitRetried = false
+        var transientRetries = 0
         val visitedUrls = mutableSetOf<String>()
         while (true) {
             if (session.cancelled) throw CancellationException("cancelled")
@@ -1558,6 +1559,21 @@ object TvWebDavScanner {
                 } else {
                     1000L
                 }
+                while (remainingMs > 0) {
+                    if (session.cancelled) throw CancellationException("cancelled")
+                    val slice = minOf(remainingMs, 100L)
+                    Thread.sleep(slice)
+                    remainingMs -= slice
+                }
+                continue
+            }
+            // 408/5xx 瞬时错误重试最多 2 次指数退避（取消可中断）；
+            // 4xx 其余不重试，避免放大鉴权/路径错误。
+            if ((response.code == 408 || response.code in 500..599) &&
+                transientRetries < 2
+            ) {
+                transientRetries++
+                var remainingMs = 500L shl (transientRetries - 1)
                 while (remainingMs > 0) {
                     if (session.cancelled) throw CancellationException("cancelled")
                     val slice = minOf(remainingMs, 100L)

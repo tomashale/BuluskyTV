@@ -519,7 +519,22 @@ fun TvMediaLibraryScreen(
         // 全局单扫描锁：与主屏扫描互斥，防并发快照互相覆盖。
         val gateToken = TvMountScanGate.tryAcquire()
         if (gateToken == null) {
+            // 锁被主屏扫描占用：登记待扫并轮询重发，请求不丢失；
+            // 旧逻辑直接返回，缓存为空时影视库永久停在空墙。
             statusText = "正在扫描挂载，请稍候"
+            if (TvMountScanGate.markPending()) {
+                scope.launch {
+                    var waitedMs = 0L
+                    while (TvMountScanGate.isRunning() && waitedMs < 600_000L) {
+                        delay(1_000L)
+                        waitedMs += 1_000L
+                    }
+                    TvMountScanGate.clearPending()
+                    if (!TvMountScanGate.isRunning()) {
+                        triggerScan(targets, onlyMountId, fullRefresh)
+                    }
+                }
+            }
             return
         }
         scanJob = scope.launch {
@@ -671,9 +686,8 @@ fun TvMediaLibraryScreen(
                                         publish()
                                         statusText =
                                             "${mount.displayName()}：正在扫描，" +
-                                            "已发现 ${progress.foundVideos} 部" +
-                                            "（已扫 ${progress.scannedDirs} 个目录，" +
-                                            "已显示 ${items.size} 部）"
+                                            "本轮已扫 ${progress.scannedDirs} 个目录，" +
+                                            "墙上共 ${items.size} 部"
                                     }
                                 }
                             }
@@ -1116,10 +1130,14 @@ fun TvMediaLibraryScreen(
         // 缓存为空/上次未完成/距上次完整扫描超 12 小时才后台增量，
         // 完整且新鲜只显示缓存（手动「刷新扫描」才全量）。
         // 缓存墙只保留启用且仍存在的挂载条目（停用/删除即撤墙）。
-        initialCacheLoaded = true
         val enabledMountIds = mounts.filter { it.enabled }
             .map { it.id }.toSet()
-        val snapshot = TvLibraryCache.loadSnapshot(context, mounts)
+        // 缓存解码/解密移出主线程：大库在主线程同步读盘会让页面
+        // 长时间停在“正在加载影视库...”且遥控无响应。
+        val snapshot = withContext(Dispatchers.IO) {
+            TvLibraryCache.loadSnapshot(context, mounts)
+        }
+        initialCacheLoaded = true
         val cached = snapshot.items
             .filter { mountIdOf(it) in enabledMountIds }
         cacheComplete = snapshot.complete
@@ -1525,6 +1543,22 @@ fun TvMediaLibraryScreen(
                 initial = mount,
                 onDismiss = { editingMount = null },
                 onSaved = { saved ->
+                    // 重复挂载拦截（与扫码添加同口径）：同类型+同地址+
+                    // 同账号只保留一份，防两份同源互相覆盖扫描结果。
+                    val duplicateMount = mounts.firstOrNull {
+                        it.id != saved.id && it.type == saved.type &&
+                            it.serverUrl.trimEnd('/') ==
+                                saved.serverUrl.trimEnd('/') &&
+                            it.path.trimEnd('/') == saved.path.trimEnd('/') &&
+                            it.username == saved.username
+                    }
+                    if (duplicateMount != null) {
+                        statusText = "该挂载已存在（" +
+                            duplicateMount.displayName() + "），未重复添加"
+                        editingMount = null
+                        showMountManager = true
+                        return@let
+                    }
                     val previous = mounts.firstOrNull { it.id == saved.id }
                     if (previous != null &&
                         (previous.username != saved.username ||
@@ -2026,7 +2060,7 @@ internal fun TvActionCapsule(
             .onFocusChanged { focused = it.isFocused }
             .hoverable(interaction)
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         Text(
             label,
@@ -2746,7 +2780,13 @@ private fun TvMountManagerOverlay(
         }
         deleteTarget?.let { target ->
             val cancelFocus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { runCatching { cancelFocus.requestFocus() } }
+            LaunchedEffect(Unit) {
+                // 焦点请求重试：覆盖层首帧未就绪时单次请求会丢，表现为无光标
+                repeat(6) {
+                    if (runCatching { cancelFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+                    delay(80L)
+                }
+            }
             Box(
                 modifier = Modifier.fillMaxSize()
                     .background(Color(0xCC000000))

@@ -198,7 +198,7 @@ internal fun Modifier.tvGlassSurface(
                 tints = listOf(
                     HazeTint(Color.White.copy(alpha = 0.02f + s / 100f * 0.05f))
                 ),
-                blurRadius = (6 + s * 0.32f).dp,
+                blurRadius = (4 + s * 0.14f).dp, // 上限18dp: 大半径全屏模糊是遥控迟钝主因
                 noiseFactor = 0f
             )
         }
@@ -515,7 +515,8 @@ class TvMainActivity : ComponentActivity() {
                             mutableStateOf(false)
                         }
                         LaunchedEffect(Unit) {
-                            delay(60L)
+                            // 主屏重组合延后到启动动画过半，避免抢帧卡图标
+                            delay(900L)
                             contentStarted = true
                         }
                         // 启动页硬超时兜底：动画协程异常/被取消时也不许
@@ -2388,7 +2389,21 @@ private fun TvLiveExperienceScreen(
         // 全局单扫描锁：与影视库扫描互斥，防并发快照互相覆盖。
         val gateToken = TvMountScanGate.tryAcquire()
         if (gateToken == null) {
+            // 锁忙登记待扫轮询重发，请求不丢失（同影视库口径）。
             if (notify) statusNotice = "正在扫描挂载，请稍候"
+            if (TvMountScanGate.markPending()) {
+                mainScope.launch {
+                    var waitedMs = 0L
+                    while (TvMountScanGate.isRunning() && waitedMs < 600_000L) {
+                        delay(1_000L)
+                        waitedMs += 1_000L
+                    }
+                    TvMountScanGate.clearPending()
+                    if (!TvMountScanGate.isRunning()) {
+                        scanMountsMain(onlyMountId, notify)
+                    }
+                }
+            }
             return
         }
         val mounts = TvMountStore.load(context)
@@ -2770,25 +2785,28 @@ private fun TvLiveExperienceScreen(
     }
 
     fun ensureLibraryScan() {
-        if (libraryScanning || libraryItemsCache.isNotEmpty()) return
+        // 缓存非空也要查新鲜度：旧逻辑直接返回，过期库永不增量。
+        if (libraryScanning) return
         val mounts = TvMountStore.load(context)
         if (mounts.none { it.enabled }) return
         // 先载入上次缓存墙（完整/partial 都显示），策略与影视库一致：
         // 缓存为空/未完成/距完整扫描超 12 小时才后台增量，
         // 完整且新鲜不打服务器、不从头重扫。
         mainScope.launch {
-            if (libraryItemsCache.isEmpty()) {
-                val snapshot = TvLibraryCache.loadSnapshot(context, mounts)
-                if (snapshot.items.isNotEmpty()) {
-                    libraryItemsCache = snapshot.items
-                }
-                val staleMs = 12L * 60 * 60 * 1000
-                val needScan = snapshot.items.isEmpty() ||
-                    !snapshot.complete ||
-                    System.currentTimeMillis() -
-                        snapshot.lastCompleteAtMs > staleMs
-                if (needScan && !libraryScanning) scanMountsMain()
+            val snapshot = withContext(Dispatchers.IO) {
+                TvLibraryCache.loadSnapshot(context, mounts)
             }
+            if (libraryItemsCache.isEmpty() &&
+                snapshot.items.isNotEmpty()
+            ) {
+                libraryItemsCache = snapshot.items
+            }
+            val staleMs = 12L * 60 * 60 * 1000
+            val needScan = snapshot.items.isEmpty() ||
+                !snapshot.complete ||
+                System.currentTimeMillis() -
+                    snapshot.lastCompleteAtMs > staleMs
+            if (needScan && !libraryScanning) scanMountsMain()
         }
     }
 
@@ -2960,6 +2978,11 @@ private fun TvLiveExperienceScreen(
         resumeMs: Long, fullscreen: Boolean
     ) {
         if (url.isBlank()) return
+        // 播放优先：取消在途挂载扫描，扫描/刮削不再与播放抢
+        // 网络与 CPU（卡顿主因之一）；已扫结果已 partial 落盘，
+        // 返回影视库按未完成策略增量续扫，不丢库。
+        if (TvMountScanGate.isRunning()) TvMountScanGate.cancel()
+        TvMetadataScraper.playbackActive = true
         var full = rehydratedFilm(item)
         var playUrl = url
         // 多版本按画质档位选真实文件：同名条目视为版本（单集/电影），
@@ -3015,6 +3038,12 @@ private fun TvLiveExperienceScreen(
                 playMount.password
             } else ""
         )
+    }
+
+    // 刮削暂停门与点播状态同步：退出播放（vodItem 清空）即恢复刮削，
+    // 覆盖所有退出路径，不依赖逐处清理。
+    SideEffect {
+        TvMetadataScraper.playbackActive = vodItem != null
     }
 
     // 自动播放下一集真实现：点播按 episodes 顺序播下一集（续播位置照旧）。
@@ -8124,11 +8153,8 @@ private fun TvLiveExperienceScreen(
             // 连续极光背景（BuluskyAmbientBackground）在外层；此处只叠半透明
             // 渐变保文字对比，不再用不透明底盖死极光。Haze 采样此层。
             Box(modifier = Modifier.fillMaxSize().hazeSource(hazeState)
-                .background(Brush.verticalGradient(listOf(
-                    TvBgPrimary.copy(alpha = 0.62f),
-                    Color(0xFF101828).copy(alpha = 0.45f),
-                    TvBgPrimary.copy(alpha = 0.68f)
-                ))))
+                // 单色均匀遮罩：多段渐变会在顶部形成可见色带/边框感
+                .background(TvBgPrimary.copy(alpha = 0.58f)))
             when {
                 mountImportActive -> {
                     TvMountQrImportScreen(
@@ -9462,8 +9488,8 @@ private fun TvMountQrImportScreen(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.padding(32.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(horizontal = 32.dp, vertical = 16.dp)
         ) {
             Text(
                 "扫码添加挂载", color = Color.White, fontSize = 26.sp,
@@ -9497,7 +9523,7 @@ private fun TvMountQrImportScreen(
                             Image(
                                 bitmap = qrBitmap.asImageBitmap(),
                                 contentDescription = "挂载添加二维码",
-                                modifier = Modifier.size(248.dp)
+                                modifier = Modifier.size(196.dp)
                             )
                         }
                     } else {
