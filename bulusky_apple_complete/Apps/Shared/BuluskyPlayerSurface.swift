@@ -166,7 +166,9 @@ private struct BuluskyManagedAVSurface: View {
         let newPlayer = AVPlayer(playerItem: item)
         // AirPlay: allow external playback (route picker in HUD).
         newPlayer.allowsExternalPlayback = true
+        #if os(iOS) || os(tvOS)
         newPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
+        #endif
         BuluskyDisplayMatching.apply(playerItem: item)
         newPlayer.volume = Float(volume)
         if let endObserver {
