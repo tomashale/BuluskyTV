@@ -3577,18 +3577,18 @@ item {
                             color = glass.textPrimary, fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold, maxLines = 1)
                         if (mountSpec.probeOnly) {
-                            BuluskyGlassCapsule(glass, "SMB ✓", true) { }
+                            BuluskyGlassCapsule(glass, "SMB ✓", true, onClick = { })
                         } else {
                             BuluskyGlassCapsule(
                                 glass,
                                 if (addMountScheme == "http") "HTTP ✓" else "HTTP",
                                 addMountScheme == "http"
-                            ) { addMountScheme = "http" }
+                            , onClick = { addMountScheme = "http" })
                             BuluskyGlassCapsule(
                                 glass,
                                 if (addMountScheme == "https") "HTTPS ✓" else "HTTPS",
                                 addMountScheme == "https"
-                            ) { addMountScheme = "https" }
+                            , onClick = { addMountScheme = "https" })
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
