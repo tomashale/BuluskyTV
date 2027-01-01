@@ -3824,13 +3824,14 @@ private fun TvLiveExperienceScreen(
     fun fetchSourceChannels(
         sub: TvSubscriptionItem,
         trigger: String = "fetch"
-    ): Triple<List<TvChannelItem>?, String?, String> =
+    ): Triple<List<TvChannelItem>?, String?, String> {
         // 同源互斥：全量/单源/管理拉取并发时串行，防覆盖竞态。
-        TvSubscriptionLocks.withLock(sub.id) {
+        return TvSubscriptionLocks.withLock(sub.id) {
             fetchSourceChannelsLocked(sub, trigger)
         }
+    }
 
-    private fun fetchSourceChannelsLocked(
+    fun fetchSourceChannelsLocked(
         sub: TvSubscriptionItem,
         trigger: String
     ): Triple<List<TvChannelItem>?, String?, String> {

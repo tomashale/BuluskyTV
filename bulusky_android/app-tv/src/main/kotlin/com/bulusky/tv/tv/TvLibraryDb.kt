@@ -178,7 +178,7 @@ internal class TvLibraryDb(context: Context) :
                     put("title", item.title)
                     put("updated_at", item.updatedAt)
                     put("payload_enc", enc)
-                    put("generation", if (generation > 0) generation else (seenMountId?.let { scanState(it)?.first } ?: 0L))
+                    put("generation", generation)
                     put("last_seen_at", System.currentTimeMillis())
                     put("scan_status", "scanning")
                 }
@@ -322,7 +322,7 @@ internal class TvLibraryDb(context: Context) :
                 if (c.moveToFirst()) generation = c.getLong(0) + 1
             }
             val values = ContentValues().apply {
-                put("mount_id", mountId); put("generation", if (generation > 0) generation else (seenMountId?.let { scanState(it)?.first } ?: 0L))
+                put("mount_id", mountId); put("generation", generation)
                 put("status", "scanning")
                 put("updated_at", System.currentTimeMillis())
             }

@@ -1510,8 +1510,8 @@ object TvLibraryCache {
         val existing = db.getMeta("fingerprint")
         if (existing != null && existing != fp) return@withContext
         runCatching {
-            batch.chunked(500).forEachIndexed { idx, chunk ->
-                db.upsertBatch(chunk, sortBase + idx * 500)
+            batch.chunked(250).forEachIndexed { idx, chunk ->
+                db.upsertBatch(chunk, sortBase + idx * 250)
             }
             db.putMeta("fingerprint", fp)
         }
@@ -1522,11 +1522,17 @@ object TvLibraryCache {
         context: Context, mounts: List<TvMount>
     ): Unit = withContext(Dispatchers.IO) {
         val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-        sp.edit()
-            .putString(KEY_FP, fingerprint(mounts))
+        // 指纹已变更（挂载改址/增删）时不推进指纹：否则旧 DB 行
+        // 会被当作新挂载集的缓存墙读出。只标未完成+时刻，
+        // 指纹由批次落库/终态推进。
+        val edit = sp.edit()
             .putBoolean(KEY_COMPLETE, false)
             .putLong(KEY_SAVED_AT, System.currentTimeMillis())
-            .apply()
+        val existingFp = sp.getString(KEY_FP, "")
+        if (existingFp.isNullOrEmpty() || existingFp == fingerprint(mounts)) {
+            edit.putString(KEY_FP, fingerprint(mounts))
+        }
+        edit.apply()
     }
 
     /**
@@ -1546,26 +1552,25 @@ object TvLibraryCache {
         val fp = fingerprint(mounts)
         // 不因指纹变化丢批次：挂载集变更后指纹必变，行按
         // mount_id 隔离、窗口按启用集过滤，写后推进指纹即可。
+        // 每块 upsert+seen 同事务（见 TvLibraryDb），异常上抛，
+        // 调用方不得吞掉后仍按完整成功收尾删未见行。
         batch.chunked(250).forEachIndexed { idx, chunk ->
-            db.upsertBatch(chunk, sortBase + idx * 250)
-        }
-        if (seenMountId != null) {
-            db.markSeen(seenMountId, batch.map { it.id })
+            db.upsertBatchWithSeen(
+                chunk, sortBase + idx * 250, seenMountId
+            )
         }
         db.putMeta("fingerprint", fp)
     }
 
-    fun beginStreamingScan(context: Context, mountId: String) {
+    fun beginStreamingScan(context: Context, mountId: String): Long =
         TvLibraryDb.get(context).beginScanSeen(mountId)
-    }
 
     /** 单挂载流式收尾：完整成功删未见行，否则只清 seen 保旧行。 */
     fun finishStreamingMount(
         context: Context, mountId: String, success: Boolean
     ) {
-        val db = TvLibraryDb.get(context)
-        if (success) db.deleteUnseenByMount(mountId)
-        else db.clearScanSeen(mountId)
+        // 原子收尾：删未见+状态+scan_state 同事务。
+        TvLibraryDb.get(context).finishScanAtomic(mountId, success)
     }
 
     /** 流式扫描终态元数据：不整表 save，只推进指纹/完整性。 */
@@ -1582,6 +1587,13 @@ object TvLibraryCache {
             .putLong(KEY_SAVED_AT, now)
         if (complete) edit.putLong(KEY_LAST_COMPLETE, now)
         edit.apply()
+    }
+
+    /** 上次扫描落盘/收尾时刻（自动重扫冷却判定，指纹不符为 0）。 */
+    fun lastSavedAtMs(context: Context, mounts: List<TvMount>): Long {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        if (sp.getString(KEY_FP, "") != fingerprint(mounts)) return 0L
+        return sp.getLong(KEY_SAVED_AT, 0L)
     }
 
     /** DB 原始行数（启用挂载），供大库跳过全量预载判定。 */
