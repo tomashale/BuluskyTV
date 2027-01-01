@@ -3817,20 +3817,6 @@ private fun TvLiveExperienceScreen(
         }.getOrDefault(emptyList())
     }
 
-    /**
-     * 拉取并原子解析单个订阅源（后台线程调用）：成功返回频道表，失败返回
-     * null + 中文原因（不含地址），调用方保留该源旧频道与用户覆盖。
-     */
-    fun fetchSourceChannels(
-        sub: TvSubscriptionItem,
-        trigger: String = "fetch"
-    ): Triple<List<TvChannelItem>?, String?, String> {
-        // 同源互斥：全量/单源/管理拉取并发时串行，防覆盖竞态。
-        return TvSubscriptionLocks.withLock(sub.id) {
-            this@TvMainActivity.fetchSourceChannelsLocked(sub, trigger)
-        }
-    }
-
     fun fetchSourceChannelsLocked(
         sub: TvSubscriptionItem,
         trigger: String
@@ -3931,6 +3917,21 @@ private fun TvLiveExperienceScreen(
         }
         return Triple(null, null, "订阅地址不合法，已保留原频道列表")
     }
+
+    /**
+     * 拉取并原子解析单个订阅源（后台线程调用）：成功返回频道表，失败返回
+     * null + 中文原因（不含地址），调用方保留该源旧频道与用户覆盖。
+     */
+    fun fetchSourceChannels(
+        sub: TvSubscriptionItem,
+        trigger: String = "fetch"
+    ): Triple<List<TvChannelItem>?, String?, String> {
+        // 同源互斥：全量/单源/管理拉取并发时串行，防覆盖竞态。
+        return TvSubscriptionLocks.withLock(sub.id) {
+            fetchSourceChannelsLocked(sub, trigger)
+        }
+    }
+
 
     fun adoptDetectedEpg(detected: String?, sourceId: String = "") {
         // 该源自己的 EPG 先进该源隔离区刷新（TTL 内自动跳过），
