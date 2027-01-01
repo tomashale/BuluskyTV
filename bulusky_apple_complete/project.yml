@@ -116,8 +116,6 @@ targets:
       product: BuluskyAppleShared
     - package: VLCKit
       product: VLCKit
-      embed: true
-      codeSign: false
     preBuildScripts:
     - name: Bulusky mac diagnostics
       script: |
