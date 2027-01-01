@@ -22,6 +22,19 @@ public extension EnvironmentValues {
 }
 
 public extension View {
+    /// focusSection() exists only on tvOS; shared screens call this so
+    /// iPhone/iPad/macOS compile and behave as a no-op.
+    @ViewBuilder
+    func buluskyFocusSection() -> some View {
+        #if os(tvOS)
+        self.focusSection()
+        #else
+        self
+        #endif
+    }
+}
+
+public extension View {
     func buluskyGlassMode(_ mode: BuluskyGlassMode) -> some View {
         environment(\.buluskyGlassMode, mode)
     }
@@ -60,6 +73,7 @@ public struct BuluskyBareChip: ViewModifier {
                 isFocused ? Color.black : (selected ? BuluskyTheme.accent : Color.primary)
             )
             .scaleEffect(isFocused ? 1.05 : 1.0)
+            .brightness(isFocused ? 0.08 : 0)
             .animation(.easeInOut(duration: 0.15), value: isFocused)
     }
 }
@@ -143,15 +157,60 @@ public struct BuluskyNativeGlassModifier: ViewModifier {
     }
 }
 
+/// TV remote focus, unmistakable at distance without shadow or border:
+/// scale up, brighten, and deepen the glass tint behind the content.
+/// Apply inside the button label so \.isFocused reflects that button.
+public struct BuluskyTvFocusModifier: ViewModifier {
+    var cornerRadius: CGFloat = 20
+    var scale: CGFloat = 1.06
+    var enabled: Bool = true
+    @Environment(\.isFocused) private var isFocused
+    public init(cornerRadius: CGFloat = 20, scale: CGFloat = 1.06, enabled: Bool = true) {
+        self.cornerRadius = cornerRadius
+        self.scale = scale
+        self.enabled = enabled
+    }
+    public func body(content: Content) -> some View {
+        content
+            .background(
+                (enabled && isFocused) ? BuluskyTheme.accent.opacity(0.20) : Color.clear,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .scaleEffect(enabled && isFocused ? scale : 1.0)
+            .brightness(enabled && isFocused ? 0.12 : 0)
+            .animation(.easeInOut(duration: 0.18), value: isFocused)
+    }
+}
+
+public extension View {
+    func buluskyTvFocus(cornerRadius: CGFloat = 20, scale: CGFloat = 1.06, enabled: Bool = true) -> some View {
+        modifier(BuluskyTvFocusModifier(cornerRadius: cornerRadius, scale: scale, enabled: enabled))
+    }
+}
+
 public struct BuluskyGlassButtonStyle: ButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {
+        BuluskyGlassButtonBody(configuration: configuration)
+    }
+}
+
+private struct BuluskyGlassButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.isFocused) private var isFocused
+    var body: some View {
         configuration.label
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .modifier(BuluskyNativeGlassModifier(cornerRadius: 14, interactive: true))
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .background(
+                isFocused ? BuluskyTheme.accent.opacity(0.20) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .scaleEffect(configuration.isPressed ? 0.96 : (isFocused ? 1.05 : 1.0))
+            .brightness(isFocused ? 0.10 : 0)
             .animation(.spring(response: 0.25, dampingFraction: 0.72), value: configuration.isPressed)
+            .animation(.easeInOut(duration: 0.15), value: isFocused)
     }
 }
 

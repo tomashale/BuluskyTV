@@ -298,6 +298,7 @@ public struct BuluskyPersistedState: Codable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
+        case schemaVersion
         case channels, favoriteKeys, recentChannelKeys, subscriptions, protectedChannelKeys
         case deadRoutes, softDecodeChannelKeys, glassMode, themeMode, webDavConfigs
         case mounts, favoriteLibraryIds, qualityPresetRaw, decodeModeRaw, bufferModeRaw

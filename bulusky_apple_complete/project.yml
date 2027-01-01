@@ -26,6 +26,7 @@ targets:
     - path: Apps/iOS
     - path: Apps/Shared
     - path: Assets.xcassets
+    - path: PrivacyInfo.xcprivacy
     info:
       path: Apps/iOS/Info.plist
       properties:
@@ -34,6 +35,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
           UIColorName: LaunchBackground
+        UIBackgroundModes:
+        - audio
         NSCameraUsageDescription: 扫码同步订阅到另一台设备
         NSLocalNetworkUsageDescription: 通过局域网扫码同步订阅与喜欢列表
         NSAppTransportSecurity:
@@ -58,6 +61,7 @@ targets:
     - path: Apps/iPadOS
     - path: Apps/Shared
     - path: Assets.xcassets
+    - path: PrivacyInfo.xcprivacy
     info:
       path: Apps/iPadOS/Info.plist
       properties:
@@ -66,6 +70,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
           UIColorName: LaunchBackground
+        UIBackgroundModes:
+        - audio
         NSCameraUsageDescription: 扫码同步订阅到另一台设备
         NSLocalNetworkUsageDescription: 通过局域网扫码同步订阅与喜欢列表
         NSAppTransportSecurity:
@@ -90,6 +96,7 @@ targets:
     - path: Apps/macOS
     - path: Apps/Shared
     - path: Assets.xcassets
+    - path: PrivacyInfo.xcprivacy
     info:
       path: Apps/macOS/Info.plist
       properties:
@@ -120,12 +127,15 @@ targets:
     - path: Apps/tvOS
     - path: Apps/Shared
     - path: Assets.xcassets
+    - path: PrivacyInfo.xcprivacy
     info:
       path: Apps/tvOS/Info.plist
       properties:
         CFBundleDisplayName: Bulusky
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIBackgroundModes:
+        - audio
         NSLocalNetworkUsageDescription: 通过局域网扫码同步订阅与喜欢列表
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

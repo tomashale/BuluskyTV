@@ -129,7 +129,7 @@ public struct BuluskyMountManagerView: View {
                 .accessibilityLabel(item.displayName)
             }
         }
-        .focusSection()
+        .buluskyFocusSection()
     }
 
     @ViewBuilder
@@ -260,7 +260,7 @@ public struct BuluskyMountManagerView: View {
                 }
             }
         }
-        .focusSection()
+        .buluskyFocusSection()
     }
 
     private func mountRow(_ mount: BuluskyMountConfig) -> some View {
@@ -583,7 +583,7 @@ public struct BuluskyLibraryView: View {
             }
             .buttonStyle(.plain)
         }
-        .focusSection()
+        .buluskyFocusSection()
     }
 
     private var emptyMounts: some View {
@@ -666,7 +666,7 @@ public struct BuluskyLibraryView: View {
             .padding(formFactor == .tv ? 36 : 20)
         }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .focusSection()
+        .buluskyFocusSection()
     }
 
     private var wall: some View {
@@ -693,7 +693,7 @@ public struct BuluskyLibraryView: View {
                 }
             }
         }
-        .focusSection()
+        .buluskyFocusSection()
     }
 
     private func metaLine(_ item: AppleLibraryItem) -> String {
@@ -784,12 +784,8 @@ public struct BuluskyLibraryCard: View {
             }
         }
         // Single unmistakable remote-focus highlight; unfocused cards carry
-        // no dark tray behind them.
-        .scaleEffect(formFactor == .tv && isFocused ? 1.06 : 1.0)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(BuluskyTheme.accent, lineWidth: formFactor == .tv && isFocused ? 4 : 0)
-        )
+        // Focus: scale + brighten + tint, no shadow, no border.
+        .buluskyTvFocus(cornerRadius: 12, enabled: formFactor == .tv)
         .animation(.easeInOut(duration: 0.18), value: isFocused)
     }
 }
@@ -970,7 +966,7 @@ public struct BuluskyLibraryDetailView: View {
                             .lineLimit(1)
                         }
                     }
-                    .focusSection()
+                    .buluskyFocusSection()
                 }
             }
             .padding(formFactor.pagePadding)
@@ -1102,7 +1098,7 @@ public struct BuluskyFavoritesView: View {
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .focusSection()
+                            .buluskyFocusSection()
                         }
                     default:
                         channelSection(
@@ -1256,7 +1252,7 @@ public struct BuluskySearchView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .focusSection()
+                    .buluskyFocusSection()
                 }
             }
             .padding(formFactor.pagePadding)
@@ -1308,6 +1304,6 @@ public struct BuluskySearchView: View {
             }
             .padding(.vertical, 4)
         }
-        .focusSection()
+        .buluskyFocusSection()
     }
 }

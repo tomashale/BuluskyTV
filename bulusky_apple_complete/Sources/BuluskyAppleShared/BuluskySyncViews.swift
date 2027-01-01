@@ -322,10 +322,10 @@ public struct BuluskyMyView: View {
             VStack(alignment: .leading, spacing: 22) {
                 section(title: "观看历史", groups: state.historyGroups,
                         empty: "暂无观看历史，播放任意频道后会显示在这里。")
-                    .focusSection()
+                    .buluskyFocusSection()
                 section(title: "我喜欢的", groups: state.likedGroups,
                         empty: "暂无喜欢的频道，点频道旁的星标即可添加。")
-                    .focusSection()
+                    .buluskyFocusSection()
             }
             .padding(large ? 48 : 16)
         }
@@ -695,7 +695,7 @@ public struct BuluskySettingsView: View {
                 HStack {
                     Text("Bulusky")
                     Spacer()
-                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.12.39")
+                    Text(BuluskyVersionInfo.display)
                         .foregroundStyle(.secondary)
                 }
                 .contentShape(Rectangle())
@@ -722,6 +722,8 @@ public struct BuluskySettingsView: View {
                     .font(.caption)
                 }
             }
+            BuluskySafeModeBanner()
+            BuluskyDiagnosticsExportView()
             Text("纯播放器：只播放你导入或挂载的内容，不内置节目源。")
                 .font(.caption).foregroundStyle(.secondary)
         }

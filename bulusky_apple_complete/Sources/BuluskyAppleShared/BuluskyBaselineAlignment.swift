@@ -1,4 +1,5 @@
 import Foundation
+import BuluskyCore
 
 // Android-baseline alignment (2027-01-01): playlist formats, pinyin search,
 // EPG service, line health, safe mode, desensitized diagnostics, TVBUS gate.

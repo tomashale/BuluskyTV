@@ -96,7 +96,7 @@ public struct VodHubView: View {
                                 }
                             }
                             .padding(.horizontal)
-                            .focusSection()
+                            .buluskyFocusSection()
                             .defaultFocus($focusedItemId, items.first?.id)
 
                             if currentPage < pageCount {
@@ -222,7 +222,7 @@ public struct VodHubView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
-        .focusSection()
+        .buluskyFocusSection()
     }
 
     private var categoryRow: some View {
@@ -257,7 +257,7 @@ public struct VodHubView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
-        .focusSection()
+        .buluskyFocusSection()
     }
 
     private func loadFirstPage(source: VodSourceConfig) async {
@@ -371,12 +371,8 @@ private struct VodPosterTile: View {
                     .lineLimit(1)
             }
         }
-        // tvOS focus must be unmistakable at distance: scale + brand ring.
-        .scaleEffect(isFocused ? 1.06 : 1.0)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(BuluskyTheme.accent, lineWidth: isFocused ? 4 : 0)
-        )
+        // Focus: scale + brighten + tint, no shadow, no border.
+        .buluskyTvFocus(cornerRadius: 12)
         .animation(.easeInOut(duration: 0.18), value: isFocused)
     }
 }

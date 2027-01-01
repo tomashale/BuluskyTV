@@ -1,4 +1,5 @@
 import Foundation
+import BuluskyCore
 
 /// 2. 高级 AI 引擎配置（自带 Key / 自定义 Base URL，兼容 OpenAI / Gemini / DeepSeek / Ollama）
 public struct BuluskyAIConfig: Codable, Equatable {
@@ -21,16 +22,32 @@ public struct BuluskyAIConfig: Codable, Equatable {
 
     private static let storageKey = "bulusky.ai.byok.config"
 
+    private static let keychainAccount = "ai_byok_api_key"
+
     public static func load() -> BuluskyAIConfig {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let cfg = try? JSONDecoder().decode(BuluskyAIConfig.self, from: data) else {
+              var cfg = try? JSONDecoder().decode(BuluskyAIConfig.self, from: data) else {
             return BuluskyAIConfig()
+        }
+        if let stored = SecurityStore.readSecret(account: keychainAccount), !stored.isEmpty {
+            cfg.apiKey = stored
+        } else if !cfg.apiKey.isEmpty {
+            // Migrate legacy plaintext key out of UserDefaults, then scrub it.
+            _ = SecurityStore.saveSecret(account: keychainAccount, secret: cfg.apiKey)
+            cfg.save()
         }
         return cfg
     }
 
     public func save() {
-        if let data = try? JSONEncoder().encode(self) {
+        if apiKey.isEmpty {
+            SecurityStore.deleteSecret(account: Self.keychainAccount)
+        } else {
+            _ = SecurityStore.saveSecret(account: Self.keychainAccount, secret: apiKey)
+        }
+        var scrubbed = self
+        scrubbed.apiKey = ""
+        if let data = try? JSONEncoder().encode(scrubbed) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
     }
