@@ -82,7 +82,7 @@ public enum BuluskyMountKind: String, Codable, CaseIterable, Identifiable {
     public var hint: String {
         switch self {
         case .webdav:
-            return "路径默认 /dav；填其他路径会自动识别。账号密码只存本机钥匙串。"
+            return "路径可选，留空自动探测根路径与 /dav；填了明确路径以填写为准。账号密码只存本机钥匙串。"
         case .emby:
             return "Emby 媒体服务器，登录后同步影视库。只填主机时自动补 http 与 8096 端口。"
         case .jellyfin:
@@ -116,9 +116,8 @@ public enum BuluskyMountKind: String, Codable, CaseIterable, Identifiable {
            comps.path.isEmpty || comps.path == "/" {
             comps.port = port
         }
-        if self == .webdav, comps.path.isEmpty || comps.path == "/" {
-            comps.path = "/dav"
-        }
+        // WebDAV path is optional: never force /dav into the saved address.
+        // scanWebDav probes the configured path first, then root and /dav.
         // Credentials typed into the address are extracted by the form into
         // the password field; never persist them inside the address.
         comps.user = nil
@@ -132,7 +131,7 @@ public enum BuluskyMountKind: String, Codable, CaseIterable, Identifiable {
         if let port = defaultPort {
             return "\(defaultScheme)://主机:\(port)（只填主机自动补齐）"
         }
-        return self == .webdav ? "主机:端口/dav（只填主机自动补 /dav）" : "主机地址"
+        return self == .webdav ? "主机:端口（路径可选，留空自动探测）" : "主机地址"
     }
 }
 
@@ -1012,16 +1011,22 @@ public final class BuluskyLibraryStore: ObservableObject {
         guard let rootUrl = URL(string: root) else {
             throw BuluskyMountError.message("WebDAV 地址无效。")
         }
-        // Path auto-recognition: try the configured path first, then the
-        // common /dav and root fallbacks (only on 404/405-style failures).
+        // Path auto-recognition: configured/explicit path first; when the
+        // user left it empty probe root first, then /dav. A legacy saved
+        // /dav also falls back to root. 401/403 on one candidate does not
+        // stop probing the others (wrong path can 403 while root works).
         var candidates = [rootUrl]
-        if rootUrl.path != "/dav", let dav = URL(string: root + "/dav") {
-            candidates.append(dav)
-        }
-        if !rootUrl.path.isEmpty, rootUrl.path != "/",
-           var comps = URLComponents(url: rootUrl, resolvingAgainstBaseURL: false) {
+        if rootUrl.path.isEmpty || rootUrl.path == "/" {
+            if let dav = URL(string: root + "/dav") { candidates.append(dav) }
+        } else if var comps = URLComponents(url: rootUrl, resolvingAgainstBaseURL: false) {
             comps.path = ""
-            if let bare = comps.url { candidates.append(bare) }
+            if let bare = comps.url, !candidates.contains(bare) {
+                candidates.append(bare)
+            }
+            if rootUrl.path != "/dav", let dav = URL(string: root + "/dav"),
+               !candidates.contains(dav) {
+                candidates.append(dav)
+            }
         }
         var startUrl: URL?
         var firstEntries: [WebDavEntry] = []
@@ -1035,10 +1040,9 @@ public final class BuluskyLibraryStore: ObservableObject {
                 startUrl = candidate
                 break
             } catch let error as BuluskyMountError {
+                // Keep probing remaining path candidates even on 401/403;
+                // if every candidate fails the last error is thrown below.
                 lastError = error
-                if case .http(let code) = error, code == 401 || code == 403 {
-                    throw error
-                }
             } catch {
                 lastError = error
             }

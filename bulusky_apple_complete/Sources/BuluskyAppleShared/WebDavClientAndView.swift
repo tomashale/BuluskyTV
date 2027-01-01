@@ -9,7 +9,7 @@ public struct WebDavConfig: Codable, Equatable, Identifiable {
     public var port: String = "50005"
     public var username: String = ""
     public var password: String = ""
-    public var path: String = "/dav"
+    public var path: String = ""
 
     public init() {}
 
@@ -32,7 +32,7 @@ public struct WebDavConfig: Codable, Equatable, Identifiable {
         else { port = (scheme == "https") ? "443" : "80" }
         if let u = comps.user { username = u }
         if let pw = comps.password { password = pw }
-        if !comps.path.isEmpty { path = comps.path }
+        path = comps.path
     }
 }
 
@@ -174,7 +174,7 @@ public struct WebDavImportView: View {
                 TextField("用户名（选填）", text: $config.username)
                     .autocorrectionDisabled()
                 SecureField("密码", text: $config.password)
-                TextField("路径（如：/dav）", text: $config.path)
+                TextField("路径可选（如 /dav，留空自动探测）", text: $config.path)
                     .autocorrectionDisabled()
             }
 
@@ -250,7 +250,7 @@ public struct WebDavImportView: View {
             entries = try await WebDavClient.listDirectory(config: config, targetUrl: target)
             statusMessage = "已加载 \(entries.count) 个项目（视频可直接点击播放）。"
         } catch {
-            statusMessage = "连接失败：请检查地址、端口、路径（/dav）或账号密码。"
+            statusMessage = "连接失败：请检查地址、端口、路径或账号密码。"
         }
         isLoading = false
     }

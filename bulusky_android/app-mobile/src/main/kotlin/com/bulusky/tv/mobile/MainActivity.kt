@@ -56,6 +56,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -98,7 +99,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -3060,17 +3063,61 @@ private fun SettingsTab(
     // 编辑时自动切到对应类型图标并回填，保存写回原挂载不新增重复。
     var addMountType by remember { mutableStateOf("WebDAV") }
     var addMountName by remember { mutableStateOf("") }
+    // 协议/主机/端口分栏（与电视端/跨屏同一矩阵）：地址只填主机，
+    // 端口可选、示例常显，不填按类型默认生效并明文显示实际值。
+    var addMountScheme by remember { mutableStateOf("http") }
     var addMountUrl by remember { mutableStateOf("") }
-    var addMountPath by remember { mutableStateOf("/dav") }
+    var addMountPort by remember { mutableStateOf("") }
+    // 路径默认留空：WebDAV 留空待探测（先 / 后 /dav），Jellyfin
+    // 基础路径可选；Emby/飞牛/极空间/绿联无路径字段。
+    var addMountPath by remember { mutableStateOf("") }
+    // 无路径字段类型编辑/粘贴带入的既有后缀（如 /emby）：不显示
+    // 路径框、保存原样保留，避免改名保存把反代后缀弄丢。
+    var addMountSuffix by remember { mutableStateOf("") }
     var addMountUser by remember { mutableStateOf("") }
     var addMountPass by remember { mutableStateOf("") }
+    var addMountShowPass by remember { mutableStateOf(false) }
     var formVerifyCert by remember { mutableStateOf(true) }
     var editingMountKey by remember { mutableStateOf<String?>(null) }
     var epgUrlInput by remember(store.epgUrl) { mutableStateOf(store.epgUrl) }
+    // 智能粘贴：本地解析、打码预览，填入后清空粘贴框，不上报。
+    var smartPasteText by remember { mutableStateOf("") }
     fun clearMountForm(type: String) {
         addMountType = type
-        addMountName = ""; addMountUrl = ""; addMountPath = "/dav"
-        addMountUser = ""; addMountPass = ""; formVerifyCert = true
+        addMountScheme = mobileMountSpec(type).defaultScheme
+        addMountName = ""; addMountUrl = ""; addMountPort = ""
+        addMountPath = ""; addMountSuffix = ""
+        addMountUser = ""; addMountPass = ""; addMountShowPass = false
+        formVerifyCert = true; smartPasteText = ""
+    }
+    fun applySmartPasteToForm(parsed: MobileSmartPaste) {
+        val targetType = parsed.type.ifEmpty { addMountType }
+        if (targetType != addMountType || editingMountKey != null) {
+            editingMountKey = null
+            clearMountForm(targetType)
+        }
+        val spec = mobileMountSpec(targetType)
+        addMountScheme = if (spec.probeOnly) "smb" else parsed.scheme
+        addMountUrl = parsed.host
+        addMountPort = parsed.port
+        when (spec.pathKind) {
+            MobileMountPathKind.WEBDAV,
+            MobileMountPathKind.JELLYFIN_BASE -> {
+                addMountPath = parsed.path; addMountSuffix = ""
+            }
+            MobileMountPathKind.SMB_SHARE -> {
+                addMountPath = parsed.path.trim('/'); addMountSuffix = ""
+            }
+            MobileMountPathKind.NONE -> {
+                addMountPath = ""; addMountSuffix = parsed.path
+            }
+        }
+        if (parsed.name.isNotEmpty()) addMountName = parsed.name
+        // 粘贴无凭据时保留已填账号/密码，禁止空值覆盖。
+        if (parsed.username.isNotEmpty()) addMountUser = parsed.username
+        if (parsed.password.isNotEmpty()) addMountPass = parsed.password
+        smartPasteText = ""
+        onNotice("已填入挂载表单，请核对后保存；粘贴内容已清空")
     }
     fun selectMountType(type: String) {
         // 点图标切换表单；编辑中点其他类型即退出编辑、按新增填该类型。
@@ -3082,24 +3129,45 @@ private fun SettingsTab(
     fun editWebDavForm(key: String, mount: WebDavMount) {
         editingMountKey = key
         addMountType = "WebDAV"
-        addMountName = mount.name; addMountUrl = mount.serverUrl
-        addMountPath = mount.path; addMountUser = mount.username
-        addMountPass = mount.password; formVerifyCert = true
+        val parts = mobileMountSplitUrl("WebDAV", mount.serverUrl)
+        addMountScheme = parts.scheme; addMountUrl = parts.host
+        addMountPort = parts.port
+        addMountName = mount.name
+        // 路径字段优先；旧数据路径拼在地址里时拆回路径栏不丢失。
+        addMountPath = mount.path.ifBlank { parts.path }
+        addMountSuffix = ""
+        addMountUser = mount.username
+        addMountPass = mount.password; addMountShowPass = false
+        formVerifyCert = true; smartPasteText = ""
     }
     fun editMediaForm(key: String, mount: MediaServerMount) {
         editingMountKey = key
         addMountType = if (mobileMountTypeSpecs.any { it.type == mount.type }) {
             mount.type
         } else "Emby"
-        addMountName = mount.name; addMountUrl = mount.serverUrl
-        addMountPath = "/dav"; addMountUser = mount.username
-        addMountPass = mount.password; formVerifyCert = mount.verifyCert
+        val parts = mobileMountSplitUrl(addMountType, mount.serverUrl)
+        addMountScheme = parts.scheme; addMountUrl = parts.host
+        addMountPort = parts.port
+        addMountName = mount.name
+        // Jellyfin 基础路径拆回路径栏；其余媒体无路径字段，既有
+        // 后缀（如 /emby）保留待保存原样拼回，/dav 泄漏丢弃。
+        if (addMountType == "Jellyfin") {
+            addMountPath = parts.path; addMountSuffix = ""
+        } else {
+            addMountPath = ""
+            addMountSuffix = if (parts.path == "/dav") "" else parts.path
+        }
+        addMountUser = mount.username
+        addMountPass = mount.password; addMountShowPass = false
+        formVerifyCert = mount.verifyCert; smartPasteText = ""
     }
     fun editLocalForm(index: Int, mount: LocalMount) {
         editingMountKey = "local:$index"
         addMountType = "本地影片"
-        addMountName = mount.name; addMountUrl = ""; addMountPath = "/dav"
-        addMountUser = ""; addMountPass = ""; formVerifyCert = true
+        addMountName = mount.name; addMountUrl = ""; addMountPort = ""
+        addMountPath = ""; addMountSuffix = ""
+        addMountUser = ""; addMountPass = ""; addMountShowPass = false
+        formVerifyCert = true; smartPasteText = ""
     }
     // 本地 SAF：选文件夹后取持久授权，重启/升级后仍可读
     val localTreeLauncher = rememberLauncherForActivityResult(
@@ -3162,13 +3230,18 @@ private fun SettingsTab(
             }
             "SMB" -> onNotice("SMB 尚未接通，不能保存；请改用 WebDAV 挂载")
             "WebDAV" -> {
-                if (addMountUrl.isBlank()) {
-                    onNotice("请输入服务器地址")
-                    return
-                }
+                mobileMountFormError(
+                    addMountType, addMountScheme, addMountUrl, addMountPort,
+                    addMountPath, addMountUser, addMountPass
+                )?.let { onNotice(it); return }
+                // 路径留空保持留空（探测先 / 后 /dav），不预填 /dav；
+                // 填写值原样保存并优先试。
                 val mount = WebDavMount(
-                    mobileMountUrlWithDefaults("WebDAV", addMountUrl),
-                    addMountPath.trim().ifBlank { "/dav" },
+                    mobileMountBuildUrl(
+                        addMountType, addMountScheme, addMountUrl,
+                        addMountPort, addMountPath
+                    ),
+                    addMountPath.trim(),
                     addMountUser.trim(), addMountPass, addMountName.trim(),
                     enabled = when {
                         key == "mainDav" -> store.webDav.enabled
@@ -3205,13 +3278,16 @@ private fun SettingsTab(
                 onScanLibrary()
             }
             else -> {
-                if (addMountUrl.isBlank()) {
-                    onNotice("请输入服务器地址")
-                    return
-                }
+                mobileMountFormError(
+                    addMountType, addMountScheme, addMountUrl, addMountPort,
+                    addMountPath, addMountUser, addMountPass
+                )?.let { onNotice(it); return }
                 val mount = MediaServerMount(
                     addMountType,
-                    mobileMountUrlWithDefaults(addMountType, addMountUrl),
+                    mobileMountBuildUrl(
+                        addMountType, addMountScheme, addMountUrl,
+                        addMountPort, addMountPath, addMountSuffix
+                    ),
                     addMountUser.trim(), addMountPass,
                     name = addMountName.trim(),
                     enabled = when {
@@ -3448,47 +3524,204 @@ item {
                 }
                 MobileMountTypeGrid(glass, addMountType) { selectMountType(it) }
                 val mountSpec = mobileMountSpec(addMountType)
-                if (addMountType == "SMB") {
-                    Text("SMB 尚未接通", color = Color(0xFFF28B82), fontSize = 12.sp)
-                }
+                val mountFormError = mobileMountFormError(
+                    addMountType, addMountScheme, addMountUrl, addMountPort,
+                    addMountPath, addMountUser, addMountPass
+                )
+                Text(mountSpec.hint,
+                    color = if (mountSpec.probeOnly) Color(0xFFFBBF24)
+                    else glass.textSecondary, fontSize = 12.sp)
                 if (editingMountKey != null) {
                     Text("正在编辑已挂载，保存后写回原挂载；点其他图标退出编辑。",
                         color = glass.accent, fontSize = 12.sp)
                 }
+                if (!mountSpec.isLocal) {
+                    // 智能粘贴入口：本地解析、打码预览，填入后清空。
+                    val smartParsed = if (smartPasteText.isBlank()) null
+                    else mobileParseSmartPaste(smartPasteText)
+                    OutlinedTextField(smartPasteText, { smartPasteText = it },
+                        label = { Text("智能粘贴") },
+                        placeholder = {
+                            Text("粘贴完整链接或带地址/账号/密码的文本，本地解析")
+                        },
+                        minLines = 2, maxLines = 3,
+                        modifier = Modifier.fillMaxWidth())
+                    if (smartPasteText.isNotBlank()) {
+                        Text(
+                            smartParsed?.let {
+                                mobileSmartPastePreview(it, addMountType)
+                            } ?: "未能解析：请粘贴完整链接，或带「地址 / 账号 / 密码」标签的文本。",
+                            color = glass.accent, fontSize = 12.sp
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    smartParsed?.let { applySmartPasteToForm(it) }
+                                },
+                                enabled = smartParsed != null
+                            ) { Text("解析并填入") }
+                            TextButton(onClick = { smartPasteText = "" }) {
+                                Text("清空", color = glass.textSecondary)
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(addMountName, { addMountName = it },
                     label = { Text("挂载名称（可不填）") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
-                if (addMountType != "本地影片" && addMountType != "SMB") {
-                    OutlinedTextField(addMountUrl, { addMountUrl = it },
-                        label = { Text("服务器地址") },
-                        placeholder = { Text(mobileMountUrlPlaceholder(addMountType)) },
-                        singleLine = true, modifier = Modifier.fillMaxWidth())
-                    if (addMountType == "WebDAV") {
-                        OutlinedTextField(addMountPath, { addMountPath = it },
-                            label = { Text("挂载路径") },
-                            placeholder = { Text("/dav（填其他路径自动识别）") },
-                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (!mountSpec.isLocal) {
+                    // 协议选择器：当前值明文带 ✓；切换协议不自动改端口。
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("协议：${addMountScheme.uppercase()}",
+                            color = glass.textPrimary, fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        if (mountSpec.probeOnly) {
+                            BuluskyGlassCapsule(glass, "SMB ✓", true) { }
+                        } else {
+                            BuluskyGlassCapsule(
+                                glass,
+                                if (addMountScheme == "http") "HTTP ✓" else "HTTP",
+                                addMountScheme == "http"
+                            ) { addMountScheme = "http" }
+                            BuluskyGlassCapsule(
+                                glass,
+                                if (addMountScheme == "https") "HTTPS ✓" else "HTTPS",
+                                addMountScheme == "https"
+                            ) { addMountScheme = "https" }
+                        }
                     }
-                    OutlinedTextField(addMountUser, { addMountUser = it }, label = { Text("账号") },
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top) {
+                        OutlinedTextField(addMountUrl, { value ->
+                            // 整段粘贴完整链接进地址栏时转智能粘贴预览，
+                            // 不把协议/凭据留在地址栏。
+                            if (value.contains("://") &&
+                                value.length > addMountUrl.length + 8
+                            ) {
+                                smartPasteText = value
+                            } else {
+                                addMountUrl = value
+                            }
+                        },
+                            label = { Text("服务器地址 *") },
+                            placeholder = { Text("主机名或 IP（不带协议）") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri
+                            ),
+                            modifier = Modifier.weight(1f))
+                        OutlinedTextField(addMountPort,
+                            { addMountPort = it.filter { c -> c.isDigit() }.take(5) },
+                            label = { Text("端口（可不填）") },
+                            placeholder = {
+                                Text("例：" + mobileMountExamplePort(
+                                    addMountType, addMountScheme))
+                            },
+                            supportingText = {
+                                Text("例：" + mobileMountExamplePort(
+                                    addMountType, addMountScheme) +
+                                    "，可不填；不填使用该端口")
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number
+                            ),
+                            modifier = Modifier.width(132.dp))
+                    }
+                    // 实际生效协议+端口明文常显（不显示主机地址）。
+                    val effectivePort = mobileMountEffectivePort(
+                        addMountType, addMountScheme, addMountPort)
+                    Text(
+                        "将使用：" + addMountScheme.uppercase() + " · 端口 " +
+                            (effectivePort?.toString() ?: "不正确（1–65535）") +
+                            (if (addMountPort.isBlank() && effectivePort != null)
+                                "（默认）" else "") +
+                            (if (addMountType == "绿联云" ||
+                                (addMountScheme == "https" &&
+                                    mountSpec.pathKind !=
+                                    MobileMountPathKind.WEBDAV)
+                            ) " · 证书校验" +
+                                (if (formVerifyCert) "开" else "关")
+                            else "") +
+                            (if (addMountSuffix.isNotBlank())
+                                " · 含已保存路径后缀（打码）" else ""),
+                        color = glass.accent, fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    when (mountSpec.pathKind) {
+                        MobileMountPathKind.WEBDAV -> OutlinedTextField(
+                            addMountPath, { addMountPath = it },
+                            label = { Text("挂载路径（可不填，留空自动识别）") },
+                            placeholder = { Text("留空自动识别（先根目录再 /dav）") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                        MobileMountPathKind.JELLYFIN_BASE -> OutlinedTextField(
+                            addMountPath, { addMountPath = it },
+                            label = { Text("基础路径（可不填）") },
+                            placeholder = { Text("例：/jellyfin（反向代理子路径）") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                        MobileMountPathKind.SMB_SHARE -> OutlinedTextField(
+                            addMountPath, { addMountPath = it },
+                            label = { Text("共享名") },
+                            placeholder = { Text("例：Movies") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                        MobileMountPathKind.NONE -> Unit
+                    }
+                    OutlinedTextField(addMountUser, { addMountUser = it },
+                        label = {
+                            Text(if (mountSpec.usernameRequired) "账号 *"
+                            else "账号（可不填）")
+                        },
                         singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(addMountPass, { addMountPass = it },
                         label = {
-                            Text(if (mountSpec.passwordOptional) "密码（可不填）" else "密码")
+                            Text(if (mountSpec.passwordRequired) "密码 *"
+                            else "密码（可不填）")
                         },
-                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        visualTransformation = if (addMountShowPass) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            TextButton(
+                                onClick = { addMountShowPass = !addMountShowPass }
+                            ) {
+                                Text(if (addMountShowPass) "隐藏" else "显示",
+                                    color = glass.accent, fontSize = 13.sp)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth())
-                    if (addMountType == "绿联云") {
+                    if (addMountType == "绿联云" ||
+                        (addMountScheme == "https" &&
+                            mountSpec.pathKind != MobileMountPathKind.WEBDAV &&
+                            !mountSpec.probeOnly)
+                    ) {
                         Row(modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("证书校验", color = glass.textPrimary, fontSize = 14.sp)
+                                Text("证书校验：" +
+                                    (if (formVerifyCert) "开" else "关"),
+                                    color = glass.textPrimary, fontSize = 14.sp)
+                                if (!formVerifyCert) {
+                                    Text("已关闭：自签证书可连接，但有中间人风险",
+                                        color = Color(0xFFFCA5A5), fontSize = 12.sp)
+                                }
                             }
                             Switch(checked = formVerifyCert,
                                 onCheckedChange = { formVerifyCert = it })
                         }
                     }
+                    if (mountFormError != null && !mountSpec.probeOnly &&
+                        (addMountUrl.isNotBlank() || addMountUser.isNotBlank() ||
+                            addMountPass.isNotEmpty() || addMountPort.isNotBlank())
+                    ) {
+                        Text(mountFormError, color = Color(0xFFFCA5A5),
+                            fontSize = 12.sp)
+                    }
                 }
-                if (addMountType == "本地影片" && editingMountKey != null) {
+                if (mountSpec.isLocal && editingMountKey != null) {
                     Text("编辑本地挂载只改名称；换文件夹请删除后重新添加。",
                         color = glass.textSecondary, fontSize = 12.sp)
                 }
@@ -3496,7 +3729,7 @@ item {
                     verticalAlignment = Alignment.CenterVertically) {
                     Button(
                         onClick = { saveMountForm() },
-                        enabled = addMountType != "SMB"
+                        enabled = mountFormError == null
                     ) {
                         Text(when {
                             addMountType == "SMB" -> "SMB 未接通"
@@ -3508,13 +3741,15 @@ item {
                         })
                     }
                     if (addMountType == "WebDAV") {
-                        TextButton(onClick = {
-                            if (addMountUrl.isBlank()) {
-                                onNotice("请输入服务器地址")
-                            } else {
+                        TextButton(
+                            enabled = mountFormError == null,
+                            onClick = {
                                 val mount = WebDavMount(
-                                    mobileMountUrlWithDefaults("WebDAV", addMountUrl),
-                                    addMountPath.trim().ifBlank { "/dav" },
+                                    mobileMountBuildUrl(
+                                        addMountType, addMountScheme, addMountUrl,
+                                        addMountPort, addMountPath
+                                    ),
+                                    addMountPath.trim(),
                                     addMountUser.trim(), addMountPass, addMountName.trim()
                                 )
                                 scope.launch {
@@ -3527,7 +3762,7 @@ item {
                                     }
                                 }
                             }
-                        }) { Text("测试连接", color = glass.accent) }
+                        ) { Text("测试连接", color = glass.accent) }
                     }
                     if (editingMountKey != null) {
                         TextButton(onClick = {
@@ -3550,8 +3785,8 @@ item {
                 if (store.webDav.serverUrl.isNotBlank()) {
                     MobileMountListRow(
                         glass = glass,
-                        title = "WebDAV · " + store.webDav.name
-                            .ifBlank { hostLabel(store.webDav.serverUrl) },
+                        title = "WebDAV" + store.webDav.name
+                            .let { if (it.isBlank()) "" else " · $it" },
                         subtitle = SecurityUtils.redactUrl(
                             store.webDav.serverUrl + store.webDav.path
                         ),
@@ -3576,8 +3811,8 @@ item {
                 if (store.mediaServer.serverUrl.isNotBlank()) {
                     MobileMountListRow(
                         glass = glass,
-                        title = store.mediaServer.type + " · " + store.mediaServer.name
-                            .ifBlank { hostLabel(store.mediaServer.serverUrl) },
+                        title = store.mediaServer.type + store.mediaServer.name
+                            .let { if (it.isBlank()) "" else " · $it" },
                         subtitle = SecurityUtils.redactUrl(store.mediaServer.serverUrl) +
                             if (store.mediaServer.token.isNotBlank()) " · 已登录" else " · 未登录",
                         enabled = store.mediaServer.enabled,
@@ -3601,7 +3836,8 @@ item {
                 store.extraWebDavMounts.forEachIndexed { index, mount ->
                     MobileMountListRow(
                         glass = glass,
-                        title = "WebDAV · " + mount.name.ifBlank { hostLabel(mount.serverUrl) },
+                        title = "WebDAV" + mount.name
+                            .let { if (it.isBlank()) "" else " · $it" },
                         subtitle = SecurityUtils.redactUrl(mount.serverUrl + mount.path),
                         enabled = mount.enabled,
                         onToggle = { enabled ->
@@ -3620,8 +3856,8 @@ item {
                 store.extraMediaServers.forEachIndexed { index, mount ->
                     MobileMountListRow(
                         glass = glass,
-                        title = mount.type + " · " + mount.name
-                            .ifBlank { hostLabel(mount.serverUrl) },
+                        title = mount.type + mount.name
+                            .let { if (it.isBlank()) "" else " · $it" },
                         subtitle = SecurityUtils.redactUrl(mount.serverUrl),
                         enabled = mount.enabled,
                         onToggle = { enabled ->

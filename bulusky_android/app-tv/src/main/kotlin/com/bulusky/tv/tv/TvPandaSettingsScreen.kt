@@ -335,15 +335,28 @@ private fun Modifier.setSurface(focused: Boolean, hovered: Boolean, radiusDp: In
 /** 弹窗/覆盖层初始焦点：requestFocus 返回 false 不抛错，旧写法 runCatching
  *  吞掉失败且多为单发/无条件连发，焦点根本没落进弹窗时取消/删除看起来
  *  都没焦点（或连发把焦点从删除拽回取消）。这里验返回值重试、成功即停，
- *  不与用户后续方向键抢焦点。须在 Dialog 内容/覆盖层内调用。 */
+ *  不与用户后续方向键抢焦点。须在 Dialog 内容/覆盖层内调用。
+ *  [isFocused] 非空时以控件真实焦点状态为准（删除确认等危险弹窗）：
+ *  requestFocus 返回 true 但焦点被下层恢复逻辑抢走/未真正落入时
+ *  继续重试，直到控件报告已聚焦或超时——只验返回值曾出现
+ *  「取消/删除都看不见焦点」的复发。用户一旦把焦点移到弹窗内
+ *  其他控件，[isFocused] 目标失焦但本效应已结束，不会拽回。 */
 @Composable
-internal fun TvDialogInitialFocus(requester: FocusRequester, key: Any? = Unit) {
+internal fun TvDialogInitialFocus(
+    requester: FocusRequester,
+    key: Any? = Unit,
+    isFocused: (() -> Boolean)? = null
+) {
     LaunchedEffect(key, requester) {
-        repeat(24) {
-            if (runCatching { requester.requestFocus() }.getOrDefault(false)) {
-                return@LaunchedEffect
-            }
+        // 先等一帧让 Dialog 窗口/覆盖层完成组合与附着。
+        delay(50L)
+        repeat(40) {
+            if (isFocused?.invoke() == true) return@LaunchedEffect
+            val requested = runCatching { requester.requestFocus() }
+                .getOrDefault(false)
+            if (requested && isFocused == null) return@LaunchedEffect
             delay(50L)
+            if (isFocused?.invoke() == true) return@LaunchedEffect
         }
     }
 }
@@ -663,11 +676,16 @@ private fun SetConfirmDialog(
     onConfirm: () -> Unit
 ) {
     val cancelFocus = remember { FocusRequester() }
+    val confirmFocus = remember { FocusRequester() }
+    var cancelFocused by remember { mutableStateOf(false) }
     Dialog(onDismissRequest = onCancel) {
-        TvDialogInitialFocus(cancelFocus)
+        // 默认焦点取消且以真实焦点状态验证落入，不只验返回值。
+        TvDialogInitialFocus(cancelFocus, isFocused = { cancelFocused })
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            // 实心卡片：旧 alpha=0.78 让底层页面文字/按钮透出，
+            // 与弹窗内容重叠且焦点落点难辨。
+            color = Color(0xFF1A2130),
             modifier = Modifier.width(440.dp).tvDialogFocusTrap()
         ) {
             Column(modifier = Modifier.padding(22.dp)) {
@@ -679,7 +697,11 @@ private fun SetConfirmDialog(
                     PandaPillButton(
                         label = "取消",
                         highlighted = false,
-                        modifier = Modifier.focusRequester(cancelFocus),
+                        modifier = Modifier.focusRequester(cancelFocus)
+                            .onFocusChanged { cancelFocused = it.isFocused }
+                            .focusProperties {
+                                right = confirmFocus; next = confirmFocus
+                            },
                         onClick = onCancel
                     )
                     Spacer(modifier = Modifier.width(12.dp))
@@ -687,6 +709,10 @@ private fun SetConfirmDialog(
                         label = confirmLabel,
                         highlighted = !isDanger,
                         isDanger = isDanger,
+                        modifier = Modifier.focusRequester(confirmFocus)
+                            .focusProperties {
+                                left = cancelFocus; previous = cancelFocus
+                            },
                         onClick = onConfirm
                     )
                 }
@@ -1473,7 +1499,7 @@ private fun SubscriptionContent(
                 modifier = Modifier
                     .tvDialogFocusTrap()
                     .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xFF1A2130).copy(alpha = 0.78f))
+                    .background(Color(0xFF1A2130))
                     .padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -1623,7 +1649,7 @@ private fun SourceFormDialog(
         TvDialogInitialFocus(firstFieldFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            color = Color(0xFF1A2130),
             modifier = Modifier.width(620.dp).tvDialogFocusTrap()
         ) {
             Column(
@@ -1813,7 +1839,7 @@ private fun CapsuleMenuDialog(
         TvDialogInitialFocus(firstFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            color = Color(0xFF1A2130),
             modifier = Modifier.width(420.dp).tvDialogFocusTrap()
         ) {
             Column(
@@ -1883,7 +1909,7 @@ private fun DuplicateSourceDialog(
         TvDialogInitialFocus(cancelFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            color = Color(0xFF1A2130),
             modifier = Modifier.width(520.dp).tvDialogFocusTrap()
         ) {
             Column(modifier = Modifier.padding(28.dp)) {
@@ -2569,14 +2595,14 @@ private fun MountsContent(
         TvDialogInitialFocus(renameFocus, entry.id)
         Box(
             modifier = Modifier.fillMaxSize()
-                .background(Color(0x99000000))
+                .background(Color(0xE6000000))
                 .tvDialogFocusTrap(),
             contentAlignment = Alignment.Center
         ) {
             Column(
                 modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF1A2130).copy(alpha = 0.78f))
+                    .background(Color(0xFF1A2130))
                     .padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -2931,7 +2957,7 @@ private fun ChannelManagerScreen(
             TvDialogInitialFocus(firstFocus)
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = Color(0xFF1A2130).copy(alpha = 0.78f),
+                color = Color(0xFF1A2130),
                 modifier = Modifier.width(440.dp).tvDialogFocusTrap()
             ) {
                 Column(
@@ -3146,7 +3172,7 @@ private fun PandaUpdateConfirmDialog(
         TvDialogInitialFocus(cancelFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            color = Color(0xFF1A2130),
             modifier = Modifier.width(480.dp).tvDialogFocusTrap()
         ) {
             Column(modifier = Modifier.padding(28.dp)) {
@@ -4214,6 +4240,35 @@ fun TvPandaSettingsScreen(
                                             )
                                         }
                                     )
+                                    var languageChoice by remember {
+                                        mutableStateOf(TvLanguage.manualChoice(context))
+                                    }
+                                    SetChipRow(
+                                        title = "页面语言",
+                                        options = listOf(
+                                            "跟随系统", "简体中文", "English"
+                                        ),
+                                        selectedIndex = when (languageChoice) {
+                                            "zh" -> 1
+                                            "en" -> 2
+                                            else -> 0
+                                        },
+                                        onSelect = { index ->
+                                            val choice = when (index) {
+                                                1 -> "zh"
+                                                2 -> "en"
+                                                else -> "auto"
+                                            }
+                                            languageChoice = choice
+                                            TvLanguage.setManualChoice(context, choice)
+                                        }
+                                    )
+                                    Text(
+                                        text = "手动选择后永久记住，不随网络出口变化；" +
+                                            "跟随系统时按设备系统语言，分类名随页面语言显示",
+                                        color = SetTextSub,
+                                        fontSize = 13.sp
+                                    )
                                     Text(
                                         text = "桌面图标固定星空版（系统限制，应用内切换不改变桌面图标）",
                                         color = SetTextSub,
@@ -4595,8 +4650,7 @@ fun TvPandaSettingsScreen(
                                 }
                             }
                             SettingsCategory.DONATION -> {
-                                val isChinese = Locale.getDefault().language
-                                    .startsWith("zh", ignoreCase = true)
+                                val isChinese = TvLanguage.isChinese(context)
                                 var donationFocused by remember {
                                     mutableStateOf(false)
                                 }

@@ -701,10 +701,10 @@ class Media3PlayerAdapter(
                 minCapMs = 6_000; targetBytes = 64 * 1024 * 1024
             }
             heapMb <= 384 -> {
-                minCapMs = 10_000; targetBytes = 112 * 1024 * 1024
+                minCapMs = 10_000; targetBytes = 96 * 1024 * 1024
             }
             else -> {
-                minCapMs = 12_000; targetBytes = 160 * 1024 * 1024
+                minCapMs = 12_000; targetBytes = 96 * 1024 * 1024
             }
         }
         val durations = intArrayOf(
@@ -718,10 +718,13 @@ class Media3PlayerAdapter(
             .setLoadControl(
                 DefaultLoadControl.Builder()
                     .setBufferDurationsMs(durations[0], durations[1], durations[2], durations[3])
-                    // 高码率片源按字节上限会先于时长触顶导致反复
-                    // 重缓冲；以时长阈值为准，字节上限按堆分档。
+                    // 裁定口径（2026-12-31）：prioritizeTime 关闭、
+                    // 字节上限 48/96MB 分档。true 时无视字节上限
+                    // 一路加载到 maxBuffer 时长，高码率直播堆内存
+                    // 与 GC 抖动、带宽突发抢占，是流畅度回归嫌疑；
+                    // minBuffer 内仍保时长下限，不牺牲抗抖动。
                     .setTargetBufferBytes(targetBytes)
-                    .setPrioritizeTimeOverSizeThresholds(true)
+                    .setPrioritizeTimeOverSizeThresholds(false)
                     .build()
             )
             .build()

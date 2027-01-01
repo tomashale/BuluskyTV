@@ -319,6 +319,8 @@ class TvMainActivity : ComponentActivity() {
     }
 
     private var pendingSyncConfirmation by mutableStateOf<PendingSyncConfirmation?>(null)
+    // 退出提示走液态玻璃浮层，不用系统白胶囊 Toast。
+    private var exitHintVisible by mutableStateOf(false)
 
     private fun resolveSyncConfirmation(approved: Boolean) {
         val pending = pendingSyncConfirmation ?: return
@@ -724,6 +726,31 @@ class TvMainActivity : ComponentActivity() {
                                 onReject = { resolveSyncConfirmation(false) }
                             )
                         }
+                        if (exitHintVisible) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.BottomCenter
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(bottom = 56.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(
+                                            Color.White.copy(alpha = 0.14f)
+                                        )
+                                        .padding(
+                                            horizontal = 22.dp,
+                                            vertical = 10.dp
+                                        )
+                                ) {
+                                    Text(
+                                        "再按一次返回键退出 Bulusky",
+                                        color = Color.White,
+                                        fontSize = 15.sp
+                                    )
+                                }
+                            }
+                        }
                         if (splashIntroVisible) {
                             TvSplashIntroOverlay(
                                 logoStyle = splashLogoStyle,
@@ -816,7 +843,10 @@ class TvMainActivity : ComponentActivity() {
                 if (repeat > 0) return true
                 if (onHandleBackNavigation?.invoke() == true) return true
                 if (!remoteControlHelper.shouldExitOnBack()) {
-                    Toast.makeText(this, "再按一次返回键退出 Bulusky", Toast.LENGTH_SHORT).show()
+                    exitHintVisible = true
+                    mainHandler.postDelayed(
+                        { exitHintVisible = false }, 2000L
+                    )
                     return true
                 }
                 return super.onKeyDown(keyCode, event)
@@ -1423,10 +1453,17 @@ private fun TvLiveExperienceScreen(
     // 两者皆无返回空（归「未分类」）。分类表与筛选共用同一口径，
     // 禁止一处看 group、一处看 groupTitle 导致分类有按钮点开为空。
     fun tvEffectiveGroup(ch: TvChannelItem): String {
+        // 显示名归一：内部/英文枚举不露给用户（Undefined 等归未分类，
+        // General/News/Entertainment 等映射中文并合并计数）；原始
+        // group-title 保留在数据层不改写。仅整串精确匹配，不动用户
+        // 自定义分组名。
+        val uiLanguage = TvLanguage.resolved(context)
+        fun normalize(v: String): String =
+            TvLanguage.localizeCategory(v, uiLanguage)
         fun real(v: String?): String = v?.trim()?.takeIf {
             it.isNotEmpty() && it != "默认分组" && it != "全部频道" &&
                 it != "未分类"
-        }.orEmpty()
+        }?.let { normalize(it) }.orEmpty()
         return real(ch.group).ifEmpty { real(ch.groupTitle) }
     }
     fun fixedCategoryOf(ch: TvChannelItem): Set<String> {
@@ -1464,6 +1501,15 @@ private fun TvLiveExperienceScreen(
             listOf("全部") + realGroups.take(40) +
                 if (hasUngrouped) listOf("未分类") else emptyList()
         }
+    }
+
+    // 线路索引：频道表发布时一次建好。旧 routesFor 每次全表扫
+    // 11204 条且逐条克隆死线路表，台卡组合/选线/菜单反复调用
+    // 在主线程抢 CPU，是直播列表与起播变卡的实锤嫌疑之一。
+    val routesByKey = remember(channelsVersion) {
+        allChannels.groupBy { ch ->
+            ch.routeKeyOverride.ifBlank { ch.tvgId.ifBlank { ch.name }.lowercase() }
+        }.mapValues { (_, list) -> list.distinctBy { it.url } }
     }
 
     // 国家/语言二级钻取（v16 组D）：只从真实频道名/分组关键词归类，
@@ -2113,11 +2159,18 @@ private fun TvLiveExperienceScreen(
     fun channelRouteKey(ch: TvChannelItem): String =
         ch.routeKeyOverride.ifBlank { ch.tvgId.ifBlank { ch.name }.lowercase() }
     fun routesFor(ch: TvChannelItem): List<TvChannelItem> {
-        val key = channelRouteKey(ch)
-        val all = allChannels.filter { channelRouteKey(it) == key }
-            .distinctBy { it.url }
-        val alive = all.filter { !isRoutePruned(it.url) }
-        return (alive.ifEmpty { all }).ifEmpty { listOf(ch) }
+        val all = routesByKey[channelRouteKey(ch)].orEmpty()
+        if (all.isEmpty()) return listOf(ch)
+        // 死线路表只取一次快照，不再逐条克隆整表。
+        val prune = prefs.getBoolean("pref_dead_route_prune", true)
+        if (!prune) return all
+        val dead = deadRouteMap()
+        val nowMs = System.currentTimeMillis()
+        val alive = all.filter { route ->
+            val e = dead[route.url]
+            e == null || e[0] < 3 || nowMs >= e[1]
+        }
+        return alive.ifEmpty { all }
     }
     /** 频道在直播「全部」合并列表中的下标（搜索/收藏点播回直播定位）。 */
     fun liveIndexOf(ch: TvChannelItem): Int {
@@ -2598,6 +2651,22 @@ private fun TvLiveExperienceScreen(
         routeProbeJob?.cancel()
         routeProbeJob = mainScope.launch {
             if (delayMs > 0) delay(delayMs)
+            // 首帧未出/缓冲余量不足时不测速：探测与其余线路连接
+            // 与正在起播的流抢带宽和连接，是“刷不出来/反复缓冲”
+            // 的嫌疑之一。等 READY 且预加载余量 >=3s 再测，
+            // 最多等 20s（超时仍测，供失败切换，不无限拖）。
+            var waitedMs = 0L
+            while (waitedMs < 20_000L) {
+                val exo = runCatching {
+                    playerAdapter.getOrCreatePlayer()
+                }.getOrNull() ?: break
+                val ready = exo.playbackState == Player.STATE_READY
+                val aheadMs = (exo.bufferedPosition -
+                    exo.currentPosition).coerceAtLeast(0L)
+                if (ready && aheadMs >= 3_000L) break
+                delay(500L)
+                waitedMs += 500L
+            }
             TvRouteSpeedTester.probeAll(
                 routes.map { it.url to it.headers },
                 excludeUrl = excludeUrl
@@ -2921,12 +2990,18 @@ private fun TvLiveExperienceScreen(
                                 )
                             }
                             var effectiveMount = mount
-                            if (result.resolvedPath.isNotBlank() &&
-                                result.resolvedPath.trimEnd('/') !=
-                                mount.path.trimEnd('/')
+                            // 探测最终路径回写落盘：留空探测到根目录 /
+                            // 也要写回（旧 trimEnd 比较会把 / 与留空判等漏写）。
+                            val resolvedConfig = result.resolvedPath
+                                .takeIf { it.isNotBlank() }
+                                ?.let {
+                                    mount.toWebDavConfig()
+                                        .withResolvedPath(it)
+                                }
+                            if (resolvedConfig != null &&
+                                resolvedConfig.path != mount.path.trim()
                             ) {
-                                val resolved = mount.toWebDavConfig()
-                                    .withResolvedPath(result.resolvedPath)
+                                val resolved = resolvedConfig
                                 effectiveMount = mount.copy(
                                     serverUrl = resolved.serverUrl,
                                     path = resolved.path,
@@ -3323,12 +3398,25 @@ private fun TvLiveExperienceScreen(
         if (type == TvMountType.LOCAL || type == TvMountType.SMB) {
             return "该类型不能扫码添加，请在电视上手动添加"
         }
+        // 路径口径：WebDAV 留空保持留空，扫描探测（先 / 后 /dav）
+        // 后回写真实路径；媒体服务器恰为 /dav 属旧默认泄漏，清空；
+        // 其他填写值原样保留。绝不给任何类型预填 /dav。
+        val effectivePath = if (type.isMediaServer &&
+            request.path.trim() == "/dav"
+        ) "" else request.path.trim()
         val current = TvMountStore.load(context)
         val duplicate = current.any {
             it.type == type &&
                 it.serverUrl.trimEnd('/') == request.address.trimEnd('/') &&
-                it.path.trimEnd('/').ifBlank { "/dav" } ==
-                    request.path.trimEnd('/').ifBlank { "/dav" } &&
+                // WebDAV 一侧留空=未探测，与已探测的 / 或 /dav 视为同源。
+                (it.path.trim().trimEnd('/') ==
+                    effectivePath.trimEnd('/') ||
+                    (type == TvMountType.WEBDAV &&
+                        (it.path.isBlank() || effectivePath.isBlank()) &&
+                        it.path.trim().trimEnd('/') in
+                        setOf("", "/dav") &&
+                        effectivePath.trimEnd('/') in
+                        setOf("", "/dav"))) &&
                 it.username == request.username
         }
         if (duplicate) return "该挂载已存在，无需重复添加"
@@ -3336,13 +3424,15 @@ private fun TvLiveExperienceScreen(
             type = type,
             name = request.name,
             serverUrl = request.address,
-            path = request.path.ifBlank { "/dav" },
+            path = effectivePath,
             username = request.username,
             password = request.password,
             verifyCert = request.verifyCert
         )
         if (!TvMountStore.save(context, current + mount)) {
-            return "电视保存挂载失败，旧挂载已保留，请检查后重试"
+            // 保存层必填/加密失败原因回显手机页（文案不含地址凭据）。
+            return TvMountStore.lastSaveError
+                ?: "电视保存挂载失败，旧挂载已保留，请检查后重试"
         }
         uiHandler.post {
             refreshMountEntries()
@@ -3598,7 +3688,7 @@ private fun TvLiveExperienceScreen(
         ): TvChannelItem {
             val cleanName = name.trim()
                 .ifEmpty { tvgId.trim() }
-                .ifEmpty { "频道 ${index + 1}" }
+                .ifEmpty { "未命名频道" }
             val realGroup = group.trim().takeIf {
                 it.isNotEmpty() && it != "默认分组" && it != "全部频道" &&
                     it != "未分类"
@@ -10449,12 +10539,17 @@ private fun TvLiveExperienceScreen(
 
 // tvg-logo 台标内存缓存（真实订阅台标；失败缓存 null 不反复请求，首字占位）
 private val tvLogoCache = mutableMapOf<String, Bitmap?>()
+// 台标并发闸：可见台卡几十张同时拉图与直播流抢带宽/连接，
+// 限 4 并发；解码降采样到台卡实际尺寸量级，防大图占堆。
+private val tvLogoGate = kotlinx.coroutines.sync.Semaphore(4)
 
 private suspend fun loadTvChannelLogo(url: String, headers: Map<String, String>): Bitmap? {
     synchronized(tvLogoCache) {
         if (tvLogoCache.containsKey(url)) return tvLogoCache[url]
     }
-    val bmp = withContext(Dispatchers.IO) {
+    tvLogoGate.acquire()
+    val bmp = try {
+        withContext(Dispatchers.IO) {
         runCatching {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6_000
@@ -10465,11 +10560,30 @@ private suspend fun loadTvChannelLogo(url: String, headers: Map<String, String>)
             }
             try {
                 if (conn.responseCode !in 200..299) null
-                else conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                else conn.inputStream.use { input ->
+                    val bytes = input.readBytes()
+                    val bounds = BitmapFactory.Options()
+                        .apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(
+                        bytes, 0, bytes.size, bounds
+                    )
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 128 &&
+                        bounds.outHeight / (sample * 2) >= 96
+                    ) sample *= 2
+                    BitmapFactory.decodeByteArray(
+                        bytes, 0, bytes.size,
+                        BitmapFactory.Options()
+                            .apply { inSampleSize = sample }
+                    )
+                }
             } finally {
                 conn.disconnect()
             }
         }.getOrNull()
+        }
+    } finally {
+        tvLogoGate.release()
     }
     synchronized(tvLogoCache) { tvLogoCache[url] = bmp }
     return bmp
@@ -10619,6 +10733,8 @@ private fun TvFocusChip(
     bare: Boolean = false,
     // 分类胶囊限宽：长 group-title 截断省略，不再一颗按钮占半屏。
     maxLabelWidthDp: Int? = null,
+    // 分类胶囊：焦点靠放大+提亮，不用描边硬框，底高透明。
+    noBorderFocus: Boolean = false,
     onFocused: () -> Unit = {},
     onPreviewKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean =
         { false }
@@ -10636,11 +10752,15 @@ private fun TvFocusChip(
                 } else Modifier
             )
             .graphicsLayer {
-                val sc = if (focused) 1.05f else 1f; scaleX = sc; scaleY = sc
+                val sc = if (focused) {
+                    if (noBorderFocus) 1.10f else 1.05f
+                } else 1f; scaleX = sc; scaleY = sc
             }
             .clip(RoundedCornerShape(radius.dp))
             .background(
                 when {
+                    focused && noBorderFocus ->
+                        TvAccentCyan.copy(alpha = 0.45f)
                     focused -> TvAccentCyan.copy(alpha = 0.32f)
                     bare -> Color.Transparent
                     selected -> TvAccentCyan.copy(alpha = 0.16f)
@@ -10649,8 +10769,9 @@ private fun TvFocusChip(
                 }
             )
             .border(
-                width = if (focused) 2.5.dp else 0.dp,
-                color = if (focused) TvAccentCyan else Color.Transparent,
+                width = if (focused && !noBorderFocus) 2.5.dp else 0.dp,
+                color = if (focused && !noBorderFocus) TvAccentCyan
+                    else Color.Transparent,
                 shape = RoundedCornerShape(radius.dp)
             )
             .hoverable(interaction)
@@ -10738,7 +10859,25 @@ private fun TvSplashIntroOverlay(logoStyle: String, onFinished: () -> Unit) {
             0.542f to 0.584f, 0.594f to 0.695f, 0.702f to 0.786f,
             0.793f to 0.894f, 0.894f to 1.000f
         )
-        Box(modifier = Modifier.fillMaxWidth(0.72f).widthIn(max = 560.dp)) {
+        // 星空素材为无透明通道的烘焙底图，按经典区间切片必出
+        // 竖接缝+霜状矩形底衬：星空版整图淡入不切片（逐字母需
+        // 透明底高清素材重做，残留明示）；经典版离散逐字母。
+        if (logoStyle != "classic") {
+            Image(
+                painter = painterResource(id = logoRes),
+                contentDescription = "Bulusky",
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                modifier = Modifier.widthIn(max = 560.dp)
+                    .fillMaxWidth(0.72f)
+                    .graphicsLayer {
+                        alpha = progress.value.coerceIn(0f, 1f)
+                        val sc = 0.97f + 0.03f * progress.value
+                        scaleX = sc; scaleY = sc
+                    }
+            )
+        } else Box(
+            modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(0.72f)
+        ) {
             slices.forEachIndexed { index, (startFrac, endFrac) ->
                 val slotStart = index / slices.size.toFloat()
                 val slotFade = 0.6f / slices.size
@@ -11205,6 +11344,8 @@ private fun TvLiveBottomBar(
                     label = cat,
                     selected = selectedCategory == cat,
                     compact = true,
+                    bare = true,
+                    noBorderFocus = true,
                     maxLabelWidthDp = 168,
                     onClick = { onCategory(cat) }
                 )
@@ -11217,6 +11358,8 @@ private fun TvLiveBottomBar(
                         label = sub,
                         selected = selectedSubCategory == sub,
                         compact = true,
+                        bare = true,
+                        noBorderFocus = true,
                         maxLabelWidthDp = 168,
                         onClick = { onSubCategory(sub) }
                     )

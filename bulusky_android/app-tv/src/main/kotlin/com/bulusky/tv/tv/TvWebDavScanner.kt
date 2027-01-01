@@ -56,14 +56,17 @@ import org.xmlpull.v1.XmlPullParser
 
 /**
  * WebDAV 配置。地址规范化规则（扫描器侧防御性处理，与挂载表单约定一致）：
- * - 默认路径 /dav 保留；粘贴完整 URL（如带 /movies 路径）时拆服务器+路径，
+ * - 路径可选、默认留空：留空时探测先试根目录 /、再试 /dav（见 probeRoot），
+ *   成功路径由上层回写保存；用户填写/粘贴的显式路径优先试；
+ * - 粘贴完整 URL（如带 /movies 路径）时拆服务器+路径，显式路径为准、
  *   不重复拼 /dav；webdav:// 按 http、davs:// 按 https 解析；
  * - 地址内嵌 userinfo 拆到账号密码字段，根 URL 不带凭据；
  * - 显式路径做规范化：补前导斜杠、折叠 // 与 ./..、中文/空格百分号编码。
  */
 data class TvWebDavConfig(
     val serverUrl: String = "",
-    val path: String = "/dav",
+    /** 可选路径，默认留空待探测（先 / 后 /dav）；填写则优先试填写值。 */
+    val path: String = "",
     val username: String = "",
     val password: String = "",
     /** HTTPS 证书校验开关：false 时扫描/海报真跳过证书链与主机名校验（有中间人风险）。 */
@@ -132,7 +135,8 @@ data class TvWebDavConfig(
         val serverPath = normalizeDavPath(uri.rawPath.orEmpty())
         val explicit = if (explicitPath.isBlank()) "" else normalizeDavPath(explicitPath)
         val rootPath = when {
-            // 粘贴完整 URL 且路径栏是默认值 /dav：以粘贴路径为准，不重复拼。
+            // 地址内嵌显式路径（智能粘贴完整 URL）优先：路径栏留空或
+            // 仍是旧默认 /dav 时以粘贴路径为准，不重复拼、不被 /dav 覆盖。
             serverPath != "/" && (explicit.isEmpty() || explicit == "/dav/") -> serverPath
             serverPath != "/" && explicit.isNotEmpty() &&
                 (serverPath == explicit || serverPath.endsWith(explicit)) -> serverPath
@@ -140,14 +144,15 @@ data class TvWebDavConfig(
             serverPath != "/" && explicit.isNotEmpty() ->
                 normalizeDavPath(serverPath.trimEnd('/') + explicit)
             explicit.isNotEmpty() -> explicit
-            else -> "/dav/"
+            // 路径留空：先试根目录 /，路径类失败再由 probeRoot 试 /dav。
+            else -> "/"
         }
         return Target(origin, rootPath, user, pass, verifyCert)
     }
 
     fun buildRootUrl(): String = normalizedTarget()?.rootUrl.orEmpty()
 
-    /** 规范化后的实际路径（如 /dav/），地址不合法时为空。 */
+    /** 规范化后的首试路径（填写值/粘贴路径，留空为 /），地址不合法时为空。 */
     fun effectivePath(): String = normalizedTarget()?.path.orEmpty()
 
     /** 用探测到的成功路径生成新配置（供上层自动填回表单并保存）。 */
@@ -314,7 +319,7 @@ enum class TvWebDavScanStatus { SUCCESS, PARTIAL, FAILED }
 data class TvWebDavScanResult(
     val items: List<TvMediaItem>,
     val diagnostic: TvWebDavDiagnostic = TvWebDavDiagnostic(),
-    /** 实际成功的根路径（默认 /dav 失败探测到其他根时为探测结果）。 */
+    /** 实际成功的根路径（首试失败探测到其他根时为探测结果，上层回写保存）。 */
     val resolvedPath: String = "",
     val scannedDirs: Int = 0,
     val failedDirs: Int = 0,
@@ -598,7 +603,7 @@ object TvWebDavScanner {
                         val o = org.json.JSONObject(plain)
                         TvWebDavConfig(
                             serverUrl = o.optString("serverUrl", ""),
-                            path = o.optString("path", "/dav").ifBlank { "/dav" },
+                            path = o.optString("path", ""),
                             username = o.optString("username", ""),
                             password = o.optString("password", ""),
                             verifyCert = o.optBoolean("verifyCert", true)
@@ -610,10 +615,10 @@ object TvWebDavScanner {
         }
         val legacy = runCatching { TvWebDavConfig(
             serverUrl = sp.getString("server_url", "") ?: "",
-            path = sp.getString("path", "/dav") ?: "/dav",
+            path = sp.getString("path", "") ?: "",
             username = sp.getString("username", "") ?: "",
             password = sp.getString("password", "") ?: ""
-        ) }.getOrDefault(TvWebDavConfig("", "/dav", "", ""))
+        ) }.getOrDefault(TvWebDavConfig("", "", "", ""))
         // 旧明文读到后迁移为加密存储并删除全部明文键（含备份）。
         if (legacy.serverUrl.isNotBlank() || legacy.username.isNotBlank() ||
             legacy.password.isNotBlank()
@@ -632,7 +637,7 @@ object TvWebDavScanner {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val json = org.json.JSONObject()
             .put("serverUrl", cfg.serverUrl.trim())
-            .put("path", cfg.path.trim().ifEmpty { "/dav" })
+            .put("path", cfg.path.trim())
             .put("username", cfg.username.trim())
             .put("password", cfg.password)
             .put("verifyCert", cfg.verifyCert)
@@ -666,10 +671,12 @@ object TvWebDavScanner {
     }
 
     /**
-     * 连通性测试：默认 /dav 失败（404/405 等路径问题）时克制探测常见
-     * WebDAV 根（/、/webdav、/remote.php/dav/files/<用户>、/remote.php/webdav），
-     * 成功时回报 [TvWebDavTestResult.resolvedPath] 与可直接保存的
-     * [TvWebDavTestResult.resolvedConfig] 供上层自动填路径。
+     * 连通性测试（保存验证同走此路）：先试用户填写/粘贴的显式路径，
+     * 路径留空先试根目录 /；路径类失败（404/405 等）再依次试 /dav
+     * 与常见 WebDAV 根（/webdav、/remote.php/dav/files/<用户>、
+     * /remote.php/webdav）。成功时回报最终路径
+     * [TvWebDavTestResult.resolvedPath] 与可直接保存的
+     * [TvWebDavTestResult.resolvedConfig]，上层须回写表单并落盘展示。
      */
     suspend fun testConnectionDetailed(
         cfg: TvWebDavConfig,
@@ -692,10 +699,11 @@ object TvWebDavScanner {
                     TvWebDavTestResult(false, probe.diagnostic, target.path)
                 } else {
                     val resolvedPath = probe.resolvedPath
+                    // 最终路径始终明示（根目录写作 /），供表单回填核对。
                     val message = if (resolvedPath == target.path) {
-                        "WebDAV 连通成功"
+                        "WebDAV 连通成功，路径 $resolvedPath"
                     } else {
-                        "WebDAV 连通成功，已自动识别路径 $resolvedPath，请保存"
+                        "WebDAV 连通成功，已自动识别路径 $resolvedPath"
                     }
                     TvWebDavTestResult(
                         true,
@@ -725,8 +733,13 @@ object TvWebDavScanner {
     )
 
     /**
-     * 根路径确认：先试配置路径；路径类失败且当前是默认 /dav 时探测常见根。
-     * 认证/证书/超时失败不探测（换路径解决不了，只会拖慢并误导）。
+     * 根路径确认：先试配置路径（用户填写/智能粘贴显式路径优先；
+     * 留空时 normalizedTarget 已落到根目录 /）。路径类失败时依次
+     * 探测 / 与 /dav，再试其他常见 WebDAV 根，哪个通就用哪个，
+     * 成功路径经 RootProbe.resolvedPath 回报上层回写。
+     * 证书/超时/网络失败不探测（换路径解决不了）；401/403 也继续
+     * 探测其他根——根目录可能要网页登录返回 401，/dav 用同一凭据
+     * 却能通；候选 401/403 只记录不截断，全部不通才报认证问题。
      */
     private fun probeRoot(
         session: DavSession,
@@ -747,16 +760,23 @@ object TvWebDavScanner {
             )
         }
         val firstDiagnostic = diagnosticForResponse(first)
-        // 路径类失败才探测常见根：404/405/501、返回网页/空响应（地址指到了
-        // 门户页而非 DAV 根）、2xx 非目录数据。认证/证书/超时不探测。
-        val pathLikeFailure = first.code in listOf(404, 405, 501) ||
+        // 可换路径重试的失败才探测：404/405/501、401/403（该路径要
+        // 网页登录/无权限不代表其他根不通）、返回网页/空响应（地址
+        // 指到了门户页而非 DAV 根）、2xx 非目录数据。
+        val pathLikeFailure = first.code in listOf(401, 403, 404, 405, 501) ||
             firstDiagnostic.kind == TvWebDavErrorKind.NOT_WEBDAV ||
             firstDiagnostic.kind == TvWebDavErrorKind.EMPTY_RESPONSE ||
             (first.code in 200..299 && !isDavSuccess(first))
-        if (!pathLikeFailure || target.path != "/dav/") {
+        if (!pathLikeFailure) {
             return RootProbe(target.path, firstDiagnostic)
         }
-        for (candidate in candidateRootPaths(target.username)) {
+        // 探测顺序：根目录 / -> /dav -> 其他常见根（去重、跳过首试路径）。
+        // 留空即 / 首试、/dav 次试；填了路径则填写值首试、/ 与 /dav 兜底。
+        val candidates = (listOf("/", "/dav/") +
+            candidateRootPaths(target.username)).distinct()
+        var authDiagnostic: TvWebDavDiagnostic? = null
+        var authCandidate: String? = null
+        for (candidate in candidates) {
             if (candidate == target.path) continue
             val response = try {
                 propfind(session, target.origin + candidate, "0")
@@ -771,13 +791,21 @@ object TvWebDavScanner {
                     response.finalUrl
                 )
             }
-            if (response.code == 401 || response.code == 403) {
-                return RootProbe(candidate, diagnosticForResponse(response))
+            if ((response.code == 401 || response.code == 403) &&
+                authDiagnostic == null
+            ) {
+                authDiagnostic = diagnosticForResponse(response)
+                authCandidate = candidate
             }
+        }
+        // 全部候选不通：有认证类响应优先报认证问题（更可操作），
+        // 否则报路径未找到并说明已试范围。
+        if (authDiagnostic != null && authCandidate != null) {
+            return RootProbe(authCandidate, authDiagnostic)
         }
         return RootProbe(target.path, TvWebDavDiagnostic(
             TvWebDavErrorKind.PATH_NOT_FOUND,
-            "未找到 WebDAV 目录，请检查路径（常见为 /dav）；" +
+            "未找到 WebDAV 目录（已试填写路径、根目录与 /dav），请检查路径；" +
                 "原地址返回：${firstDiagnostic.message}",
             first.code
         ))
@@ -860,7 +888,7 @@ object TvWebDavScanner {
             )
             code in listOf(404) -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.PATH_NOT_FOUND,
-                "未找到 WebDAV 目录（HTTP 404），请检查路径（常见为 /dav）", code
+                "未找到 WebDAV 目录（HTTP 404），请检查路径", code
             )
             code in listOf(405, 501) -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.PATH_NOT_FOUND,
@@ -2263,7 +2291,7 @@ object TvWebDavScanner {
                 "鉴权失败（HTTP $code），请检查账号密码与权限", code)
             code == 404 -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.PATH_NOT_FOUND,
-                "未找到 WebDAV 目录（HTTP 404），请检查路径（常见为 /dav）", code)
+                "未找到 WebDAV 目录（HTTP 404），请检查路径", code)
             code == 429 -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.SERVER,
                 "请求过于频繁（HTTP 429），请稍后重试", code)

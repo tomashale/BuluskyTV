@@ -51,9 +51,25 @@ enum class TvMountType(val label: String) {
     UGREEN("绿联云"),
     SMB("SMB");
 
-    /** 新建表单默认值（协议/端口/路径）；老板定版：飞牛 HTTP 8005、极空间 HTTP 8021、绿联 HTTPS 9443。 */
-    val defaultScheme: String get() = if (this == UGREEN) "https" else "http"
-    val defaultPort: Int get() = when (this) {
+    /**
+     * 表单字段矩阵（单一口径，表单只读这里，不再各处特判）：
+     * 名称一律可选（留空自动）；地址必填（本地走 SAF 无地址字段）；
+     * 端口一律可选、只给示例不预填（见 [examplePort]），留空时
+     * 新建按示例端口生效、编辑已保存的隐式端口按协议默认生效；
+     * 切换协议绝不自动改端口字段。用户名：媒体服务必填，
+     * WebDAV/SMB 可选；密码：仅极空间必填，其余可选。
+     * 路径字段：仅 Jellyfin（Base URL）、WebDAV、SMB（共享名）显示；
+     * Emby/飞牛/极空间/绿联无路径字段（旧数据已有路径保存时原样保留）。
+     * 证书校验开关：绿联常显，其余类型仅 HTTPS（或已保存为关）时显示。
+     */
+    /** 默认协议：绿联 https、SMB smb、其余 http（WebDAV 裸主机按 http）。 */
+    val defaultScheme: String get() = when (this) {
+        UGREEN -> "https"
+        SMB -> "smb"
+        else -> "http"
+    }
+    /** 端口示例（表单标签常显、占位提示）；0 表示无类型示例，用协议默认 80/443。 */
+    val examplePort: Int get() = when (this) {
         FEINIU -> 8005
         ZSPACE -> 8021
         UGREEN -> 9443
@@ -61,10 +77,20 @@ enum class TvMountType(val label: String) {
         SMB -> 445
         else -> 0
     }
-    val defaultPath: String get() = if (this == WEBDAV) "/dav" else ""
-    /** 密码可选类型（飞牛/绿联定版）；其余媒体服务账号密码必填由表单校验。 */
-    val passwordOptional: Boolean get() = this == FEINIU || this == UGREEN || this == WEBDAV
+    /** 兼容旧调用名：语义同 [examplePort]，不是预填值。 */
+    val defaultPort: Int get() = examplePort
+    /**
+     * 新建表单路径默认值：一律留空。WebDAV 留空表示保存/扫描时自动探测
+     * （先根目录 /，再 /dav，见 TvWebDavScanner.probeRoot）；
+     * Jellyfin Base URL 可选、默认空，绝不预填 /dav 或 /jellyfin。
+     */
+    val defaultPath: String get() = ""
     val isMediaServer: Boolean get() = this in setOf(EMBY, JELLYFIN, FEINIU, ZSPACE, UGREEN)
+    val usernameRequired: Boolean get() = isMediaServer
+    val passwordRequired: Boolean get() = this == ZSPACE
+    val passwordOptional: Boolean get() = !passwordRequired
+    /** 是否显示路径/共享名字段（Emby 明确无路径字段）。 */
+    val showsPathField: Boolean get() = this in setOf(WEBDAV, JELLYFIN, SMB)
 }
 
 data class TvMount(
@@ -72,7 +98,8 @@ data class TvMount(
     val type: TvMountType = TvMountType.WEBDAV,
     val name: String = "",
     val serverUrl: String = "",
-    val path: String = "/dav",
+    /** 挂载路径：WebDAV 可留空待探测回写；媒体服务器默认空。 */
+    val path: String = "",
     val username: String = "",
     val password: String = "",
     val token: String = "",
@@ -92,6 +119,24 @@ data class TvMount(
      * 硬验收：绝不把主机地址当默认名上屏。
      */
     fun displayName(): String = name.ifBlank { type.label }
+
+    /**
+     * 必填校验（模型层单一口径，表单/扫码/导入/保存共用，不只靠 UI）：
+     * 地址必填（本地为 SAF 目录地址）；媒体服务用户名必填、仅极空间
+     * 密码必填；SMB 共享名必填（文件读取未接通，见 TvSmbProbe）；
+     * WebDAV 路径可留空待探测、账号密码可选。合法返回 null，
+     * 文案只含类型与字段名，绝不含地址/账号/密码。
+     */
+    fun validationError(): String? = when {
+        type == TvMountType.LOCAL && serverUrl.isBlank() && path.isBlank() ->
+            "请填写本地目录"
+        type != TvMountType.LOCAL && serverUrl.isBlank() ->
+            "请填写服务器地址"
+        type.usernameRequired && username.isBlank() -> "请填写用户名"
+        type.passwordRequired && password.isEmpty() -> "请填写密码"
+        type == TvMountType.SMB && path.isBlank() -> "请填写共享名"
+        else -> null
+    }
 
     fun toWebDavConfig(): TvWebDavConfig =
         TvWebDavConfig(serverUrl, path, username, password, verifyCert)
@@ -364,6 +409,31 @@ object TvMountStore {
         private set
 
     /**
+     * 一次性可见提示（如加载迁移清除了非 WebDAV 挂载误填的 /dav 路径）：
+     * 挂载管理页经 [consumeLoadNotice] 取走展示一次；不含地址/账号。
+     * 未被取走前一直保留（flag），同时已 Log 记录。
+     */
+    @Volatile
+    var lastLoadNotice: String? = null
+        private set
+
+    /** 取走并清除一次性提示（UI 展示用）；无提示返回 null。 */
+    @Synchronized
+    fun consumeLoadNotice(): String? {
+        val notice = lastLoadNotice
+        lastLoadNotice = null
+        return notice
+    }
+
+    /** 记录 /dav 路径清理提示（日志 + 可见 flag），文案不含任何服务器信息。 */
+    private fun noteDavPathCleared(count: Int) {
+        if (count <= 0) return
+        lastLoadNotice =
+            "已清除 $count 个非 WebDAV 挂载误填的 /dav 路径，其他路径未改动"
+        Log.w("BuluskyMounts", "cleared leaked /dav path count=$count")
+    }
+
+    /**
      * 最近一次加载是否整体失败（主记录与备份均不可解）：为 true 时禁止以
      * 空列表保存覆盖原主记录；新增挂载恢复时原损坏记录先转存 corrupt 备份。
      */
@@ -402,11 +472,15 @@ object TvMountStore {
                         "mount credential decrypt failed count=${decoded.credentialErrors}"
                     )
                 }
+                noteDavPathCleared(decoded.clearedDavPathCount)
                 // 旧版明文 JSON 立即迁移为整体密文；或迁移标记未落时经
                 // save 回读校验后才清旧配置/写标记。凭据解密失败时不保存，
                 // 避免把失败的空密码写回覆盖原密文，旧配置也保留不动。
+                // 清理过误填 /dav 时一并回写落盘，迁移只发生一次；
+                // 凭据解密失败时不保存（防空密码覆盖），下次加载再清再提示。
                 if (decoded.credentialErrors == 0 &&
                     (!raw.startsWith("enc1:") ||
+                        decoded.clearedDavPathCount > 0 ||
                         !sp.getBoolean(KEY_MIGRATION_DONE, false))
                 ) {
                     save(context, decoded.mounts)
@@ -422,7 +496,11 @@ object TvMountStore {
                 credentialFailedIds = backupDecoded.credentialFailedIds
                 lastLoadError = "挂载记录损坏，已从备份恢复；请检查挂载列表是否完整"
                 Log.w("BuluskyMounts", "mounts_json undecodable; recovered from backup")
-                if (!backup!!.startsWith("enc1:") && backupDecoded.credentialErrors == 0) {
+                noteDavPathCleared(backupDecoded.clearedDavPathCount)
+                if (backupDecoded.credentialErrors == 0 &&
+                    (!backup!!.startsWith("enc1:") ||
+                        backupDecoded.clearedDavPathCount > 0)
+                ) {
                     save(context, backupDecoded.mounts)
                 }
                 return backupDecoded.mounts
@@ -463,13 +541,60 @@ object TvMountStore {
     }
 
     /**
+     * 保存前规范化（只动媒体服务器，其余原样）：路径字段或地址内嵌路径
+     * 恰为 /dav 属旧默认泄漏，一并清除（WebDAV 的 /dav、SMB 共享名不动）；
+     * Jellyfin Base URL 写在 path 字段时拼进 serverUrl 真生效（表单保存
+     * 本就双写，扫码/导入只写 path 时此前被 base() 忽略）；Emby 等无
+     * 路径字段类型旧 path 原样保留、不拼地址。返回 (挂载, 是否清了 /dav)。
+     */
+    private fun normalizeMountForSave(m: TvMount): Pair<TvMount, Boolean> {
+        if (!m.type.isMediaServer) return m to false
+        var cleared = false
+        var path = m.path.trim()
+        if (path.trimEnd('/') == "/dav") {
+            path = ""
+            cleared = true
+        }
+        var url = m.serverUrl.trim()
+        val urlMatch = Regex("""^([A-Za-z][A-Za-z0-9+.-]*://[^/?#]+|[^/?#]+)(/[^?#]*)?([?#].*)?$""")
+            .matchEntire(url)
+        if (urlMatch != null) {
+            val authority = urlMatch.groupValues[1]
+            var urlPath = urlMatch.groupValues[2]
+            val suffix = urlMatch.groupValues[3]
+            if (urlPath.trimEnd('/') == "/dav") {
+                urlPath = ""
+                cleared = true
+            }
+            if (m.type == TvMountType.JELLYFIN && path.isNotBlank()) {
+                val basePath = if (path.startsWith("/")) path.trimEnd('/')
+                else "/${path.trimEnd('/')}"
+                if (urlPath.trimEnd('/') != basePath) {
+                    urlPath = urlPath.trimEnd('/') + basePath
+                }
+            }
+            url = authority + urlPath + suffix
+        }
+        return m.copy(serverUrl = url, path = path) to cleared
+    }
+
+    /**
      * 整体加密保存。返回是否真落盘：任一凭据或整份 JSON 加密失败时中止、
      * 保留旧主记录与旧备份、置 [lastSaveError]，绝不写空串/明文假装成功。
      * 备份只写密文：上一版已是密文且可解密才原样备份；上一版明文先加密再备份；
      * 上一版已损坏则保留既有备份不被坏数据覆盖。
      */
     @Synchronized
-    fun save(context: Context, mounts: List<TvMount>): Boolean {
+    fun save(context: Context, mountsIn: List<TvMount>): Boolean {
+        // 落盘前最后一道防线：媒体 /dav 泄漏（路径字段+地址内嵌）清除、
+        // Jellyfin Base 拼进地址（见 normalizeMountForSave）。
+        var clearedDav = 0
+        val mounts = mountsIn.map { m ->
+            val (normalized, cleared) = normalizeMountForSave(m)
+            if (cleared) clearedDav++
+            normalized
+        }
+        noteDavPathCleared(clearedDav)
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val previous = sp.getString(KEY_JSON, null)
         val previousDecoded = previous?.takeIf { it.isNotBlank() }
@@ -482,6 +607,28 @@ object TvMountStore {
             lastSaveError = "挂载记录加载失败，已阻止以空列表覆盖原记录；请重新添加挂载恢复"
             Log.w("BuluskyMounts", "save empty blocked after load failure")
             return false
+        }
+        // 必填强制（保存层，不只 UI）：新增或改动了类型/地址/路径/账号/
+        // 密码的挂载必须过 validationError，扫码/导入/直调 save 同口径；
+        // 未改动的存量挂载不拦（启停/扫描状态/令牌回写/删除其他挂载
+        // 不被旧数据不完整堵死，改它时才要求补齐）。
+        val previousById = (previousDecoded?.mounts ?: emptyList())
+            .associateBy { it.id }
+            .mapValues { normalizeMountForSave(it.value).first }
+        for (m in mounts) {
+            val old = previousById[m.id]
+            val changed = old == null || old.type != m.type ||
+                old.serverUrl != m.serverUrl || old.path != m.path ||
+                old.username != m.username || old.password != m.password
+            if (changed) {
+                val invalid = m.validationError()
+                if (invalid != null) {
+                    lastSaveError =
+                        "挂载未保存：${m.type.label} $invalid（旧挂载记录已保留）"
+                    Log.w("BuluskyMounts", "save blocked: required field missing")
+                    return false
+                }
+            }
         }
         // 凭据解密失败守卫：该挂载密码/令牌未重新填写（仍为空）时禁止保存，
         // 防止把解密失败的空值写回覆盖原密文；重填后放行，删除该挂载也放行。
@@ -612,7 +759,11 @@ object TvMountStore {
      */
     @Synchronized
     fun importMounts(context: Context, incoming: List<TvMount>): TvMountImportResult {
-        val existing = load(context).toMutableList()
+        // 存量先规范化再去重/合并（Jellyfin Base、/dav 泄漏与候选同口径，
+        // 防同一挂载因表示不同重复添加）；保存时一并落盘。
+        val existing = load(context)
+            .map { normalizeMountForSave(it).first }
+            .toMutableList()
         val indexByKey = HashMap<String, Int>()
         existing.forEachIndexed { index, mount ->
             if (!indexByKey.containsKey(mountKey(mount))) indexByKey[mountKey(mount)] = index
@@ -627,8 +778,27 @@ object TvMountStore {
                 continue
             }
             val key = mountKey(candidate)
-            val index = indexByKey[key]
+            // WebDAV 路径留空=尚未探测：与同地址同账号、路径已探测为
+            // / 或 /dav 的已有挂载视为同一挂载，防空白默认改版后重复添加。
+            val index = indexByKey[key] ?: if (
+                candidate.type == TvMountType.WEBDAV &&
+                candidate.path.isBlank()
+            ) {
+                existing.indexOfFirst { old ->
+                    old.type == TvMountType.WEBDAV &&
+                        buildServerUrl(old.serverUrl, 0, old.type) ==
+                        candidate.serverUrl &&
+                        old.username.trim().lowercase() ==
+                        candidate.username.trim().lowercase() &&
+                        old.path.trim().trimEnd('/') in setOf("", "/dav")
+                }.takeIf { it >= 0 }
+            } else null
             if (index == null) {
+                // 必填不过的导入条目跳过计数，不整批失败、不假报新增。
+                if (candidate.validationError() != null) {
+                    skipped++
+                    continue
+                }
                 existing.add(candidate)
                 indexByKey[key] = existing.lastIndex
                 added++
@@ -645,7 +815,11 @@ object TvMountStore {
                     verifyCert = candidate.verifyCert,
                     domain = candidate.domain.ifBlank { old.domain }
                 )
-                if (merged != old) {
+                // 合并后校验（密码留空保留本地密码时以合并结果为准）：
+                // 仍缺必填则跳过该条，不覆盖已有挂载。
+                if (merged.validationError() != null) {
+                    skipped++
+                } else if (merged != old) {
                     existing[index] = merged
                     updated++
                 } else {
@@ -736,18 +910,26 @@ object TvMountStore {
     /** 规范化一条待导入挂载；地址为空（本地目录地址与路径皆空）视为无效返回 null。 */
     private fun normalizeIncoming(raw: TvMount): TvMount? {
         val serverUrl = buildServerUrl(raw.serverUrl, 0, raw.type)
-        val path = raw.path.trim().ifBlank { raw.type.defaultPath }
+        // 媒体服务器恰为 /dav 是旧默认泄漏，导入时清空；其余原样保留。
+        // WebDAV 留空保持留空，保存/扫描探测后回写真实路径。
+        val rawPath = raw.path.trim()
+        // /dav 泄漏统一由下方 normalizeMountForSave 清除并计数，此处不重复记。
+        val path = rawPath.ifBlank { raw.type.defaultPath }
         if (serverUrl.isBlank() && path.isBlank()) return null
         if (raw.type != TvMountType.LOCAL && serverUrl.isBlank()) return null
         val (infoUser, infoPass) = extractUserInfo(raw.serverUrl)
-        return raw.copy(
-            name = raw.name.trim(),
-            serverUrl = serverUrl.ifBlank { path },
-            path = path,
-            username = raw.username.trim().ifBlank { infoUser },
-            password = raw.password.ifEmpty { infoPass },
-            domain = raw.domain.trim()
+        val (normalized, clearedDav) = normalizeMountForSave(
+            raw.copy(
+                name = raw.name.trim(),
+                serverUrl = serverUrl.ifBlank { path },
+                path = path,
+                username = raw.username.trim().ifBlank { infoUser },
+                password = raw.password.ifEmpty { infoPass },
+                domain = raw.domain.trim()
+            )
         )
+        if (clearedDav) noteDavPathCleared(1)
+        return normalized
     }
 
     /** 拆地址内嵌 userinfo（百分号解码）；无内嵌凭据返回空对。 */
@@ -769,8 +951,12 @@ object TvMountStore {
     }
 
     /**
-     * 由 address + port 组装服务器地址：无 scheme 时补 http（port=443 补 https），
-     * 显式 port 覆盖地址内端口，默认端口（80/443）省略，地址内基础路径保留。
+     * 由 address + port 组装服务器地址（导入/去重口径）：无 scheme 时按类型
+     * 默认协议补（绿联 https、SMB smb、其余 http；显式 port=443 补 https），
+     * 无端口时按类型示例端口补（Emby/Jellyfin 8096、飞牛 8005、极空间
+     * 8021、绿联 9443；WebDAV 无示例不补）——仅当协议与类型默认一致或
+     * 未写协议时补，显式 https 反代地址不被改成 :8096。显式 port 覆盖
+     * 地址内端口，协议默认端口（80/443/445）省略，基础路径保留。
      * 本地目录（SAF URI/路径）原样返回。
      */
     private fun buildServerUrl(addressRaw: String, port: Int, type: TvMountType): String {
@@ -790,10 +976,9 @@ object TvMountStore {
             address.startsWith("smb://", true)
         if (!hasScheme) {
             val scheme = when {
-                type == TvMountType.SMB -> "smb"
                 port == 443 -> "https"
-                type == TvMountType.UGREEN && port == 0 -> "https"
-                else -> "http"
+                port == 80 -> "http"
+                else -> type.defaultScheme
             }
             // 裸 IPv6（多冒号无方括号）：整体加方括号，端口走独立字段。
             val authority = address.substringBefore('/')
@@ -811,6 +996,10 @@ object TvMountStore {
         val effectivePort = when {
             port in 1..65535 -> port
             uri.port != -1 -> uri.port
+            // 无端口：协议与类型默认一致才补示例端口（裸主机已按默认
+            // 协议组装，命中此路；显式 https 反代不补）。
+            scheme == type.defaultScheme && type.examplePort > 0 ->
+                type.examplePort
             else -> -1
         }
         val isDefaultPort = (scheme == "http" && effectivePort == 80) ||
@@ -838,8 +1027,9 @@ object TvMountStore {
         } else {
             url
         }
+        // WebDAV 留空=未探测，去重键保持空（与已探测 / 或 /dav 的
+        // 同源挂载合并逻辑见 importMounts），不再冒充 /dav。
         var path = mount.path.trim()
-        if (path.isBlank() && mount.type == TvMountType.WEBDAV) path = "/dav"
         if (path.isNotEmpty() && !path.startsWith("/")) path = "/$path"
         if (path.length > 1) path = path.trimEnd('/')
         return listOf(
@@ -857,7 +1047,9 @@ object TvMountStore {
         val mounts: List<TvMount>,
         val credentialErrors: Int,
         val unknownEntries: List<JSONObject>,
-        val credentialFailedIds: Map<String, Pair<Boolean, Boolean>>
+        val credentialFailedIds: Map<String, Pair<Boolean, Boolean>>,
+        /** 本次解码清除了多少个非 WebDAV 挂载误填的 /dav 路径。 */
+        val clearedDavPathCount: Int = 0
     )
 
     /**
@@ -878,6 +1070,7 @@ object TvMountStore {
         val unknown = mutableListOf<JSONObject>()
         val credentialFailed = mutableMapOf<String, Pair<Boolean, Boolean>>()
         var credentialErrors = 0
+        var clearedDavPathCount = 0
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i)
             if (o == null) {
@@ -901,13 +1094,24 @@ object TvMountStore {
                 credentialErrors++
                 credentialFailed[id] = passwordFailed to tokenFailed
             }
+            // 路径缺失默认空（WebDAV 待探测、媒体服务器可选）；
+            // 媒体服务器存量 /dav 泄漏（路径字段或地址内嵌）加载即清除
+            // 并回写，其他值（含 WebDAV 的 /dav、SMB 共享名）原样保留。
+            val (cleanMount, clearedDav) = normalizeMountForSave(
+                TvMount(
+                    type = type,
+                    serverUrl = o.optString("serverUrl", ""),
+                    path = o.optString("path", "")
+                )
+            )
+            if (clearedDav) clearedDavPathCount++
             out.add(
                 TvMount(
                     id = id,
                     type = type,
                     name = o.optString("name", ""),
-                    serverUrl = o.optString("serverUrl", ""),
-                    path = o.optString("path", "/dav"),
+                    serverUrl = cleanMount.serverUrl,
+                    path = cleanMount.path,
                     username = o.optString("username", ""),
                     password = password.orEmpty(),
                     token = token.orEmpty(),
@@ -920,7 +1124,10 @@ object TvMountStore {
                 )
             )
         }
-        DecodedMounts(out, credentialErrors, unknown, credentialFailed)
+        DecodedMounts(
+            out, credentialErrors, unknown, credentialFailed,
+            clearedDavPathCount
+        )
     }.getOrNull()
 }
 
@@ -1169,7 +1376,9 @@ object TvLibraryCache {
 
     fun fingerprint(mounts: List<TvMount>): String =
         mounts.filter { it.enabled }.joinToString(",") { mount ->
-            // 指纹含地址/路径哈希：改地址不残留旧墙（哈希不暴露地址明文）。
+            // 指纹含地址/路径哈希（不暴露地址明文）：仅作完整性/
+            // 新鲜度判定，缓存行按 mount_id 过滤读取，指纹变化
+            // 不藏缓存（见 loadWindow）；换凭据旧行由撤墙先删。
             val addressHash = java.security.MessageDigest.getInstance("SHA-256")
                 .digest(
                     (mount.serverUrl + "|" + mount.path)
@@ -1233,36 +1442,45 @@ object TvLibraryCache {
         context: Context, mounts: List<TvMount>
     ): TvLibraryCacheSnapshot = withContext(Dispatchers.IO) {
         val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-        // prefs 指纹不符但 SQLite 指纹相符（流式写后进程被杀、
-        // 元数据未及更新）仍读库，已扫部分不丢。
-        if (sp.getString(KEY_FP, "") != fingerprint(mounts) &&
-            TvLibraryDb.get(context).getMeta("fingerprint") !=
-            fingerprint(mounts)
-        ) {
-            return@withContext TvLibraryCacheSnapshot()
-        }
-        // SQLite 流式库优先：分页逐行解密，不构造整库大字符串。
         val db = TvLibraryDb.get(context)
-        if (db.getMeta("fingerprint") == fingerprint(mounts) &&
-            db.count() > 0
-        ) {
+        val fp = fingerprint(mounts)
+        val fpMatches = sp.getString(KEY_FP, "") == fp ||
+            db.getMeta("fingerprint") == fp
+        // SQLite 行按 mount_id 隔离、读取按启用挂载集过滤：
+        // 指纹变化（新增/停用/编辑任一挂载）不得把其余挂载
+        // 的缓存目录整表藏掉塌成空库——挂载报错（403 等）时
+        // 必须继续显示上次缓存。指纹不符只影响完整性判定
+        // （complete=false 触发后台重扫），不影响缓存可读；
+        // 停用/已删挂载行被 enabledIds 过滤，不复活。
+        // 换凭据/换地址的旧行已由撤墙路径先行删除，不在此复活。
+        val enabledIds = mounts.filter { it.enabled }.map { it.id }
+        val rawTotal = db.countByMounts(enabledIds)
+        if (rawTotal > 0) {
             val paged = ArrayList<TvMediaItem>()
             // 偏移按原始行推进：解密失败行被 page 跳过时按返回
             // 数推进会重复读/提前截断。
-            val rawTotal = db.count()
             var offset = 0
             while (offset < rawTotal) {
-                paged.addAll(db.page(offset, 1000))
+                paged.addAll(db.page(offset, 1000, enabledIds))
                 offset += 1000
             }
-            val savedAtDb = sp.getLong(KEY_SAVED_AT, 0L)
+            val savedAtDb = if (fpMatches) {
+                sp.getLong(KEY_SAVED_AT, 0L)
+            } else 0L
             return@withContext TvLibraryCacheSnapshot(
                 items = cleanLibraryItems(paged),
-                complete = if (savedAtDb == 0L) paged.isNotEmpty()
-                    else sp.getBoolean(KEY_COMPLETE, false),
+                complete = fpMatches && if (savedAtDb == 0L) {
+                    paged.isNotEmpty()
+                } else sp.getBoolean(KEY_COMPLETE, false),
                 savedAtMs = savedAtDb,
-                lastCompleteAtMs = sp.getLong(KEY_LAST_COMPLETE, 0L)
+                lastCompleteAtMs = if (fpMatches) {
+                    sp.getLong(KEY_LAST_COMPLETE, 0L)
+                } else 0L
             )
+        }
+        if (!fpMatches) {
+            // 无 DB 缓存行且指纹不符：旧 JSON 不迁移不复活。
+            return@withContext TvLibraryCacheSnapshot()
         }
         // 旧版整库加密 JSON：解密一次迁移进 SQLite（分批写入），
         // 旧文件保留作备份不删，迁移失败仍返回旧条目不丢库。
@@ -1335,11 +1553,17 @@ object TvLibraryCache {
         val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
         val db = TvLibraryDb.get(context)
         val fp = fingerprint(mounts)
-        if (db.getMeta("fingerprint") != fp || db.count() == 0) {
-            // 无 DB 权威数据：旧 JSON 迁移（loadSnapshot 内分批落库）
-            // 或指纹不符返回空，与 loadSnapshot 同口径不残留旧墙。
+        val fpMatches = sp.getString(KEY_FP, "") == fp ||
+            db.getMeta("fingerprint") == fp
+        val enabledIdsEarly = mounts.filter { it.enabled }.map { it.id }
+        // DB 有启用挂载缓存行就直接窗口读（按 mount_id 过滤），
+        // 指纹变化（新增/停用/编辑挂载、挂载报错）不得把缓存
+        // 目录塌成空墙；指纹不符只标 complete=false 触发重扫。
+        if (db.countByMounts(enabledIdsEarly) == 0) {
+            // 无 DB 缓存行：旧 JSON 迁移（loadSnapshot 内分批落库），
+            // 指纹不符时 loadSnapshot 返回空，不复活旧 JSON。
             val snap = loadSnapshot(context, mounts)
-            if (db.getMeta("fingerprint") != fp || db.count() == 0) {
+            if (db.countByMounts(enabledIdsEarly) == 0) {
                 val enabledIds = mounts.filter { it.enabled }
                     .map { it.id }.toSet()
                 val all = snap.items.filter {
@@ -1365,14 +1589,19 @@ object TvLibraryCache {
             rawOffset += rawChunk
             collected.addAll(cleanLibraryItems(raw))
         }
-        val savedAt = sp.getLong(KEY_SAVED_AT, 0L)
+        // 指纹不符：缓存照常显示，但完整性/时刻不冒充当前
+        // 挂载集的扫描结果（savedAt=0 使自动重扫不被冷却挡住，
+        // 报错后横幅提示、缓存保留）。
+        val savedAt = if (fpMatches) sp.getLong(KEY_SAVED_AT, 0L) else 0L
         TvLibraryWindow(
             items = collected, nextOffset = rawOffset, total = total,
             hasMore = rawOffset < total,
-            complete = if (savedAt == 0L) total > 0
+            complete = fpMatches && if (savedAt == 0L) total > 0
                 else sp.getBoolean(KEY_COMPLETE, false),
             savedAtMs = savedAt,
-            lastCompleteAtMs = sp.getLong(KEY_LAST_COMPLETE, 0L)
+            lastCompleteAtMs = if (fpMatches) {
+                sp.getLong(KEY_LAST_COMPLETE, 0L)
+            } else 0L
         )
     }
 
@@ -1440,13 +1669,13 @@ object TvLibraryCache {
                     (item.genre.isNotBlank() &&
                         candidate.genre == item.genre))
         val db = TvLibraryDb.get(context)
-        if (db.getMeta("fingerprint") != fingerprint(mounts) ||
-            db.count() == 0
-        ) {
+        val enabledIds = mounts.filter { it.enabled }.map { it.id }
+        // 与 loadWindow 同口径：有启用挂载缓存行就读 DB，
+        // 指纹变化不藏缓存（相关推荐不因挂载报错变空）。
+        if (db.countByMounts(enabledIds) == 0) {
             return@withContext loadSnapshot(context, mounts).items
                 .filter { matches(it) }.take(limit)
         }
-        val enabledIds = mounts.filter { it.enabled }.map { it.id }
         val total = db.countByMounts(enabledIds)
         val out = ArrayList<TvMediaItem>(limit)
         var rawOffset = 0

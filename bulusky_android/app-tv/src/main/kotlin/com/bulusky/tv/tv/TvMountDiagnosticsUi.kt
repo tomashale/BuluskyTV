@@ -639,7 +639,9 @@ internal fun TvMountDiagnosticsOverlay(
     }
 
     LaunchedEffect(mount.id) { startDiagnosis() }
-    TvDialogInitialFocus(backFocus, mount.id)
+    // 初始焦点落顶部运行/取消按钮（可见区），不落滚动区底部
+    // 的返回按钮（焦点在屏外等于看不见焦点）。
+    TvDialogInitialFocus(runFocus, mount.id)
     DisposableEffect(mount.id) {
         onDispose { job?.cancel() }
     }

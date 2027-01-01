@@ -88,6 +88,13 @@ internal object TvLibraryScanHolder {
     )
     val items = mutableStateOf<List<TvMediaItem>>(emptyList())
     val statusText = mutableStateOf("正在加载影视库...")
+    // 挂载错误横幅（全文不截断、已脱敏）：与 statusText 分开，
+    // statusText 在标题行单行省略，错误详情只进横幅；切导航
+    // 不丢，直到一轮扫描无错误完成才清除。
+    val errorBanner = mutableStateOf<String?>(null)
+    // 缓存目录总数同样跨组合保留：错误轮次窗口读为空时不得
+    // 把总数清零后误报空库（见 applyWallWindow 保留逻辑）。
+    val wallTotal = mutableStateOf(0)
     val isScanning = mutableStateOf(false)
     val selectedId = mutableStateOf<String?>(null)
     val lastFocusedItemId = mutableStateOf<String?>(null)
@@ -434,6 +441,7 @@ fun TvMediaLibraryScreen(
     var mounts by remember { mutableStateOf(TvMountStore.load(context)) }
     var items by TvLibraryScanHolder.items
     var statusText by TvLibraryScanHolder.statusText
+    var errorBanner by TvLibraryScanHolder.errorBanner
     var isScanning by TvLibraryScanHolder.isScanning
     // WebDAV 目录缓存跨扫描复用（ETag/修改时间校验，进程内 LRU）。
     val webDavDirCache = TvWebDavSharedCache.cache
@@ -478,8 +486,10 @@ fun TvMediaLibraryScreen(
     var wallWindowed by remember { mutableStateOf(false) }
     var wallHasMore by remember { mutableStateOf(false) }
     var wallDbOffset by remember { mutableStateOf(0) }
-    var wallTotal by remember { mutableStateOf(0) }
     var wallLoadingMore by remember { mutableStateOf(false) }
+    // wallTotal 走进程级持有者（见 TvLibraryScanHolder.wallTotal），
+    // 这里只做别名委托，下方赋值语义不变。
+    var wallTotal by TvLibraryScanHolder.wallTotal
     // 窗口代次：扫描/挂载变更使在途窗口读作废，迟到结果不回填。
     var wallGeneration by remember { mutableStateOf(0) }
 
@@ -624,8 +634,64 @@ fun TvMediaLibraryScreen(
         }
     }
 
-    /** 应用一窗读结果（首窗/挂载变更后重读首窗共用）。 */
-    fun applyWallWindow(window: TvLibraryCache.TvLibraryWindow) {
+    /**
+     * 应用一窗读结果（首窗/挂载变更后重读首窗共用）。
+     * [preserveCachedOnError]=true（扫描有挂载失败/部分失败，或
+     * 进页时已有缓存墙）时绝不让错误把缓存目录塌成空墙：
+     * 窗口为空则整墙保留；窗口非空但缺失败挂载的缓存卡
+     * （指纹变化等原因窗口读不到该挂载行）则把内存中该挂载
+     * 的缓存卡合并回来。删除/停用/换凭据撤墙走默认 false，
+     * 合法清空不受影响。
+     */
+    fun applyWallWindow(
+        window: TvLibraryCache.TvLibraryWindow,
+        preserveCachedOnError: Boolean = false,
+        failedMountIds: Set<String> = emptySet(),
+        enabledMountIds: Set<String>? = null
+    ) {
+        if (preserveCachedOnError && items.isNotEmpty()) {
+            if (window.items.isEmpty()) {
+                // 保留的缓存只限仍启用挂载，停用/已删不复活。
+                if (enabledMountIds != null) {
+                    items = items.filter {
+                        mountIdOf(it) in enabledMountIds
+                    }
+                }
+                if (items.isEmpty()) {
+                    wallTotal = 0
+                    wallHasMore = false
+                    wallWindowed = false
+                    wallLoadingMore = false
+                    return
+                }
+                // 窗口读不到任何行但缓存墙在：保留整墙与总数，
+                // 不报空库；续读关闭（DB 窗口当前不可用），
+                // 下轮扫描成功后 publishFinalWindow 恢复窗口模式。
+                wallTotal = maxOf(wallTotal, items.size)
+                wallHasMore = false
+                wallWindowed = false
+                wallLoadingMore = false
+                return
+            }
+            if (failedMountIds.isNotEmpty()) {
+                val windowIds = window.items.map { it.id }.toHashSet()
+                val preserved = items.filter {
+                    mountIdOf(it) in failedMountIds &&
+                        it.id !in windowIds
+                }
+                if (preserved.isNotEmpty()) {
+                    items = window.items + preserved
+                    wallDbOffset = window.nextOffset
+                    wallTotal = maxOf(
+                        window.total + preserved.size, items.size
+                    )
+                    wallHasMore = window.hasMore
+                    wallWindowed = window.hasMore
+                    wallLoadingMore = false
+                    return
+                }
+            }
+        }
         items = window.items
         wallDbOffset = window.nextOffset
         wallTotal = window.total
@@ -662,7 +728,9 @@ fun TvMediaLibraryScreen(
                         knownIds.add(it.id)
                     }
                     wallDbOffset = window.nextOffset
-                    wallTotal = window.total
+                    // 续读窗口异常为空时总数不回退清零，缓存墙
+                    // 仍在就不许把目录报成空库。
+                    wallTotal = maxOf(window.total, items.size)
                     wallHasMore = window.hasMore
                     wallWindowed = window.hasMore
                 }
@@ -756,6 +824,7 @@ fun TvMediaLibraryScreen(
                 wallTotal = 0
                 wallLoadingMore = false
                 items = emptyList()
+                errorBanner = null
             }
             return
         }
@@ -831,6 +900,9 @@ fun TvMediaLibraryScreen(
             val scanMounts = mounts
             var lastProgressMs = 0L
             val errors = mutableListOf<String>()
+            // 本轮失败挂载集：终态窗口合并时据此保留其缓存卡，
+            // 错误（403 等）不得把已缓存目录塌成空墙。
+            val failedMountIds = mutableSetOf<String>()
             val partialWarnings = mutableListOf<String>()
             var anyFailedOrPartial = false
             var lastPublishMs = 0L
@@ -864,7 +936,14 @@ fun TvMediaLibraryScreen(
                         context, TvMountStore.load(context),
                         0, TV_WALL_PAGE_SIZE
                     )
-                    applyWallWindow(window)
+                    // 有挂载失败/部分失败时保留缓存墙：窗口为空
+                    // 不清墙，窗口缺失败挂载行则合并其缓存卡。
+                    applyWallWindow(
+                        window,
+                        preserveCachedOnError = errors.isNotEmpty() ||
+                            anyFailedOrPartial,
+                        failedMountIds = failedMountIds
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
@@ -895,6 +974,7 @@ fun TvMediaLibraryScreen(
                     )
                 }
                 if (!ok) {
+                    failedMountIds.add(mount.id)
                     errors.add(
                         "${mount.displayName()}：" +
                             tvSanitizeStatus(mount, message)
@@ -997,12 +1077,18 @@ fun TvMediaLibraryScreen(
                                 }
                             }
                             var effectiveMount = mount
-                            if (result.resolvedPath.isNotBlank() &&
-                                result.resolvedPath.trimEnd('/') !=
-                                mount.path.trimEnd('/')
+                            // 探测最终路径回写落盘：留空探测到根目录 /
+                            // 也要写回（旧 trimEnd 比较会把 / 与留空判等漏写）。
+                            val resolvedConfig = result.resolvedPath
+                                .takeIf { it.isNotBlank() }
+                                ?.let {
+                                    mount.toWebDavConfig()
+                                        .withResolvedPath(it)
+                                }
+                            if (resolvedConfig != null &&
+                                resolvedConfig.path != mount.path.trim()
                             ) {
-                                val resolved = mount.toWebDavConfig()
-                                    .withResolvedPath(result.resolvedPath)
+                                val resolved = resolvedConfig
                                 effectiveMount = mount.copy(
                                     serverUrl = resolved.serverUrl,
                                     path = resolved.path,
@@ -1303,13 +1389,35 @@ fun TvMediaLibraryScreen(
                     }
                     publishFinalWindow()
                 }
+                // 错误横幅全文上屏（不截断、不只取第一条）：标题行
+                // statusText 单行省略只作摘要，详情以横幅为准。
+                // 无错误完成才清横幅；部分失败同样全文提示。
+                errorBanner = when {
+                    errors.isNotEmpty() -> buildString {
+                        append(errors.joinToString("\n"))
+                        if (partialWarnings.isNotEmpty()) {
+                            append("\n")
+                            append(partialWarnings.joinToString("\n"))
+                        }
+                        if (items.isNotEmpty()) {
+                            append(
+                                "\n已保留上次缓存的 $wallTotal 部影片，" +
+                                    "可继续浏览；修复挂载后点「刷新扫描」重试"
+                            )
+                        }
+                    }
+                    partialWarnings.isNotEmpty() ->
+                        partialWarnings.joinToString("\n") +
+                            "\n已保留上次缓存结果，可继续浏览"
+                    else -> null
+                }
                 val baseStatus = when {
                     errors.isNotEmpty() && items.isNotEmpty() ->
-                        "已显示 $wallTotal 部影片；部分挂载失败（保留上次结果）：" +
-                            errors.first()
-                    errors.isNotEmpty() -> errors.first()
+                        "已显示 $wallTotal 部影片；部分挂载失败" +
+                            "（保留上次结果，详见下方提示）"
+                    errors.isNotEmpty() -> "挂载连接失败，详见下方提示"
                     partialWarnings.isNotEmpty() ->
-                        "已扫描 $wallTotal 部影片；${partialWarnings.first()}"
+                        "已扫描 $wallTotal 部影片；结果不完整，详见下方提示"
                     items.isNotEmpty() ->
                         "已扫描 $wallTotal 部影片（${enabled.size} 个挂载）"
                     else -> "已连通，但挂载中未发现视频文件"
@@ -1351,6 +1459,11 @@ fun TvMediaLibraryScreen(
                     "扫描异常，已显示 ${items.size} 部" +
                         "（保留已扫结果，日志已落盘）"
                 }
+                // 兜底异常同样全文进横幅，缓存墙保留不塌空。
+                errorBanner = statusText +
+                    if (errors.isNotEmpty()) {
+                        "\n" + errors.joinToString("\n")
+                    } else ""
             } finally {
                 android.util.Log.i(
                     "BuluskyScan",
@@ -1492,7 +1605,14 @@ fun TvMediaLibraryScreen(
         )
         initialCacheLoaded = true
         cacheComplete = window.complete
-        applyWallWindow(window)
+        // 进页窗口读为空但进程内缓存墙还在（挂载刚报错/指纹
+        // 变化等）：保留缓存墙，不塌成空库；全部停用/删除时
+        // enabledMountIds 为空则正常清墙。
+        applyWallWindow(
+            window,
+            preserveCachedOnError = enabledMountIds.isNotEmpty(),
+            enabledMountIds = enabledMountIds
+        )
         val staleMs = 12L * 60 * 60 * 1000
         // 自动重扫冷却：上次未完成/失败收尾在 10 分钟内且已有
         // 缓存墙时，切导航回来不立刻再触发一轮（失败源会让每次
@@ -1526,6 +1646,9 @@ fun TvMediaLibraryScreen(
                         "正在后台增量检查..."
                 else -> "已显示上次扫描的 ${window.total} 部"
             }
+        } else if (items.isNotEmpty()) {
+            statusText = "已保留上次缓存的 $wallTotal 部影片" +
+                if (needAutoScan) "，正在后台增量检查..." else ""
         }
         val directType = initialMountType?.let { raw ->
             TvMountType.values().firstOrNull {
@@ -1746,6 +1869,32 @@ fun TvMediaLibraryScreen(
                 }
             }
 
+            // 挂载错误横幅：全文显示（无 maxLines/省略），实心
+            // 深红底保证压在海报背景上可读；缓存墙照常在下方
+            // 显示，横幅不替代目录、不塌空墙。
+            errorBanner?.takeIf { it.isNotBlank() }?.let { banner ->
+                Spacer(modifier = Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF3A1418))
+                        .border(
+                            1.dp, Color(0xFFF28B82).copy(alpha = 0.55f),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        // 逐行脱敏保留换行（整段脱敏会把换行压成空格）。
+                        banner.lines().joinToString("\n") {
+                            tvSanitizeStatus(null, it)
+                        },
+                        color = Color(0xFFFFD9D6), fontSize = 14.sp,
+                        lineHeight = 20.sp
+                    )
+                }
+            }
+
             if (selectedItem != null) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Column(
@@ -1796,10 +1945,18 @@ fun TvMediaLibraryScreen(
                         Text(
                             when {
                                 // Loading 与 Empty 分开：缓存未读完/
-                                // 扫描中不报空库。
+                                // 扫描中不报空库；有缓存目录（内存墙
+                                // 或 DB 总数）时绝不报「暂无影片」——
+                                // 可见为空只可能是受保护隐藏/去重，
+                                // 或挂载报错后缓存保留待刷新。
                                 isScanning -> "正在扫描挂载影片与海报..."
                                 !initialCacheLoaded -> "正在加载影视库..."
                                 mounts.isEmpty() -> "尚未挂载影视库"
+                                items.isNotEmpty() || wallTotal > 0 ->
+                                    "已保留上次缓存的 " +
+                                        "${maxOf(wallTotal, items.size)} " +
+                                        "部影片，当前暂无可显示条目" +
+                                        "（见上方提示，可刷新扫描）"
                                 else -> "暂无影片，可刷新扫描"
                             },
                             color = Color(0xE6FFFFFF), fontSize = 17.sp
@@ -1964,7 +2121,14 @@ fun TvMediaLibraryScreen(
                         it.id != saved.id && it.type == saved.type &&
                             it.serverUrl.trimEnd('/') ==
                                 saved.serverUrl.trimEnd('/') &&
-                            it.path.trimEnd('/') == saved.path.trimEnd('/') &&
+                            // WebDAV 已有挂载路径留空=未探测，与本次
+                            // 探测回写的 / 或 /dav 视为同一挂载。
+                            (it.path.trim().trimEnd('/') ==
+                                saved.path.trim().trimEnd('/') ||
+                                (saved.type == TvMountType.WEBDAV &&
+                                    it.path.isBlank() &&
+                                    saved.path.trim().trimEnd('/') in
+                                    setOf("", "/dav"))) &&
                             it.username == saved.username
                     }
                     if (duplicateMount != null) {
@@ -1987,6 +2151,12 @@ fun TvMediaLibraryScreen(
                     persistMounts(next)
                     editingMount = null
                     showMountManager = false
+                    if (saved.type == TvMountType.WEBDAV) {
+                        // 探测最终路径已回写落盘，状态行明示供核对。
+                        statusText = "挂载已保存，路径 " +
+                            saved.path.ifBlank { "自动识别" } +
+                            "，正在扫描"
+                    }
                     if (credentialChanged) {
                         // 凭据/账号/地址变化：旧墙与旧 DB 行先撤
                         // 再扫，防旧账号影片残留/种子复活。
@@ -2017,14 +2187,15 @@ fun TvMediaLibraryScreen(
             TvDialogInitialFocus(renameFocus, target.id)
             Box(
                 modifier = Modifier.fillMaxSize()
-                    .background(Color(0x99000000))
-                    .tvDialogFocusTrap(),
+                    .background(Color(0xE6000000))
+                    .tvDialogFocusTrap()
+                    .pointerInput(Unit) { detectTapGestures { } },
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF1A2130).copy(alpha = 0.78f))
+                        .background(Color(0xFF1A2130))
                         .padding(22.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -2036,7 +2207,7 @@ fun TvMediaLibraryScreen(
                     TvTextInputField(
                         value = renameText,
                         onValueChange = { renameText = it },
-                        label = "名称",
+                        label = "名称（可选，留空自动）",
                         placeholder = "本地影片",
                         kind = TvKeyboardKind.TEXT,
                         modifier = Modifier.fillMaxWidth()
@@ -2047,7 +2218,10 @@ fun TvMediaLibraryScreen(
                         TvActionCapsule("保存名称", accent = true) {
                             persistMounts(mounts.map {
                                 if (it.id == target.id) {
-                                    it.copy(name = renameText.trim())
+                                    it.copy(
+                                        name = renameText.trim()
+                                            .ifBlank { "本地影片" }
+                                    )
                                 } else it
                             })
                             localRenameTarget = null
@@ -2493,6 +2667,9 @@ internal fun TvActionCapsule(
     modifier: Modifier = Modifier,
     accent: Boolean = false,
     danger: Boolean = false,
+    // 禁用态：变暗且点击无动作，但保留遥控焦点可达（焦点链指向它时
+    // 不得因不可聚焦而断链）；必填未填完的确认按钮用此态。
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -2504,6 +2681,8 @@ internal fun TvActionCapsule(
                 when {
                     // 全局只有一个焦点高亮：实心只给真焦点，hover 只弱高亮，
                     // accent 非焦点只浅青强调，不得与焦点同色实心。
+                    !enabled -> Modifier.clip(RoundedCornerShape(18.dp))
+                        .background(Color.White.copy(alpha = 0.05f))
                     focused && danger -> Modifier.clip(RoundedCornerShape(18.dp))
                         .background(Color(0xFFF28B82))
                     focused -> Modifier.clip(RoundedCornerShape(18.dp))
@@ -2532,12 +2711,13 @@ internal fun TvActionCapsule(
             )
             .onFocusChanged { focused = it.isFocused }
             .hoverable(interaction)
-            .clickable { onClick() }
+            .clickable { if (enabled) onClick() }
             .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         Text(
             label,
             color = when {
+                !enabled -> Color(0x66FFFFFF)
                 focused && danger -> Color(0xFF2B0606)
                 focused -> Color(0xFF06222B)
                 danger -> Color(0xFFF28B82)
@@ -3006,6 +3186,9 @@ private fun TvMountManagerOverlay(
 ) {
     var focusedMountId by remember { mutableStateOf<String?>(null) }
     var detailMountId by remember { mutableStateOf<String?>(null) }
+    // 一次性迁移提示（如清除了非 WebDAV 挂载误填的 /dav 路径）：
+    // 进挂载管理取走展示一次，不含地址/账号。
+    val loadNotice = remember { TvMountStore.consumeLoadNotice() }
     var showAddGrid by remember { mutableStateOf(mounts.isEmpty()) }
     var deleteTarget by remember { mutableStateOf<TvMount?>(null) }
     val firstFocus = remember { FocusRequester() }
@@ -3022,10 +3205,8 @@ private fun TvMountManagerOverlay(
             showAddGrid = true
         }
     }
-    LaunchedEffect(Unit) {
-        delay(60L)
-        runCatching { firstFocus.requestFocus() }
-    }
+    // 初始焦点重试到落入为止（单发请求曾出现无可见焦点）。
+    TvDialogInitialFocus(firstFocus)
     var wasAddGrid by remember { mutableStateOf(showAddGrid) }
     LaunchedEffect(showAddGrid, detailMountId) {
         when {
@@ -3121,6 +3302,12 @@ private fun TvMountManagerOverlay(
                     color = Color(0xFFFCA5A5), fontSize = 14.sp
                 )
             }
+            loadNotice?.let { notice ->
+                Text(
+                    tvSanitizeStatus(null, notice),
+                    color = Color(0xFFFBBF24), fontSize = 14.sp
+                )
+            }
             when {
                 detailMount != null -> {
                     // ---- 已有挂载详情 ----
@@ -3138,7 +3325,16 @@ private fun TvMountManagerOverlay(
                             (if (mount.type == TvMountType.SMB) {
                                 "上次探测"
                             } else "上次扫描") to lastScanText,
-                            "地址" to tvMaskedMountAddress(mount)
+                            "地址" to tvMaskedMountAddress(mount),
+                            // 最终路径明示（不含主机/凭据）：WebDAV 探测
+                            // 回写后在此核对；留空=尚未探测自动识别。
+                            (if (mount.type == TvMountType.SMB) {
+                                "共享名"
+                            } else "路径") to mount.path.ifBlank {
+                                if (mount.type == TvMountType.WEBDAV) {
+                                    "自动识别"
+                                } else "（无）"
+                            }
                         ).forEach { (label, value) ->
                             Row(
                                 modifier = Modifier.fillMaxWidth().height(42.dp)
@@ -3436,18 +3632,31 @@ private fun TvMountManagerOverlay(
         }
         deleteTarget?.let { target ->
             val cancelFocus = remember { FocusRequester() }
+            val confirmFocus = remember { FocusRequester() }
+            var cancelFocused by remember { mutableStateOf(false) }
             BackHandler { deleteTarget = null }
-            TvDialogInitialFocus(cancelFocus, target.id)
+            // 默认焦点取消（防误触），以真实焦点状态验证落入；
+            // 只验 requestFocus 返回值曾复发「看不见焦点」。
+            TvDialogInitialFocus(
+                cancelFocus, target.id, isFocused = { cancelFocused }
+            )
             Box(
                 modifier = Modifier.fillMaxSize()
-                    .background(Color(0x99000000))
-                    .tvDialogFocusTrap(),
+                    // 干净遮罩：90% 黑 + 实心卡片，底层页面文字/
+                    // 按钮不再透出与弹窗重叠。
+                    .background(Color(0xE6000000))
+                    .tvDialogFocusTrap()
+                    .pointerInput(Unit) { detectTapGestures { } },
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     modifier = Modifier.width(420.dp)
                         .clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF1A2130).copy(alpha = 0.78f))
+                        .background(Color(0xFF1A2130))
+                        .border(
+                            1.dp, Color.White.copy(alpha = 0.16f),
+                            RoundedCornerShape(18.dp)
+                        )
                         .padding(22.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -3462,9 +3671,25 @@ private fun TvMountManagerOverlay(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TvActionCapsule(
-                            "取消", Modifier.focusRequester(cancelFocus)
+                            "取消",
+                            Modifier.focusRequester(cancelFocus)
+                                .onFocusChanged {
+                                    cancelFocused = it.isFocused
+                                }
+                                .focusProperties {
+                                    right = confirmFocus
+                                    next = confirmFocus
+                                }
                         ) { deleteTarget = null }
-                        TvActionCapsule("确认删除", danger = true) {
+                        TvActionCapsule(
+                            "确认删除",
+                            Modifier.focusRequester(confirmFocus)
+                                .focusProperties {
+                                    left = cancelFocus
+                                    previous = cancelFocus
+                                },
+                            danger = true
+                        ) {
                             onDelete(target)
                             deleteTarget = null
                             focusedMountId = null
@@ -3557,11 +3782,14 @@ private fun TvMountTypeTile(
 }
 
 /**
- * 挂载表单（八类型共用，本地走 SAF 不进此表单）。
- * 所有文本输入统一内置键盘 TvTextInputField（禁止系统输入法直接编辑）：
- * 名称/地址(URL,兼智能粘贴)/端口(NUMBER)/路径/用户名/密码(isPassword)。
- * 智能粘贴：地址框填入完整 URL（键盘或跨屏）即拆协议/地址/端口/路径/账号。
- * 保存必须真发请求验证（登录/PROPFIND/SMB 协商探测），失败分类错误不保存。
+ * 挂载表单（八类型共用，本地走 SAF 不进此表单；字段矩阵见 TvMountType）。
+ * 名称可选留空自动；协议 HTTP/HTTPS 选择（SMB 无）；地址必填；
+ * 端口可选、示例常显在标签上且不预填；用户名/密码按类型必填(*)或可选；
+ * 密码可切换显示；确认按钮必填未填完时禁用；智能粘贴为可折叠区
+ * （示例 + 输入 + 解析按钮，预览打码确认后才应用），地址框粘贴完整
+ * URL 同样走预览。编辑逐字段回填保存值，标题行明文常显生效协议/端口；
+ * 切换协议绝不自动改端口。保存必须真发请求验证（登录/PROPFIND/
+ * SMB 协商探测），失败分类错误不保存。
  */
 @Composable
 private fun TvMountFormOverlay(
@@ -3572,59 +3800,73 @@ private fun TvMountFormOverlay(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val type = initial.type
-    val parsedInitial = remember(initial.id) {
+    // 回填键含全部保存字段（地址/路径/用户名/证书开关）：同一挂载
+    // 保存后重开、或父层传入更新后的 initial 时逐字段精确回填，
+    // 不得沿用旧组合的字段值（端口/协议/证书显示翻转的根源之一）。
+    // 名称/密码也进回填键（密码只进长度+哈希，不拼明文进键字符串）：
+    // 父层传入更新后的保存值时逐字段回填，不沿用旧组合。
+    val refillKey = listOf(
+        initial.id, initial.serverUrl, initial.path, initial.name,
+        initial.username, initial.verifyCert.toString(), initial.domain,
+        initial.password.length.toString(),
+        initial.password.hashCode().toString()
+    ).joinToString("|")
+    val parsedInitial = remember(refillKey) {
         tvParseSmartPaste(initial.serverUrl)
     }
-    // 全部字段 remember(initial.id)：切换编辑对象不串字段。
     val isNewMount = initial.serverUrl.isBlank()
-    var name by remember(initial.id) { mutableStateOf(initial.name) }
-    var scheme by remember(initial.id) {
+    val initialScheme = parsedInitial?.scheme
+        ?.takeIf { it == "http" || it == "https" } ?: type.defaultScheme
+    // 编辑已保存且原地址未写端口：端口框回填留空（保存值本就无端口），
+    // 生效端口是协议默认（SMB 445），标题行明文显示；保存仍隐式原样，
+    // 不因显示生效值改写 serverUrl。新建/粘贴后留空则按类型示例生效。
+    var blankPortIsSchemeDefault by remember(refillKey) {
         mutableStateOf(
-            parsedInitial?.scheme?.takeIf { it == "http" || it == "https" }
-                ?: type.defaultScheme
+            initial.serverUrl.isNotBlank() &&
+                parsedInitial?.port.isNullOrBlank()
         )
     }
-    var host by remember(initial.id) {
+    var name by remember(refillKey) { mutableStateOf(initial.name) }
+    var scheme by remember(refillKey) { mutableStateOf(initialScheme) }
+    var host by remember(refillKey) {
         mutableStateOf(
             parsedInitial?.host
                 ?: initial.serverUrl.removePrefix("smb://").substringBefore('/')
         )
     }
-    var port by remember(initial.id) {
-        mutableStateOf(
-            when {
-                parsedInitial != null && parsedInitial.port.isNotBlank() ->
-                    parsedInitial.port
-                // 编辑回填不改原端口：原地址无端口保持空，不填默认值。
-                !isNewMount -> ""
-                else -> type.defaultPort.takeIf { it > 0 }?.toString().orEmpty()
-            }
-        )
+    // 端口可选不预填：新建留空（示例常显标签+占位），编辑只回填
+    // 保存的显式端口；留空的生效值见 effectivePort（标题行明文）。
+    var port by remember(refillKey) {
+        mutableStateOf(parsedInitial?.port.orEmpty())
     }
-    var path by remember(initial.id) {
+    var path by remember(refillKey) {
         mutableStateOf(
             when {
                 type == TvMountType.SMB -> initial.path
-                initial.path.isNotBlank() && initial.path != type.defaultPath ->
-                    initial.path
+                // 媒体服务器恰为 /dav 是旧默认泄漏，表单不回显、不回写。
+                type.isMediaServer && initial.path.trim() == "/dav" -> ""
+                initial.path.isNotBlank() -> initial.path
+                // 地址内嵌显式路径（智能粘贴）优先于留空。
                 parsedInitial != null && parsedInitial.path.isNotBlank() ->
                     parsedInitial.path
+                // WebDAV/媒体服务器默认留空：WebDAV 保存时探测回写。
                 else -> type.defaultPath
             }
         )
     }
-    var user by remember(initial.id) { mutableStateOf(initial.username) }
-    var pass by remember(initial.id) { mutableStateOf(initial.password) }
-    var domain by remember(initial.id) { mutableStateOf(initial.domain) }
-    var verifyCert by remember(initial.id) {
+    var user by remember(refillKey) { mutableStateOf(initial.username) }
+    var pass by remember(refillKey) { mutableStateOf(initial.password) }
+    var domain by remember(refillKey) { mutableStateOf(initial.domain) }
+    var verifyCert by remember(refillKey) {
         mutableStateOf(initial.verifyCert)
     }
-    var msg by remember(initial.id) {
+    var msg by remember(refillKey) {
         mutableStateOf(
             when (type) {
                 TvMountType.FEINIU ->
-                    "飞牛影视默认 HTTP 8005；请填影视密码（与 NAS 密码可能不同），" +
-                        "密码可选；保存将真实登录验证"
+                    "飞牛影视默认 HTTP 8005（8005 是影视媒体服务端口，" +
+                        "不是 NAS 管理端口）；用户名必填、密码可选" +
+                        "（影视密码与 NAS 密码可能不同）；保存将真实登录验证"
                 TvMountType.ZSPACE ->
                     "极空间影视默认 HTTP 8021；请先开启媒体库服务、用专用账号；" +
                         "保存将真实登录验证"
@@ -3633,19 +3875,43 @@ private fun TvMountFormOverlay(
                         "用专用账号（注意固件要求），密码可选；保存将真实登录验证"
                 TvMountType.SMB ->
                     "SMB 文件读取未接通：保存只做协议协商探测，不会扫描影片"
-                TvMountType.WEBDAV -> "地址可粘贴完整链接自动拆分；未填路径时使用默认路径"
+                TvMountType.WEBDAV ->
+                    "地址可粘贴完整链接自动拆分；路径可留空，保存时先试根目录再试 /dav 并回写"
                 else -> "保存将真实登录验证，令牌加密存本机"
             }
         )
     }
-    var testing by remember(initial.id) { mutableStateOf(false) }
-    var pendingPaste by remember(initial.id) { mutableStateOf<TvSmartPaste?>(null) }
+    var testing by remember(refillKey) { mutableStateOf(false) }
+    var pendingPaste by remember(refillKey) { mutableStateOf<TvSmartPaste?>(null) }
+    // 智能粘贴折叠区（默认收起）：展开后有示例、输入框与解析按钮；
+    // 解析后立即清空输入（粘贴内容可能含凭据，不留屏）。
+    var smartExpanded by remember(refillKey) { mutableStateOf(false) }
+    var pasteText by remember(refillKey) { mutableStateOf("") }
+    // 地址/用户名/密码默认打码、可切换明文核对（保存-重开逐字段
+    // 核对必须能看见原值）；新建地址/用户名默认明文方便填写。
+    var showHost by remember(refillKey) {
+        mutableStateOf(initial.serverUrl.isBlank())
+    }
+    var showUser by remember(refillKey) {
+        mutableStateOf(initial.username.isBlank())
+    }
+    var showPass by remember(refillKey) { mutableStateOf(false) }
 
     val nameFocus = remember { FocusRequester() }
+    val schemeHttpFocus = remember { FocusRequester() }
+    val schemeHttpsFocus = remember { FocusRequester() }
+    val schemeToggleFocus = remember { FocusRequester() }
+    val certFocus = remember { FocusRequester() }
     val hostFocus = remember { FocusRequester() }
     val portFocus = remember { FocusRequester() }
+    val showHostFocus = remember { FocusRequester() }
     val pathFocus = remember { FocusRequester() }
     val userFocus = remember { FocusRequester() }
+    val showUserFocus = remember { FocusRequester() }
+    val showPassFocus = remember { FocusRequester() }
+    val smartToggleFocus = remember { FocusRequester() }
+    val pasteFocus = remember { FocusRequester() }
+    val pasteParseFocus = remember { FocusRequester() }
     val passFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     val saveFocus = remember { FocusRequester() }
@@ -3662,7 +3928,10 @@ private fun TvMountFormOverlay(
         val parsed = tvParseSmartPaste(normalized) ?: return false
         if (parsed.scheme !in listOf("http", "https", "smb")) return false
         // 本地预览确认后才覆盖字段；预览全打码，不上屏完整地址/凭据。
+        // 展开折叠区让预览/应用按钮可见，并清空粘贴输入不留屏。
         pendingPaste = parsed
+        smartExpanded = true
+        pasteText = ""
         msg = "已解析粘贴链接，请核对预览后点应用"
         return true
     }
@@ -3673,7 +3942,13 @@ private fun TvMountFormOverlay(
             else if (parsed.scheme == "smb") "http" else parsed.scheme
         host = parsed.host
         port = parsed.port
-        path = parsed.path.removeSuffix("/web/index.html")
+        // 粘贴链接未写端口：留空按类型示例生效（标题行明文），
+        // 不沿用编辑旧挂载的协议默认口径。
+        blankPortIsSchemeDefault = false
+        // 无路径字段类型（Emby/飞牛/极空间/绿联）不让粘贴路径
+        // 变成看不见的隐藏字段；Jellyfin/WebDAV/SMB 正常填入。
+        path = if (!type.showsPathField) "" else parsed.path
+            .removeSuffix("/web/index.html")
             .removeSuffix("/web").removeSuffix("/web/")
             .let { if (it == "/") "" else it }
         // 粘贴无凭据时保留原用户名/密码，禁止掩码/空值回写覆盖。
@@ -3697,31 +3972,64 @@ private fun TvMountFormOverlay(
     }
 
     fun candidate(): TvMount {
-        // 未改动地址字段时原样返回保存配置，默认值/掩码绝不回写覆盖。
-        val untouched = !isNewMount && scheme == (parsedInitial?.scheme ?: scheme) &&
-            host == (parsedInitial?.host ?: host) &&
-            port == (parsedInitial?.port ?: port) &&
+        // 未改动字段时原样返回保存配置（只应用名称/证书开关），
+        // 默认值/掩码/重拼地址绝不回写覆盖：保存-重开逐字段
+        // 必须一致（协议/地址/端口/路径/用户名/密码/域/证书）。
+        // 路径与回填显示值比较（媒体 /dav 泄漏回填为空、地址
+        // 内嵌路径回填为该路径），不与 initial.path 原始值硬比。
+        val initialPathField = when {
+            type == TvMountType.SMB -> initial.path
+            type.isMediaServer && initial.path.trim() == "/dav" -> ""
+            initial.path.isNotBlank() -> initial.path
+            parsedInitial != null && parsedInitial.path.isNotBlank() ->
+                parsedInitial.path
+            else -> type.defaultPath
+        }
+        val untouched = !isNewMount &&
+            scheme == initialScheme &&
+            host == (parsedInitial?.host
+                ?: initial.serverUrl.removePrefix("smb://")
+                    .substringBefore('/')) &&
+            // 端口：与保存的显式端口原样比（隐式保存回填留空，
+            // 留空即未改动，不误判、也不改写 serverUrl）。
+            port == (parsedInitial?.port ?: "") &&
             user == initial.username && pass == initial.password &&
-            (path == initial.path || path == type.defaultPath)
+            path == initialPathField && domain == initial.domain
         if (untouched) return initial.copy(name = name.trim(), verifyCert = verifyCert)
         val cleanHost = host.trim().trim('/')
         // IPv6 地址拼 URL 必须加方括号（已带方括号不重复加）。
         val hostForUrl = if (cleanHost.contains(':') &&
             !cleanHost.startsWith("[")
         ) "[$cleanHost]" else cleanHost
-        val portNum = port.trim().toIntOrNull()
+        // 端口留空的生效口径：编辑隐式保存且仍留空 -> 保持隐式
+        // （协议默认，不改写 serverUrl）；新建/粘贴/清空显式端口
+        // 后留空 -> 类型示例端口显式落盘（WebDAV 无示例，保持
+        // 隐式协议默认；SMB 探测默认 445，保持隐式）。
+        // 已填端口（含 80/443/445）一律原样保留，剥端口会改
+        // serverUrl 字符串、保存-重开回填不一致。
+        val portNum = port.trim().toIntOrNull() ?: when {
+            blankPortIsSchemeDefault -> null
+            type.isMediaServer && type.examplePort > 0 -> type.examplePort
+            else -> null
+        }
+        val omitImplicitPort = portNum == null
         val serverUrl = when (type) {
             TvMountType.SMB -> buildString {
                 append("smb://").append(hostForUrl)
-                if (portNum != null && portNum != 445) append(':').append(portNum)
+                if (portNum != null && !omitImplicitPort) {
+                    append(':').append(portNum)
+                }
             }
             else -> buildString {
                 append(scheme).append("://").append(hostForUrl)
-                val isDefault = (scheme == "http" && portNum == 80) ||
-                    (scheme == "https" && portNum == 443)
-                if (portNum != null && !isDefault) append(':').append(portNum)
-                if (type.isMediaServer && path.trim().isNotBlank()) {
-                    append('/').append(path.trim().trim('/'))
+                if (portNum != null && !omitImplicitPort) {
+                    append(':').append(portNum)
+                }
+                // 媒体服务器恰为 /dav 是旧默认泄漏，不拼进地址。
+                val mediaPath = path.trim()
+                    .takeIf { it != "/dav" }.orEmpty()
+                if (type.isMediaServer && mediaPath.isNotBlank()) {
+                    append('/').append(mediaPath.trim('/'))
                 }
             }
         }
@@ -3734,10 +4042,16 @@ private fun TvMountFormOverlay(
             name = name.trim(),
             serverUrl = serverUrl,
             path = when (type) {
-                TvMountType.WEBDAV -> path.trim().ifBlank { "/dav" }
-                    .let { if (it.startsWith("/")) it else "/$it" }
+                // WebDAV 留空保持留空：验证探测（先 / 后 /dav）成功后
+                // 由 resolvedConfig 回写最终路径再落盘；填写值优先试。
+                TvMountType.WEBDAV -> path.trim()
+                    .let {
+                        if (it.isEmpty() || it.startsWith("/")) it
+                        else "/$it"
+                    }
                 TvMountType.SMB -> path.trim().trim('/')
-                else -> path.trim()
+                // 媒体服务器默认空；恰为 /dav 清空，其他值原样保留。
+                else -> path.trim().takeIf { it != "/dav" }.orEmpty()
             },
             username = user.trim(),
             password = pass,
@@ -3759,187 +4073,532 @@ private fun TvMountFormOverlay(
                 "服务器地址不正确，请只填主机名或 IP（可粘贴完整链接自动拆分）"
             port.isNotBlank() && (port.trim().toIntOrNull() !in 1..65535) ->
                 "端口不正确，请填写 1-65535"
-            type.isMediaServer && user.isBlank() -> "请填写用户名"
-            // Emby/Jellyfin 无密码用户放行；其余媒体服务按 passwordOptional。
-            type.isMediaServer &&
-                type !in listOf(TvMountType.EMBY, TvMountType.JELLYFIN) &&
-                !type.passwordOptional && pass.isBlank() ->
-                "请填写密码"
+            type.usernameRequired && user.isBlank() -> "请填写用户名"
+            // 仅极空间密码必填；Emby/Jellyfin/飞牛/绿联/WebDAV/SMB 可选。
+            type.passwordRequired && pass.isBlank() -> "请填写密码"
             type == TvMountType.SMB && path.isBlank() -> "请填写共享名"
             else -> null
         }
     }
 
+    // 生效端口（标题行明文常显）：已填用已填；留空时编辑隐式
+    // 保存用协议默认、新建/粘贴用类型示例（WebDAV 用协议默认）。
+    // 切换协议只改 scheme 本身，绝不改 port 字段值；仅当端口
+    // 留空且口径为协议默认时，生效数字随协议变（字段仍为空）。
+    val schemeDefaultPort = when {
+        type == TvMountType.SMB -> 445
+        scheme == "https" -> 443
+        else -> 80
+    }
+    val examplePort = type.examplePort.takeIf { it > 0 } ?: schemeDefaultPort
+    val effectivePort = port.trim().toIntOrNull()
+        ?: if (blankPortIsSchemeDefault) schemeDefaultPort else examplePort
+    val effectivePortSource = when {
+        port.isNotBlank() -> "已填"
+        blankPortIsSchemeDefault -> "协议默认"
+        type.examplePort > 0 -> "示例默认"
+        else -> "协议默认"
+    }
+    // 确认按钮禁用条件：必填未填完（地址*、媒体用户名*、
+    // 极空间密码*、SMB 共享名*）或正在验证。
+    val missingRequired = buildList {
+        if (host.isBlank()) add("服务器地址")
+        if (type.usernameRequired && user.isBlank()) add("用户名")
+        if (type.passwordRequired && pass.isBlank()) add("密码")
+        if (type == TvMountType.SMB && path.isBlank()) add("共享名")
+    }
+    val confirmEnabled = missingRequired.isEmpty() && !testing
+    // 证书开关显示口径：绿联常显；其余仅 HTTPS 或已保存为关时
+    // 显示（保存值不被隐藏，HTTP 时不占行）。
+    val showCertToggle = type == TvMountType.UGREEN ||
+        scheme == "https" || !verifyCert
+
+    // 整屏连续不透明背景（与挂载管理同渐变）：旧半透明底让
+    // 底层管理页标题/行/按钮透出，与表单卡片视觉重叠。
+    // 标题行固定在滚动区外，永不被表单卡覆盖；协议/端口/
+    // 证书状态在标题行明文常显，滚动到任何位置都能核对。
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14).copy(alpha = 0.72f))
-            .focusProperties { exit = { FocusRequester.Cancel } }
-            .padding(horizontal = 44.dp, vertical = 22.dp),
+        modifier = Modifier.fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF0B0E14), Color(0xFF101828), Color(0xFF0D111C))
+                )
+            )
+            .tvDialogFocusTrap()
+            .pointerInput(Unit) { detectTapGestures { } }
+            .padding(horizontal = 44.dp, vertical = 18.dp),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
-            modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.widthIn(max = 820.dp).fillMaxWidth()
+                .fillMaxHeight()
         ) {
-            Text(
-                if (initial.serverUrl.isBlank()) {
-                    "添加${type.label}"
-                } else "编辑${type.label}",
-                color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold
-            )
-            TvTextInputField(
-                value = name,
-                onValueChange = { name = it },
-                label = "名称（可选，留空自动获取）",
-                placeholder = type.label,
-                kind = TvKeyboardKind.TEXT,
-                modifier = Modifier.fillMaxWidth()
-                    .focusRequester(nameFocus)
-                    .focusProperties { down = hostFocus; next = hostFocus }
-            )
-            if (type != TvMountType.SMB) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (initial.serverUrl.isBlank()) {
+                        "添加${type.label}"
+                    } else "编辑${type.label}",
+                    color = Color.White, fontSize = 23.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 1
+                )
+                // 生效协议+端口明文常显（含来源：已填/示例默认/协议默认）。
+                Text(
+                    when (type) {
+                        TvMountType.SMB ->
+                            "SMB · 生效端口 $effectivePort" +
+                                "（$effectivePortSource）"
+                        else ->
+                            scheme.uppercase() +
+                                " · 生效端口 $effectivePort" +
+                                "（$effectivePortSource）" +
+                                if (showCertToggle) {
+                                    " · 证书校验" +
+                                        if (verifyCert) "开" else "关"
+                                } else ""
+                    },
+                    color = Color(0xFF38E1FF), fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Column(
+                modifier = Modifier.fillMaxWidth().weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                TvTextInputField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "名称（可选，留空自动获取）",
+                    placeholder = "留空自动（${type.label}）",
+                    kind = TvKeyboardKind.TEXT,
+                    modifier = Modifier.fillMaxWidth()
+                        .focusRequester(nameFocus)
+                        .focusProperties {
+                            // 协议行必须在焦点链内（旧版名称直跳地址，
+                            // 遥控器到不了协议胶囊/证书开关）。
+                            down = if (type == TvMountType.SMB) {
+                                hostFocus
+                            } else schemeHttpFocus
+                            next = down
+                        }
+                )
+                if (type != TvMountType.SMB) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // 协议明文常显当前值，选中胶囊带 ✓，不靠底色猜。
+                        Text(
+                            "协议：${scheme.uppercase()}",
+                            color = Color.White, fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold, maxLines = 1
+                        )
+                        // 切换协议绝不自动改端口字段值（也不改留空
+                        // 口径）；端口以已填/保存值为准。胶囊与箭头
+                        // 都是真可聚焦控件，遥控确认键走 clickable
+                        // 激活（TvActionCapsule），不是装饰箭头。
+                        TvActionCapsule(
+                            if (scheme == "http") "HTTP ✓" else "HTTP",
+                            Modifier.focusRequester(schemeHttpFocus)
+                                .focusProperties {
+                                    up = nameFocus; down = hostFocus
+                                    right = schemeHttpsFocus
+                                    next = schemeHttpsFocus
+                                    previous = nameFocus
+                                },
+                            accent = scheme == "http"
+                        ) { scheme = "http" }
+                        TvActionCapsule(
+                            if (scheme == "https") "HTTPS ✓" else "HTTPS",
+                            Modifier.focusRequester(schemeHttpsFocus)
+                                .focusProperties {
+                                    up = nameFocus; down = hostFocus
+                                    left = schemeHttpFocus
+                                    right = schemeToggleFocus
+                                    next = schemeToggleFocus
+                                    previous = schemeHttpFocus
+                                },
+                            accent = scheme == "https"
+                        ) { scheme = "https" }
+                        // 箭头切换：确认键激活即 HTTP<->HTTPS 真切换，
+                        // 只翻 scheme，port 字段原样不动。
+                        TvActionCapsule(
+                            "切换 ▸",
+                            Modifier.focusRequester(schemeToggleFocus)
+                                .focusProperties {
+                                    up = nameFocus; down = hostFocus
+                                    left = schemeHttpsFocus
+                                    right = if (showCertToggle) {
+                                        certFocus
+                                    } else hostFocus
+                                    next = right
+                                    previous = schemeHttpsFocus
+                                }
+                        ) {
+                            scheme = if (scheme == "https") {
+                                "http"
+                            } else "https"
+                        }
+                        if (showCertToggle) {
+                            Spacer(modifier = Modifier.width(16.dp))
+                            // 证书校验：绿联常显，其余 HTTPS/已关时显示；
+                            // 开/关明文与开关同向，显示保存值。
+                            Text(
+                                "证书校验：" + if (verifyCert) "开" else "关",
+                                color = if (verifyCert) Color.White
+                                else Color(0xFFFCA5A5),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold, maxLines = 1
+                            )
+                            Switch(
+                                checked = verifyCert,
+                                onCheckedChange = { verifyCert = it },
+                                modifier = Modifier
+                                    .focusRequester(certFocus)
+                                    .focusProperties {
+                                        up = nameFocus; down = portFocus
+                                        left = schemeToggleFocus
+                                        next = hostFocus
+                                        previous = schemeToggleFocus
+                                    }
+                            )
+                            if (!verifyCert) {
+                                Text(
+                                    "已关闭：自签证书可连接，但有中间人风险",
+                                    color = Color(0xFFFCA5A5), fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+                // 地址 + 端口同一行顺序排布：端口固定宽明文框，
+                // 不被地址框挤出/遮挡；路径、账号各占独立行，
+                // 行间固定间距，任何字段卡不与相邻行重叠。
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvTextInputField(
+                        value = host,
+                        onValueChange = { text ->
+                            if (!applySmartPaste(text) && !splitHostPort(text)) {
+                                host = text
+                            }
+                        },
+                        label = when {
+                            initial.serverUrl.isBlank() ->
+                                "服务器地址 *（可粘贴完整链接）"
+                            showHost -> "服务器地址 *（已显示）"
+                            else -> "服务器地址 *（已打码）"
+                        },
+                        placeholder = "局域网地址或域名",
+                        isPassword = !showHost,
+                        kind = TvKeyboardKind.URL,
+                        onDone = {
+                            if (!applySmartPaste(host)) splitHostPort(host)
+                        },
+                        modifier = Modifier.weight(1f)
+                            .focusRequester(hostFocus)
+                            .focusProperties {
+                                up = if (type == TvMountType.SMB) {
+                                    nameFocus
+                                } else schemeHttpFocus
+                                right = portFocus
+                                down = showHostFocus
+                                next = portFocus; previous = up
+                            }
+                    )
+                    TvTextInputField(
+                        value = port,
+                        onValueChange = { port = it.filter { c -> c.isDigit() } },
+                        // 示例常显在标签上（填了端口也看得见），
+                        // 占位只在留空时显示示例数字；字段不预填。
+                        label = "端口（可选，例 $examplePort" +
+                            if (port.isBlank()) {
+                                "，生效 $effectivePort）"
+                            } else "）",
+                        placeholder = examplePort.toString(),
+                        // 端口永远明文显示，绝不打码。
+                        isPassword = false,
+                        kind = TvKeyboardKind.NUMBER,
+                        modifier = Modifier.width(200.dp)
+                            .focusRequester(portFocus)
+                            .focusProperties {
+                                up = if (type == TvMountType.SMB) {
+                                    nameFocus
+                                } else schemeHttpFocus
+                                left = hostFocus
+                                down = showHostFocus
+                                next = showHostFocus; previous = hostFocus
+                            }
+                    )
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("协议", color = Color(0xCCFFFFFF), fontSize = 14.sp)
-                    // 切换协议绝不自动改端口（编辑回填覆盖根源）；端口以保存值为准。
-                    TvActionCapsule("HTTP", accent = scheme == "http") { scheme = "http" }
-                    TvActionCapsule("HTTPS", accent = scheme == "https") { scheme = "https" }
-                    if (scheme == "https") {
-                        Spacer(modifier = Modifier.width(16.dp))
-                        Text("证书校验", color = Color(0xCCFFFFFF), fontSize = 14.sp)
-                        Switch(
-                            checked = verifyCert,
-                            onCheckedChange = { verifyCert = it }
+                    Text(
+                        "地址显示：" + if (showHost) "明文" else "打码",
+                        color = Color(0xCCFFFFFF), fontSize = 13.sp, maxLines = 1
+                    )
+                    TvActionCapsule(
+                        if (showHost) "隐藏地址" else "显示地址",
+                        Modifier.focusRequester(showHostFocus)
+                            .focusProperties {
+                                up = hostFocus
+                                // 无路径字段类型直达用户名，
+                                // 焦点链不指向未组合的路径框。
+                                down = if (type.showsPathField) {
+                                    pathFocus
+                                } else userFocus
+                                next = down; previous = portFocus
+                            },
+                        accent = showHost
+                    ) { showHost = !showHost }
+                }
+                if (type == TvMountType.FEINIU) {
+                    Text(
+                        "注意：8005 是飞牛影视媒体服务端口，不是 NAS 管理端口",
+                        color = Color(0xFFFBBF24), fontSize = 13.sp
+                    )
+                }
+                // 路径字段仅 Jellyfin(Base URL)/WebDAV/SMB(共享名)；
+                // Emby/飞牛/极空间/绿联无此字段（旧路径保存时保留）。
+                if (type.showsPathField) {
+                    TvTextInputField(
+                        value = path,
+                        onValueChange = { text ->
+                            if (!applySmartPaste(text)) path = text
+                        },
+                        label = when (type) {
+                            TvMountType.WEBDAV ->
+                                "路径（可选，留空先试根目录再试 /dav）"
+                            TvMountType.SMB -> "共享名 *"
+                            else -> "基础路径 Base URL（可选）"
+                        },
+                        placeholder = when (type) {
+                            TvMountType.WEBDAV -> "留空自动识别"
+                            TvMountType.SMB -> "共享文件夹名"
+                            else -> "例如 /jellyfin，留空为根路径"
+                        },
+                        kind = TvKeyboardKind.URL,
+                        modifier = Modifier.fillMaxWidth()
+                            .focusRequester(pathFocus)
+                            .focusProperties {
+                                up = showHostFocus; down = userFocus
+                                next = userFocus; previous = showHostFocus
+                            }
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvTextInputField(
+                        value = user,
+                        onValueChange = { user = it },
+                        label = (if (type.usernameRequired) {
+                            "用户名 *"
+                        } else "用户名（可选）") + when {
+                            initial.username.isBlank() -> ""
+                            showUser -> "（已显示）"
+                            else -> "（已打码）"
+                        },
+                        isPassword = !showUser,
+                        kind = TvKeyboardKind.TEXT,
+                        modifier = Modifier.weight(1f)
+                            .focusRequester(userFocus)
+                            .focusProperties {
+                                up = if (type.showsPathField) {
+                                    pathFocus
+                                } else showHostFocus
+                                right = passFocus
+                                down = showUserFocus
+                                next = passFocus; previous = up
+                            }
+                    )
+                    TvTextInputField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        label = if (type.passwordRequired) {
+                            "密码 *"
+                        } else "密码（可选）",
+                        // 密码显示开关见下方行，默认打码。
+                        isPassword = !showPass,
+                        kind = TvKeyboardKind.TEXT,
+                        modifier = Modifier.weight(1f)
+                            .focusRequester(passFocus)
+                            .focusProperties {
+                                up = if (type.showsPathField) {
+                                    pathFocus
+                                } else showHostFocus
+                                left = userFocus
+                                down = showPassFocus
+                                next = showPassFocus; previous = userFocus
+                            }
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "用户名：" + if (showUser) "明文" else "打码",
+                        color = Color(0xCCFFFFFF), fontSize = 13.sp, maxLines = 1
+                    )
+                    TvActionCapsule(
+                        if (showUser) "隐藏用户名" else "显示用户名",
+                        Modifier.focusRequester(showUserFocus)
+                            .focusProperties {
+                                up = userFocus; right = showPassFocus
+                                down = smartToggleFocus
+                                next = showPassFocus; previous = passFocus
+                            },
+                        accent = showUser
+                    ) { showUser = !showUser }
+                    Text(
+                        "密码：" + if (showPass) "明文" else "打码",
+                        color = Color(0xCCFFFFFF), fontSize = 13.sp, maxLines = 1
+                    )
+                    TvActionCapsule(
+                        if (showPass) "隐藏密码" else "显示密码",
+                        Modifier.focusRequester(showPassFocus)
+                            .focusProperties {
+                                up = passFocus; left = showUserFocus
+                                down = smartToggleFocus
+                                next = smartToggleFocus
+                                previous = showUserFocus
+                            },
+                        accent = showPass
+                    ) { showPass = !showPass }
+                }
+                // 智能粘贴折叠区：默认收起，展开有示例+输入+解析按钮；
+                // 地址框直接粘贴完整链接也走同一预览确认。
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TvActionCapsule(
+                        if (smartExpanded) "智能粘贴 ▾" else "智能粘贴 ▸",
+                        Modifier.focusRequester(smartToggleFocus)
+                            .focusProperties {
+                                up = showUserFocus
+                                down = if (smartExpanded) {
+                                    pasteFocus
+                                } else cancelFocus
+                                next = down; previous = showPassFocus
+                            },
+                        accent = smartExpanded
+                    ) { smartExpanded = !smartExpanded }
+                    Text(
+                        "粘贴完整链接自动拆协议/地址/端口/路径/账号",
+                        color = Color(0xCCFFFFFF), fontSize = 13.sp, maxLines = 1
+                    )
+                }
+                if (smartExpanded) {
+                    Text(
+                        "示例：" + when (type) {
+                            TvMountType.SMB -> "smb://服务器地址/共享名"
+                            TvMountType.WEBDAV ->
+                                "https://服务器地址:端口/路径（路径可留空）"
+                            TvMountType.JELLYFIN ->
+                                "http://服务器地址:8096/jellyfin"
+                            TvMountType.UGREEN ->
+                                "https://服务器地址:9443"
+                            else -> "${type.defaultScheme}://服务器地址" +
+                                ":${type.examplePort}"
+                        } + "；也可带账号，预览打码确认后才应用",
+                        color = Color(0xCCFFFFFF), fontSize = 13.sp
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TvTextInputField(
+                            value = pasteText,
+                            onValueChange = { pasteText = it },
+                            label = "粘贴完整链接",
+                            placeholder = "粘贴后点解析",
+                            // 粘贴内容可能含凭据，输入框打码显示。
+                            isPassword = true,
+                            kind = TvKeyboardKind.URL,
+                            onDone = {
+                                if (pasteText.isNotBlank() &&
+                                    !applySmartPaste(pasteText)
+                                ) {
+                                    msg = "粘贴内容无法解析，请粘贴完整链接"
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                                .focusRequester(pasteFocus)
+                                .focusProperties {
+                                    up = smartToggleFocus
+                                    down = pasteParseFocus
+                                    right = pasteParseFocus
+                                    next = pasteParseFocus
+                                    previous = smartToggleFocus
+                                }
                         )
-                        if (!verifyCert) {
-                            Text(
-                                "已关闭：自签证书可连接，但有中间人风险",
-                                color = Color(0xFFFCA5A5), fontSize = 12.sp
-                            )
+                        TvActionCapsule(
+                            "解析粘贴内容",
+                            Modifier.focusRequester(pasteParseFocus)
+                                .focusProperties {
+                                    up = smartToggleFocus
+                                    left = pasteFocus
+                                    down = cancelFocus
+                                    next = cancelFocus
+                                    previous = pasteFocus
+                                },
+                            accent = true,
+                            enabled = pasteText.isNotBlank()
+                        ) {
+                            if (!applySmartPaste(pasteText)) {
+                                msg = "粘贴内容无法解析，请粘贴完整链接"
+                            }
                         }
                     }
                 }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TvTextInputField(
-                    value = host,
-                    onValueChange = { text ->
-                        if (!applySmartPaste(text) && !splitHostPort(text)) {
-                            host = text
+                if (type == TvMountType.SMB) {
+                    TvTextInputField(
+                        value = domain,
+                        onValueChange = { domain = it },
+                        label = "域 / 工作组（可选）",
+                        placeholder = "WORKGROUP",
+                        kind = TvKeyboardKind.TEXT,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "SMB 文件读取未接通：保存只做协议探测，不会扫描出影片。",
+                        color = Color(0xFFFBBF24), fontSize = 13.sp
+                    )
+                }
+                pendingPaste?.let { parsed ->
+                    Text(
+                        "粘贴预览：" + tvSmartPastePreview(parsed),
+                        color = Color(0xFFFBBF24), fontSize = 13.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvActionCapsule("应用粘贴", accent = true) {
+                            confirmSmartPaste()
                         }
-                    },
-                    label = if (initial.serverUrl.isBlank()) {
-                        "服务器地址（可粘贴完整链接）"
-                    } else "服务器地址（已打码，可粘贴新链接）",
-                    placeholder = "局域网地址或域名",
-                    isPassword = initial.serverUrl.isNotBlank(),
-                    kind = TvKeyboardKind.URL,
-                    onDone = {
-                        if (!applySmartPaste(host)) splitHostPort(host)
-                    },
-                    modifier = Modifier.weight(2.2f)
-                        .focusRequester(hostFocus)
-                        .focusProperties {
-                            up = nameFocus; right = portFocus; down = pathFocus
-                            next = portFocus; previous = nameFocus
-                        }
-                )
-                TvTextInputField(
-                    value = port,
-                    onValueChange = { port = it.filter { c -> c.isDigit() } },
-                    label = "端口",
-                    placeholder = type.defaultPort.takeIf { it > 0 }
-                        ?.toString().orEmpty(),
-                    kind = TvKeyboardKind.NUMBER,
-                    modifier = Modifier.weight(1f)
-                        .focusRequester(portFocus)
-                        .focusProperties {
-                            up = nameFocus; left = hostFocus; down = userFocus
-                            next = pathFocus; previous = hostFocus
-                        }
-                )
-            }
-            TvTextInputField(
-                value = path,
-                onValueChange = { text ->
-                    if (!applySmartPaste(text)) path = text
-                },
-                label = when (type) {
-                    TvMountType.WEBDAV -> "路径（默认 /dav，完整路径自动识别）"
-                    TvMountType.SMB -> "共享名"
-                    else -> "路径（可选）"
-                },
-                placeholder = type.defaultPath,
-                kind = TvKeyboardKind.URL,
-                modifier = Modifier.fillMaxWidth()
-                    .focusRequester(pathFocus)
-                    .focusProperties {
-                        up = hostFocus; down = userFocus
-                        next = userFocus; previous = portFocus
+                        TvActionCapsule("取消粘贴") { pendingPaste = null }
                     }
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TvTextInputField(
-                    value = user,
-                    onValueChange = { user = it },
-                    label = if (initial.username.isBlank()) "用户名"
-                    else "用户名（已打码）",
-                    isPassword = initial.username.isNotBlank(),
-                    kind = TvKeyboardKind.TEXT,
-                    modifier = Modifier.weight(1f)
-                        .focusRequester(userFocus)
-                        .focusProperties {
-                            up = pathFocus; right = passFocus; down = cancelFocus
-                            next = passFocus; previous = pathFocus
-                        }
-                )
-                TvTextInputField(
-                    value = pass,
-                    onValueChange = { pass = it },
-                    label = if (
-                        type.passwordOptional ||
-                        type in listOf(TvMountType.EMBY, TvMountType.JELLYFIN)
-                    ) "密码（可选）" else "密码",
-                    isPassword = true,
-                    kind = TvKeyboardKind.TEXT,
-                    modifier = Modifier.weight(1f)
-                        .focusRequester(passFocus)
-                        .focusProperties {
-                            up = portFocus; left = userFocus; down = saveFocus
-                            next = saveFocus; previous = userFocus
-                        }
-                )
-            }
-            if (type == TvMountType.SMB) {
-                TvTextInputField(
-                    value = domain,
-                    onValueChange = { domain = it },
-                    label = "域 / 工作组（可选）",
-                    placeholder = "WORKGROUP",
-                    kind = TvKeyboardKind.TEXT,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    "SMB 文件读取未接通：保存只做协议探测，不会扫描出影片。",
-                    color = Color(0xFFFBBF24), fontSize = 13.sp
-                )
-            }
-            pendingPaste?.let { parsed ->
-                Text(
-                    "粘贴预览：" + tvSmartPastePreview(parsed),
-                    color = Color(0xFFFBBF24), fontSize = 13.sp
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvActionCapsule("应用粘贴", accent = true) { confirmSmartPaste() }
-                    TvActionCapsule("取消粘贴") { pendingPaste = null }
                 }
             }
+            // 页脚固定在滚动区外：提示与取消/保存永不被字段卡
+            // 覆盖，字段再多也只在中间区域滚动。
+            Spacer(modifier = Modifier.height(10.dp))
             Text(
                 tvSanitizeStatus(null, msg),
                 color = Color(0xFF7DD3FC), fontSize = 13.sp
             )
+            if (missingRequired.isNotEmpty()) {
+                Text(
+                    "还差必填：" + missingRequired.joinToString("、") +
+                        "（填完后确认按钮可用）",
+                    color = Color(0xFFFBBF24), fontSize = 13.sp
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
@@ -3948,7 +4607,11 @@ private fun TvMountFormOverlay(
                     "取消",
                     Modifier.focusRequester(cancelFocus)
                         .focusProperties {
-                            up = userFocus; right = saveFocus; next = saveFocus
+                            up = if (smartExpanded) {
+                                pasteParseFocus
+                            } else smartToggleFocus
+                            right = saveFocus
+                            next = saveFocus
                         }
                 ) { onDismiss() }
                 Spacer(modifier = Modifier.width(12.dp))
@@ -3960,12 +4623,15 @@ private fun TvMountFormOverlay(
                     },
                     Modifier.focusRequester(saveFocus)
                         .focusProperties {
-                            up = passFocus; left = cancelFocus
+                            up = smartToggleFocus; left = cancelFocus
                             previous = cancelFocus
                         },
-                    accent = true
+                    accent = true,
+                    // 必填未填完/验证中禁用（变暗、点击无动作，
+                    // 遥控焦点仍可达，缺项见上方提示）。
+                    enabled = confirmEnabled
                 ) {
-                    if (!testing) {
+                    if (confirmEnabled) {
                         val cand = candidate()
                         val invalid = validate(cand)
                         if (invalid != null) {
@@ -3976,8 +4642,8 @@ private fun TvMountFormOverlay(
                             scope.launch {
                                 when (type) {
                                     TvMountType.WEBDAV -> {
-                                        // 详细测试：默认路径失败时探测真实根，
-                                        // resolvedPath 自动填回表单并随保存落盘。
+                                        // 详细测试：填写路径优先，留空先 /
+                                        // 后 /dav；最终路径回填表单并落盘。
                                         val result = TvWebDavScanner
                                             .testConnectionDetailed(
                                                 cand.toWebDavConfig(),
@@ -4028,7 +4694,35 @@ private fun TvMountFormOverlay(
                                             TvMediaServerClient.login(cand, context)
                                         testing = false
                                         msg = tvSanitizeStatus(cand, detail)
-                                        if (loggedIn != null) onSaved(loggedIn)
+                                        if (loggedIn != null &&
+                                            loggedIn.serverUrl != cand.serverUrl
+                                        ) {
+                                            // 协议/端口被自动纠正：先回填
+                                            // 表单明文核对，用户再次保存
+                                            // 才落盘，禁止悄悄改端口/协议
+                                            // 后保存-重开字段对不上。
+                                            tvParseSmartPaste(
+                                                loggedIn.serverUrl
+                                            )?.let { corrected ->
+                                                scheme = corrected.scheme
+                                                host = corrected.host
+                                                port = corrected.port
+                                                blankPortIsSchemeDefault =
+                                                    false
+                                                if (corrected.path
+                                                        .isNotBlank()
+                                                ) {
+                                                    path = corrected.path
+                                                }
+                                            }
+                                            msg = tvSanitizeStatus(
+                                                cand, detail
+                                            ) + "；已回填纠正后的协议/端口" +
+                                                "（见标题行），核对后再次" +
+                                                "点验证并保存"
+                                        } else if (loggedIn != null) {
+                                            onSaved(loggedIn)
+                                        }
                                     }
                                     TvMountType.SMB -> {
                                         val diagnostic =

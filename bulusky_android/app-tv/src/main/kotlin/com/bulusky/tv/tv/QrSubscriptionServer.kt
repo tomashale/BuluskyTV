@@ -1426,29 +1426,9 @@ class QrSubscriptionServer private constructor(
         val params = parseFormUrlEncoded(body)
         val token = params["token"].orEmpty()
         val session = mountSessionOrError(conn, token) ?: return
-        val type = params["type"].orEmpty().trim().uppercase()
-        val address = params["address"].orEmpty().trim()
-        val request = MountImportRequest(
-            type = type,
-            name = params["name"].orEmpty().trim().take(64),
-            address = address,
-            path = params["path"].orEmpty().trim().take(512),
-            username = params["username"].orEmpty().trim().take(128),
-            password = params["password"].orEmpty().take(256),
-            verifyCert = params["verifyCert"] != "0"
-        )
-        val error = when {
-            type !in setOf("WEBDAV", "EMBY", "JELLYFIN", "FEINIU", "ZSPACE", "UGREEN", "SMB") ->
-                "请选择挂载类型"
-            type == "SMB" ->
-                "SMB 尚未接通，不能保存；请在设备上开启 WebDAV 后改用 WebDAV 挂载"
-            address.isBlank() -> "请填写服务器地址"
-            !PlaybackUrlSafety.isHttpUrl(address) ->
-                "服务器地址须为 http/https 地址（可带端口），请核对后重试"
-            else -> null
-        }
-        if (error != null) {
-            val html = mountImportHtml(token, error)
+        val (request, error) = mountRequestFromParams(params)
+        if (error != null || request == null) {
+            val html = mountImportHtml(token, error ?: "请核对挂载信息后重试")
             sendRawResponse(conn, 200, "OK",
                 "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
             return
@@ -1469,6 +1449,651 @@ class QrSubscriptionServer private constructor(
             "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
     }
 
+    /**
+     * 跨屏挂载表单服务端拼装与校验（/manage 与 /mount 共用，矩阵与
+     * 手机端/电视端一致）：名称可选；协议/主机/端口分栏，端口不填
+     * 按类型默认（Emby/Jellyfin 8096、飞牛 8005、极空间 8021、
+     * 绿联 HTTPS 9443、WebDAV 按协议 80/443）；路径仅 WebDAV
+     * （可选，留空探测）与 Jellyfin 基础路径（可选，拼进地址，
+     * 媒体客户端只读 serverUrl）；Emby/飞牛/极空间/绿联无路径，
+     * 提交的 path 一律丢弃不落盘。账号/密码：极空间两者必填，
+     * Emby/Jellyfin/飞牛/绿联账号必填密码可选，WebDAV 两者可选。
+     * SMB 未接通、本地影片须电视添加，诚实拒绝。兼容旧表单整段
+     * URL 地址（拆协议/主机/端口/路径/userinfo）。
+     * 返回 (请求, 错误文案)，恰一非空。
+     */
+    private fun mountRequestFromParams(
+        params: Map<String, String>
+    ): Pair<MountImportRequest?, String?> {
+        val type = params["type"].orEmpty().trim().uppercase()
+        if (type !in setOf("WEBDAV", "EMBY", "JELLYFIN", "FEINIU",
+                "ZSPACE", "UGREEN", "SMB", "LOCAL")) {
+            return null to "请选择挂载类型"
+        }
+        if (type == "SMB") {
+            return null to "SMB 尚未接通，不能保存；请在设备上开启 WebDAV 后改用 WebDAV 挂载"
+        }
+        if (type == "LOCAL") {
+            return null to "本地影片请在电视上选择文件夹添加"
+        }
+        val defaultScheme = if (type == "UGREEN") "https" else "http"
+        val defaultPort = when (type) {
+            "EMBY", "JELLYFIN" -> 8096
+            "FEINIU" -> 8005
+            "ZSPACE" -> 8021
+            "UGREEN" -> 9443
+            else -> 0
+        }
+        var scheme = params["scheme"].orEmpty().trim().lowercase()
+            .takeIf { it == "http" || it == "https" } ?: defaultScheme
+        var host = params["address"].orEmpty().trim()
+        var portText = params["port"].orEmpty().trim()
+        var path = params["path"].orEmpty().trim().take(512)
+        var username = params["username"].orEmpty().trim().take(128)
+        var password = params["password"].orEmpty().take(256)
+        // 旧整段 URL：拆分后与分栏字段同口径拼回，不整段落盘。
+        if (host.contains("://")) {
+            val urlScheme = host.substringBefore("://").lowercase()
+            scheme = when (urlScheme) {
+                "webdav" -> "http"
+                "davs" -> "https"
+                "http", "https" -> urlScheme
+                else -> return null to "服务器地址须为 http/https 地址，请核对后重试"
+            }
+            val rest = host.substringAfter("://")
+            val authority = rest.substringBefore('/')
+            if (path.isBlank()) {
+                path = rest.substringAfter('/', "")
+                    .let { if (it.isEmpty()) "" else "/$it" }.trimEnd('/')
+            }
+            if (authority.contains('@')) {
+                val userInfo = authority.substringBeforeLast('@')
+                if (username.isBlank()) {
+                    username = runCatching {
+                        URLDecoder.decode(userInfo.substringBefore(':'), "UTF-8")
+                    }.getOrDefault(userInfo.substringBefore(':')).take(128)
+                }
+                if (password.isEmpty() && userInfo.contains(':')) {
+                    password = runCatching {
+                        URLDecoder.decode(userInfo.substringAfter(':'), "UTF-8")
+                    }.getOrDefault(userInfo.substringAfter(':')).take(256)
+                }
+            }
+            val hostPort = authority.substringAfterLast('@')
+            if (hostPort.startsWith("[")) {
+                val close = hostPort.indexOf(']')
+                host = if (close > 0) hostPort.substring(0, close + 1) else hostPort
+                if (portText.isBlank() && close > 0 &&
+                    hostPort.getOrNull(close + 1) == ':') {
+                    portText = hostPort.substring(close + 2)
+                }
+            } else if (hostPort.count { it == ':' } == 1) {
+                host = hostPort.substringBefore(':')
+                if (portText.isBlank()) portText = hostPort.substringAfter(':')
+            } else {
+                host = hostPort
+            }
+        }
+        val hostError = when {
+            host.isBlank() -> "请填写服务器地址"
+            host.any { it.isWhitespace() || it.isISOControl() } ||
+                host.contains('@') || host.contains('/') ||
+                host.contains('?') || host.contains('#') ->
+                "服务器地址不正确，请只填主机名或 IP（完整链接可用智能粘贴）"
+            host.contains(':') && !host.contains("::") &&
+                !host.startsWith("[") ->
+                "端口请填到端口栏，地址只填主机"
+            else -> null
+        }
+        if (hostError != null) return null to hostError
+        val port = if (portText.isBlank()) {
+            if (defaultPort > 0) defaultPort
+            else if (scheme == "https") 443 else 80
+        } else {
+            portText.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?: return null to "端口不正确，请填写 1–65535 或留空"
+        }
+        val usernameRequired = type in setOf(
+            "EMBY", "JELLYFIN", "FEINIU", "ZSPACE", "UGREEN")
+        if (usernameRequired && username.isBlank()) {
+            return null to "请填写账号"
+        }
+        if (type == "ZSPACE" && password.isEmpty()) {
+            return null to "请填写密码"
+        }
+        val hostForUrl = if (host.contains(':') && !host.startsWith("[")) {
+            "[$host]"
+        } else host
+        val writePort = portText.isNotBlank() || defaultPort > 0
+        val jellyfinBase = if (type == "JELLYFIN") {
+            val base = path.trim().trim('/')
+            if (base.isEmpty() || base == "dav") "" else "/$base"
+        } else ""
+        val address = buildString {
+            append(scheme).append("://").append(hostForUrl)
+            if (writePort) append(':').append(port)
+            append(jellyfinBase)
+        }
+        if (!PlaybackUrlSafety.isHttpUrl(address)) {
+            return null to "服务器地址须为 http/https 地址（可带端口），请核对后重试"
+        }
+        val requestPath = when (type) {
+            // WebDAV 留空保持留空待探测，填写值规范化后优先试。
+            "WEBDAV" -> path.trim().let {
+                if (it.isEmpty() || it.startsWith("/")) it else "/$it"
+            }
+            // Jellyfin 基础路径已拼进地址；其余媒体无路径字段。
+            else -> ""
+        }
+        return MountImportRequest(
+            type = type,
+            name = params["name"].orEmpty().trim().take(64),
+            address = address,
+            path = requestPath,
+            username = username,
+            password = password,
+            verifyCert = params["verifyCert"] != "0"
+        ) to null
+    }
+
+    /** 跨屏挂载表单共用玻璃样式（/manage 与 /mount 同一份，无白底手风琴）。 */
+    private fun mountFormCss(): String = """
+        .mf-hint{margin:10px 0 0;font-size:13px;line-height:1.6;
+          color:rgba(226,232,240,.62)}
+        .mf-hint.warn{color:#fcd34d}
+        .mf-effective{margin:12px 0 0;font-size:14px;font-weight:600;
+          color:#a5f3fc;line-height:1.6}
+        .mf-addr{display:flex;gap:10px;align-items:flex-start}
+        .mf-addr .mf-scheme{flex:none;width:112px}
+        .mf-addr .mf-host{flex:1;min-width:0}
+        .mf-addr .mf-port{flex:none;width:104px}
+        .mf-port-hint{margin:6px 0 0;font-size:12px;
+          color:rgba(226,232,240,.5);line-height:1.5}
+        .mf-pass{display:flex;gap:10px;align-items:stretch}
+        .mf-pass input{flex:1;min-width:0}
+        .mf-pass button{flex:none;width:auto;margin-top:0;
+          padding:0 16px;min-height:0;border-radius:14px;
+          background:rgba(34,211,238,.18);color:#a5f3fc;font-size:14px}
+        .mf-seg{display:flex;gap:10px}
+        .mf-seg label{flex:1;margin:0;padding:12px;border-radius:14px;
+          border:1px solid rgba(255,255,255,.10);
+          background:rgba(255,255,255,.07);color:#f8fafc;font-size:14px;
+          text-align:center;cursor:pointer;
+          backdrop-filter:blur(14px) saturate(150%);
+          -webkit-backdrop-filter:blur(14px) saturate(150%)}
+        .mf-seg input{width:auto;margin:0 6px 0 0;accent-color:#22d3ee}
+        button:disabled{opacity:.45;cursor:not-allowed}
+        input:disabled,select:disabled{opacity:.5}
+        select option{background:#0f172a;color:#f8fafc}
+        input[type=checkbox],input[type=radio]{accent-color:#22d3ee}
+        .file input::file-selector-button{border:0;border-radius:10px;
+          padding:8px 14px;background:rgba(34,211,238,.22);
+          color:#a5f3fc;font-weight:600;cursor:pointer}
+    """.trimIndent()
+
+    /**
+     * 跨屏挂载单表单（类型选择切换矩阵，不再 8 份手风琴表单）：
+     * 初始渲染为 WebDAV 矩阵，JS 按类型更新必填/路径/端口示例/
+     * 证书行/生效协议端口与确认禁用；无 JS 时服务端仍按矩阵校验。
+     * 地址栏只填主机、占位不写假地址，生效行只明文协议+端口。
+     */
+    private fun mountFormHtml(
+        action: String, token: String, includeLocal: Boolean
+    ): String {
+        val t = escapeHtml(token)
+        val localOption = if (includeLocal) {
+            "<option value=\"LOCAL\">本地影片（电视上添加）</option>"
+        } else ""
+        return """
+        <form method="POST" action="$action" accept-charset="UTF-8"
+          class="mount-form">
+          <input type="hidden" name="token" value="$t" />
+          <label>挂载类型</label>
+          <select name="type" class="mf-type">
+            <option value="WEBDAV">WebDAV</option>
+            <option value="EMBY">Emby</option>
+            <option value="JELLYFIN">Jellyfin</option>
+            <option value="FEINIU">飞牛影视</option>
+            <option value="ZSPACE">极空间影视</option>
+            <option value="UGREEN">绿联云</option>
+            <option value="SMB">SMB（未接通）</option>
+            $localOption
+          </select>
+          <p class="mf-hint">路径可留空自动识别（先根目录再 /dav）；账号密码可不填（匿名）。</p>
+          <label>名称（可不填）</label>
+          <input name="name" autocomplete="off" placeholder="例如：家里 NAS" />
+          <label>协议 / 服务器地址 * / 端口（可不填）</label>
+          <div class="mf-addr">
+            <select name="scheme" class="mf-scheme" aria-label="协议">
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+            </select>
+            <input name="address" class="mf-host" required inputmode="url"
+              autocomplete="off" autocapitalize="off" autocorrect="off"
+              spellcheck="false" placeholder="主机名或 IP（不带协议）" />
+            <input name="port" class="mf-port" inputmode="numeric"
+              autocomplete="off" placeholder="例：80" />
+          </div>
+          <p class="mf-port-hint">例：80，可不填；不填使用该端口</p>
+          <p class="mf-effective" role="status">将使用：HTTP · 端口 80（默认）</p>
+          <div class="mf-path-row">
+            <label class="mf-path-label">挂载路径（可不填，留空自动识别）</label>
+            <input name="path" class="mf-path" autocomplete="off"
+              autocapitalize="off" autocorrect="off" spellcheck="false"
+              placeholder="留空自动识别（先根目录再 /dav）" />
+          </div>
+          <label class="mf-user-label">账号（可不填）</label>
+          <input name="username" class="mf-user" autocomplete="off"
+            autocapitalize="off" autocorrect="off" />
+          <label class="mf-pass-label">密码（可不填）</label>
+          <div class="mf-pass">
+            <input name="password" class="mf-password" type="password"
+              autocomplete="off" />
+            <button type="button" class="mf-pass-toggle">显示</button>
+          </div>
+          <div class="mf-cert-row" style="display:none">
+            <label>HTTPS 证书校验</label>
+            <div class="mf-seg">
+              <label><input type="radio" name="verifyCert" value="1"
+                checked />校验开</label>
+              <label><input type="radio" name="verifyCert" value="0" />校验关（自签证书）</label>
+            </div>
+          </div>
+          <button type="submit" class="mf-submit">保存到电视并扫描</button>
+        </form>
+        """.trimIndent()
+    }
+
+    /**
+     * 跨屏挂载表单矩阵脚本（/manage 与 /mount 共用）：按类型更新
+     * 必填标记、路径字段（Emby 无）、端口示例常显、证书行、生效
+     * 协议+端口明文，确认按钮未满足必填时禁用。纯本地 DOM，
+     * 不联网；智能粘贴填入后派发事件走同一更新。
+     */
+    private fun mountFormScript(): String = """
+        <script>
+        (function(){
+          var SPEC = {
+            WEBDAV:{scheme:'http',port:0,userReq:false,passReq:false,
+              path:'webdav',
+              hint:'路径可留空自动识别（先根目录再 /dav）；账号密码可不填（匿名）。'},
+            EMBY:{scheme:'http',port:8096,userReq:true,passReq:false,
+              path:'none',
+              hint:'Emby 默认端口 8096，账号必填、密码可不填（无密码用户）。'},
+            JELLYFIN:{scheme:'http',port:8096,userReq:true,passReq:false,
+              path:'base',
+              hint:'Jellyfin 默认端口 8096；反向代理子路径填基础路径，如 /jellyfin。'},
+            FEINIU:{scheme:'http',port:8005,userReq:true,passReq:false,
+              path:'none',hint:'飞牛影视默认 HTTP 8005，账号必填、密码可不填。'},
+            ZSPACE:{scheme:'http',port:8021,userReq:true,passReq:true,
+              path:'none',hint:'极空间影视默认 HTTP 8021，账号密码均必填。'},
+            UGREEN:{scheme:'https',port:9443,userReq:true,passReq:false,
+              path:'none',
+              hint:'绿联云默认 HTTPS 9443，账号必填、密码可不填；自签证书可关证书校验（只对这一挂载）。'},
+            SMB:{scheme:'smb',port:445,userReq:false,passReq:false,
+              path:'share',probe:true,
+              hint:'SMB 尚未接通：当前只能查看表单、不能保存或扫描影片。请开启 WebDAV 后用 WebDAV 挂载。'},
+            LOCAL:{scheme:'http',port:0,userReq:false,passReq:false,
+              path:'none',local:true,
+              hint:'本地影片请在电视上选择文件夹添加，手机端不能保存。'}
+          };
+          document.querySelectorAll('form.mount-form').forEach(function(form){
+            var typeSel = form.querySelector('.mf-type');
+            var schemeSel = form.querySelector('.mf-scheme');
+            var host = form.querySelector('.mf-host');
+            var port = form.querySelector('.mf-port');
+            var portHint = form.querySelector('.mf-port-hint');
+            var effective = form.querySelector('.mf-effective');
+            var hint = form.querySelector('.mf-hint');
+            var pathRow = form.querySelector('.mf-path-row');
+            var pathLabel = form.querySelector('.mf-path-label');
+            var path = form.querySelector('.mf-path');
+            var userLabel = form.querySelector('.mf-user-label');
+            var user = form.querySelector('.mf-user');
+            var passLabel = form.querySelector('.mf-pass-label');
+            var pass = form.querySelector('.mf-password');
+            var passToggle = form.querySelector('.mf-pass-toggle');
+            var certRow = form.querySelector('.mf-cert-row');
+            var submit = form.querySelector('.mf-submit');
+            var portTouched = false;
+            port.addEventListener('input', function(){ portTouched = true; });
+            function spec(){ return SPEC[typeSel.value] || SPEC.WEBDAV; }
+            function examplePort(){
+              var sp = spec();
+              if(sp.port > 0) return sp.port;
+              return schemeSel.value === 'https' ? 443 : 80;
+            }
+            function hostValid(){
+              var h = host.value.trim();
+              if(!h) return false;
+              if(/[\s@\/?#]/.test(h) || h.indexOf('://') >= 0) return false;
+              if(h.indexOf(':') >= 0 && h.indexOf('::') < 0 &&
+                 h.charAt(0) !== '[') return false;
+              return true;
+            }
+            function update(){
+              var sp = spec();
+              hint.textContent = sp.hint;
+              hint.className = 'mf-hint' +
+                ((sp.probe || sp.local) ? ' warn' : '');
+              var isSmb = typeSel.value === 'SMB';
+              if(isSmb){
+                if(schemeSel.value !== 'smb'){
+                  schemeSel.innerHTML =
+                    '<option value="smb">SMB</option>';
+                  schemeSel.value = 'smb';
+                }
+              } else if(schemeSel.value === 'smb'){
+                schemeSel.innerHTML =
+                  '<option value="http">HTTP</option>' +
+                  '<option value="https">HTTPS</option>';
+                schemeSel.value = sp.scheme;
+              }
+              schemeSel.disabled = !!sp.local;
+              host.disabled = !!sp.local;
+              port.disabled = !!sp.local;
+              user.disabled = !!sp.local;
+              pass.disabled = !!sp.local;
+              path.disabled = !!sp.local;
+              var ex = examplePort();
+              port.placeholder = '例：' + ex;
+              portHint.textContent = '例：' + ex + '，可不填；不填使用该端口';
+              var portText = port.value.trim();
+              var portNum = portText === '' ? ex : parseInt(portText, 10);
+              var portValid = portText === '' ||
+                (/^\d+$/.test(portText) && portNum >= 1 && portNum <= 65535);
+              var certShown = typeSel.value === 'UGREEN' ||
+                (schemeSel.value === 'https' && !sp.probe && !sp.local);
+              certRow.style.display = certShown ? '' : 'none';
+              var certOn = form.querySelector(
+                'input[name=verifyCert]:checked');
+              effective.textContent = sp.local ?
+                '本地影片在电视上添加' :
+                '将使用：' + schemeSel.value.toUpperCase() + ' · 端口 ' +
+                (portValid ? portNum : '不正确（1–65535）') +
+                (portText === '' && portValid ? '（默认）' : '') +
+                ((certShown || (certOn && certOn.value === '0')) ?
+                  ' · 证书校验' +
+                  (certOn && certOn.value === '0' ? '关' : '开') : '');
+              if(sp.path === 'none'){
+                pathRow.style.display = 'none';
+              } else {
+                pathRow.style.display = '';
+                if(sp.path === 'webdav'){
+                  pathLabel.textContent = '挂载路径（可不填，留空自动识别）';
+                  path.placeholder = '留空自动识别（先根目录再 /dav）';
+                } else if(sp.path === 'base'){
+                  pathLabel.textContent = '基础路径（可不填）';
+                  path.placeholder = '例：/jellyfin（反向代理子路径）';
+                } else {
+                  pathLabel.textContent = '共享名';
+                  path.placeholder = '例：Movies';
+                }
+              }
+              userLabel.textContent = sp.userReq ? '账号 *' : '账号（可不填）';
+              passLabel.textContent = sp.passReq ? '密码 *' : '密码（可不填）';
+              user.required = !!sp.userReq;
+              pass.required = !!sp.passReq;
+              host.required = !sp.local;
+              var valid = !sp.probe && !sp.local && hostValid() &&
+                portValid &&
+                (!sp.userReq || user.value.trim() !== '') &&
+                (!sp.passReq || pass.value !== '');
+              submit.disabled = !valid;
+              submit.textContent = sp.probe ? 'SMB 未接通' :
+                sp.local ? '请在电视上添加' : '保存到电视并扫描';
+            }
+            typeSel.addEventListener('change', function(){
+              var sp = spec();
+              // SMB 的协议下拉只有 SMB 一项：切绿联时先不赋值，
+              // 由 update 重建 HTTP/HTTPS 选项并落到 HTTPS 默认。
+              if(typeSel.value === 'UGREEN' &&
+                 schemeSel.value !== 'smb'){
+                schemeSel.value = 'https';
+              }
+              if(!portTouched) port.value = '';
+              update();
+            });
+            form.addEventListener('input', update);
+            form.addEventListener('change', update);
+            passToggle.addEventListener('click', function(){
+              var show = pass.type === 'password';
+              pass.type = show ? 'text' : 'password';
+              passToggle.textContent = show ? '隐藏' : '显示';
+            });
+            update();
+          });
+        })();
+        </script>
+    """.trimIndent()
+
+    /**
+     * 智能粘贴入口（挂载页专用，/manage 挂载区与 /mount 共用同一份）：
+     * 粘贴框无 name 属性，内容永不随表单提交；解析只在手机浏览器本地
+     * 进行（无 fetch/无上报），预览只显示打码主机与凭据有无，填入后
+     * 立即清空粘贴框，避免完整地址/凭据留在屏幕上。填入只写现有表单
+     * 字段（name/address/path/username/password 与类型选择），不自动
+     * 提交，保存仍走原有 /manage/mount、/mount/submit 端点由用户确认。
+     */
+    private fun smartPasteHtml(): String = """
+        <div class="smart-paste">
+          <label>智能粘贴</label>
+          <textarea class="sp-input" rows="3" autocomplete="off"
+            autocapitalize="off" autocorrect="off" spellcheck="false"
+            placeholder="粘贴完整链接，或带「地址 / 账号 / 密码」标签的文本，本地解析填入下方表单"></textarea>
+          <button type="button" class="sp-apply">解析并填入</button>
+          <p class="sp-preview" role="status"></p>
+        </div>
+    """.trimIndent()
+
+    private fun smartPasteScript(): String = """
+        <script>
+        (function(){
+          var box = document.querySelector('.smart-paste');
+          if(!box) return;
+          var input = box.querySelector('.sp-input');
+          var btn = box.querySelector('.sp-apply');
+          var prev = box.querySelector('.sp-preview');
+          var labels = {WEBDAV:'WebDAV',EMBY:'Emby',JELLYFIN:'Jellyfin',
+            FEINIU:'飞牛影视',ZSPACE:'极空间影视',UGREEN:'绿联云',
+            SMB:'SMB',LOCAL:'本地影片'};
+          function safeDecode(s){
+            try{ return decodeURIComponent(s); }catch(e){ return s; }
+          }
+          // 打码口径与电视端智能粘贴预览一致：只露首两字与末段。
+          function maskHost(h){
+            if(!h || h.length <= 2) return '***';
+            var i = h.lastIndexOf('.');
+            return i > 0 ? h.slice(0,2) + '***.' + h.slice(i + 1)
+                         : h.slice(0,2) + '***';
+          }
+          function typeFromText(t){
+            var s = (t || '').toLowerCase();
+            if(/极空间|极影视|zspace|jikongjian/.test(s)) return 'ZSPACE';
+            if(/飞牛|feiniu|fnnas|fnos/.test(s)) return 'FEINIU';
+            if(/绿联|ugreen/.test(s)) return 'UGREEN';
+            if(/jellyfin/.test(s)) return 'JELLYFIN';
+            if(/emby/.test(s)) return 'EMBY';
+            if(/webdav|davs?:\/\//.test(s)) return 'WEBDAV';
+            if(/smb|cifs/.test(s)) return 'SMB';
+            return '';
+          }
+          function labeled(t){
+            var out = {}, hits = [], m;
+            // 前缀捕获代替 lookbehind（旧 Safari 不支持）：标签前
+            // 不能是英文字母，避免 hostname 里的 host: 误匹配。
+            var re = /(^|[^A-Za-z])(类型|type|名称|name|服务器地址|地址|server|url|host|端口|port|路径|path|账号|用户名|username|user|密码|password|pass)\s*[:：=]\s*/gi;
+            while((m = re.exec(t)) !== null){
+              hits.push({k:m[2].toLowerCase(),
+                start:m.index + m[1].length, vstart:re.lastIndex});
+            }
+            var keyOf = { '类型':'type','type':'type','名称':'name','name':'name',
+              '服务器地址':'address','地址':'address','server':'address',
+              'url':'address','host':'address','端口':'port','port':'port',
+              '路径':'path','path':'path','账号':'username','用户名':'username',
+              'username':'username','user':'username','密码':'password',
+              'password':'password','pass':'password' };
+            for(var i = 0; i < hits.length; i++){
+              var end = i + 1 < hits.length ? hits[i + 1].start : t.length;
+              var v = t.slice(hits[i].vstart, end).split(/\r?\n/)[0]
+                .trim().replace(/[\s,，;；]+$/, '');
+              var key = keyOf[hits[i].k];
+              if(key && v && !out[key]) out[key] = v;
+            }
+            return out;
+          }
+          function parse(raw){
+            var t = (raw || '').trim().slice(0, 4096);
+            if(!t) return null;
+            var f = labeled(t), j = null;
+            if(t.charAt(0) === '{'){ try{ j = JSON.parse(t); }catch(e){} }
+            if(j){
+              f.type = f.type || j.type || '';
+              f.name = f.name || j.name || '';
+              f.address = f.address || j.address || j.serverUrl || j.url || j.host || '';
+              f.port = f.port || (j.port ? String(j.port) : '');
+              f.path = f.path || j.path || '';
+              f.username = f.username || j.username || '';
+              f.password = f.password || j.password || '';
+            }
+            var addr = f.address || '';
+            if(!addr){
+              var um = t.match(/(?:webdav|davs|https?|smb|emby|jellyfin):\/\/[^\s"'<>，。；;]+/i);
+              if(um) addr = um[0];
+            }
+            if(!addr){
+              var bm = t.match(/(?:^|\s)(((?:\d{1,3}\.){3}\d{1,3}|localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d{1,5})?(?:\/[^\s"'<>]*)?)/i);
+              if(bm) addr = bm[1];
+            }
+            if(!addr) return null;
+            addr = addr.replace(/[，。；;]+$/, '');
+            var scheme = '', sm = addr.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+            if(sm) scheme = sm[1].toLowerCase();
+            var type = typeFromText(f.type) || typeFromText(t);
+            if(scheme === 'webdav'){ scheme = 'http'; type = type || 'WEBDAV'; }
+            if(scheme === 'davs'){ scheme = 'https'; type = type || 'WEBDAV'; }
+            if(scheme === 'emby'){ scheme = 'http'; type = type || 'EMBY'; }
+            if(scheme === 'jellyfin'){ scheme = 'http'; type = type || 'JELLYFIN'; }
+            if(scheme === 'smb') type = type || 'SMB';
+            if(!scheme){
+              scheme = (f.port === '443' || type === 'UGREEN') ? 'https' : 'http';
+              addr = scheme + '://' + addr;
+            } else if(scheme !== 'http' && scheme !== 'https' && scheme !== 'smb'){
+              return null;
+            }
+            var u;
+            try{ u = new URL(addr); }catch(e){ return null; }
+            if(!u.hostname) return null;
+            var port = f.port || u.port || '';
+            if(port && !/^\d{1,5}$/.test(port)) port = u.port || '';
+            // 定版默认端口只在类型未明示时作推断（极空间/飞牛/绿联）。
+            if(!type){
+              if(port === '8021') type = 'ZSPACE';
+              else if(port === '8005') type = 'FEINIU';
+              else if(port === '9443') type = 'UGREEN';
+            }
+            var path = f.path || safeDecode(u.pathname || '');
+            path = path.replace(/\/web\/index\.html$/, '')
+                       .replace(/\/web\/?$/, '');
+            if(path === '/') path = '';
+            return { type:type, scheme:scheme,
+              host:u.hostname.replace(/^\[|\]$/g, ''), port:port, path:path,
+              name:f.name || '',
+              username:f.username || safeDecode(u.username || ''),
+              password:f.password || safeDecode(u.password || '') };
+          }
+          function forms(){
+            return Array.prototype.slice.call(document.querySelectorAll(
+              'form[action="/manage/mount"],form[action="/mount/submit"]'));
+          }
+          function targetForm(type){
+            var fs = forms();
+            return fs.length ? fs[0] : null;
+          }
+          function effectiveType(p, form){
+            if(p.type) return p.type;
+            var sel = form.querySelector('select[name=type]');
+            if(sel) return sel.value;
+            var hid = form.querySelector('input[name=type]');
+            return hid ? hid.value : 'WEBDAV';
+          }
+          function preview(p){
+            if(!p) return '未能解析：请粘贴完整链接，或带「地址 / 账号 / 密码」标签的文本。';
+            var form = targetForm(p.type);
+            var type = form ? effectiveType(p, form) : (p.type || 'WEBDAV');
+            return '预览（本地解析，已打码）：' + (labels[type] || type) + ' · ' +
+              p.scheme + '://' + maskHost(p.host) +
+              (p.port ? ':' + p.port : '') +
+              (p.path ? '（含路径）' : '（根路径）') +
+              ' · 用户名' + (p.username ? '已填（打码）' : '无') +
+              ' · 密码' + (p.password ? '已填（打码）' : '无') +
+              (type === 'SMB' ? ' · SMB 尚未接通，保存会被电视拒绝' : '');
+          }
+          input.addEventListener('input', function(){
+            prev.textContent = input.value.trim() ? preview(parse(input.value)) : '';
+          });
+          btn.addEventListener('click', function(){
+            var p = parse(input.value);
+            if(!p){ prev.textContent = preview(null); return; }
+            var form = targetForm(p.type);
+            if(!form){ prev.textContent = '未找到挂载表单，请刷新页面后重试。'; return; }
+            var type = effectiveType(p, form);
+            var sel = form.querySelector('select[name=type]');
+            if(sel && p.type && sel.value !== p.type){
+              sel.value = p.type;
+              sel.dispatchEvent(new Event('change', {bubbles:true}));
+            }
+            function set(name, val){
+              if(!val) return;
+              var el = form.querySelector('[name="' + name + '"]');
+              if(el) el.value = val;
+            }
+            // 分栏填入：协议/主机/端口/路径各归其位，地址栏不留整段链接。
+            var schemeSel = form.querySelector('select[name=scheme]');
+            if(schemeSel && p.scheme) schemeSel.value = p.scheme;
+            var host = p.host.indexOf(':') >= 0 ? '[' + p.host + ']' : p.host;
+            set('address', host);
+            var portEl = form.querySelector('[name="port"]');
+            if(portEl) portEl.value = p.port || '';
+            // 无路径字段类型（Emby/飞牛/极空间/绿联）：/emby、/web
+            // 由客户端自动处理直接丢弃；其他路径如实提示未填入。
+            var pathNote = '';
+            var pathEl = form.querySelector('[name="path"]');
+            var hasPath = type === 'WEBDAV' || type === 'JELLYFIN' ||
+              type === 'SMB';
+            if(pathEl){
+              if(hasPath){
+                pathEl.value = type === 'SMB' ?
+                  p.path.replace(/^\/+|\/+$/g, '') : p.path;
+              } else {
+                pathEl.value = '';
+                if(p.path && p.path !== '/emby'){
+                  pathNote = ' 该类型无路径字段，粘贴中的路径未填入。';
+                }
+              }
+            }
+            set('name', p.name);
+            set('username', p.username);
+            set('password', p.password);
+            form.dispatchEvent(new Event('input', {bubbles:true}));
+            var d = form.closest ? form.closest('details') : null;
+            while(d){
+              d.open = true;
+              d = d.parentElement && d.parentElement.closest
+                ? d.parentElement.closest('details') : null;
+            }
+            input.value = '';
+            prev.textContent = preview(p) + ' 已填入「' +
+              (labels[type] || type) + '」表单，请核对后点保存；粘贴内容已清空。' +
+              pathNote;
+            if(form.scrollIntoView){
+              form.scrollIntoView({behavior:'smooth', block:'nearest'});
+            }
+          });
+        })();
+        </script>
+    """.trimIndent()
+
     private fun mountImportHtml(token: String, notice: String?): String {
         val noticeHtml = if (!notice.isNullOrBlank()) {
             "<div class=\"msg err\">${escapeHtml(notice)}</div>"
@@ -1478,52 +2103,62 @@ class QrSubscriptionServer private constructor(
             <html lang="zh-CN">
             <head>
               <meta charset="utf-8" />
-              <meta name="viewport" content="width=device-width,initial-scale=1" />
+              <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+              <meta name="color-scheme" content="dark" />
               <title>Bulusky 添加挂载</title>
               <style>
-                body{margin:0;padding:24px;background:#141820;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
-                .card{max-width:520px;margin:0 auto;background:#232833;border-radius:16px;padding:22px;border:1px solid rgba(255,255,255,.12)}
-                h1{margin:0 0 8px;font-size:20px;color:#6ee7b7}
-                p{margin:0 0 18px;font-size:14px;color:#cbd5e1;line-height:1.6}
-                label{display:block;font-size:13px;margin:12px 0 6px;color:#94a3b8}
-                input,select{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #3b4456;background:#151922;color:#fff;font-size:16px}
-                button{margin-top:16px;width:100%;padding:13px;border:0;border-radius:999px;background:#6ee7b7;color:#0f172a;font-weight:700;font-size:16px}
-                .msg{margin-bottom:14px;padding:12px;border-radius:10px;background:rgba(248,113,113,.15);border:1px solid #f87171;color:#fecaca;font-size:14px}
+                *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+                body{margin:0;padding:24px 18px 48px;min-height:100vh;min-height:100dvh;color:#f1f5f9;
+                  background:
+                    radial-gradient(120% 55% at 50% -10%,rgba(34,211,238,.28),transparent 60%),
+                    radial-gradient(90% 50% at 110% 110%,rgba(99,102,241,.22),transparent 60%),
+                    linear-gradient(180deg,#0a1120,#05080f);
+                  background-attachment:fixed;
+                  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+                .card{max-width:520px;margin:0 auto;padding:22px;border:0;border-radius:24px;
+                  background:rgba(255,255,255,.06);box-shadow:none;
+                  backdrop-filter:blur(22px) saturate(160%);
+                  -webkit-backdrop-filter:blur(22px) saturate(160%)}
+                h1{margin:0 0 8px;font-size:20px;color:#f8fafc}
+                p{margin:0 0 18px;font-size:14px;color:rgba(226,232,240,.72);line-height:1.6}
+                label{display:block;font-size:13px;margin:12px 0 6px;color:rgba(226,232,240,.62)}
+                input,select,textarea{width:100%;padding:13px 15px;border-radius:14px;
+                  border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.07);
+                  color:#f8fafc;font-size:16px;outline:none;box-shadow:none;
+                  backdrop-filter:blur(14px) saturate(150%);
+                  -webkit-backdrop-filter:blur(14px) saturate(150%)}
+                input:focus,select:focus,textarea:focus{border-color:rgba(34,211,238,.65)}
+                input::placeholder,textarea::placeholder{color:rgba(226,232,240,.38)}
+                select option{background:#0f172a;color:#f8fafc}
+                button{margin-top:16px;width:100%;min-height:52px;border:0;border-radius:16px;
+                  background:linear-gradient(135deg,rgba(34,211,238,.82),rgba(37,99,235,.72));
+                  color:#fff;font-weight:700;font-size:16px;cursor:pointer;box-shadow:none;
+                  backdrop-filter:blur(14px) saturate(160%);
+                  -webkit-backdrop-filter:blur(14px) saturate(160%)}
+                button:active{opacity:.85}
+                .msg{margin-bottom:14px;padding:12px 14px;border-radius:14px;border:0;
+                  background:rgba(248,113,113,.14);color:#fecaca;font-size:14px;box-shadow:none}
                 .check{display:flex;align-items:center;gap:8px;color:#e2e8f0;font-size:14px}
-                .check input{width:18px;height:18px}
+                .check input{width:18px;height:18px;flex:none}
+                .smart-paste{margin:0 0 6px;padding:2px 0 4px}
+                .smart-paste button{margin-top:10px;
+                  background:rgba(34,211,238,.20);color:#a5f3fc}
+                .sp-preview{margin:10px 0 0;font-size:13px;line-height:1.6;
+                  color:rgba(165,243,252,.88);word-break:break-all}
+                .sp-preview:empty{display:none}
+                ${mountFormCss()}
               </style>
             </head>
             <body>
               <div class="card">
                 <h1>Bulusky 添加挂载</h1>
-                <p>在手机上填写挂载信息，提交后电视自动保存并扫描。飞牛默认端口 8005、极空间 8021、绿联云 HTTPS 9443，地址请带端口。</p>
+                <p>在手机上填写挂载信息，提交后电视自动保存并扫描。端口可不填，不填按类型默认生效（表单明文显示）。</p>
                 $noticeHtml
-                <form method="POST" action="/mount/submit" accept-charset="UTF-8">
-                  <input type="hidden" name="token" value="${escapeHtml(token)}" />
-                  <label>挂载类型</label>
-                  <select name="type">
-                    <option value="WEBDAV">WebDAV</option>
-                    <option value="EMBY">Emby</option>
-                    <option value="JELLYFIN">Jellyfin</option>
-                    <option value="FEINIU">飞牛影视</option>
-                    <option value="ZSPACE">极空间影视</option>
-                    <option value="UGREEN">绿联云</option>
-                    <option value="SMB">SMB（未接通）</option>
-                  </select>
-                  <label>名称（可不填）</label>
-                  <input name="name" autocomplete="off" placeholder="例如：家里 NAS" />
-                  <label>服务器地址</label>
-                  <input name="address" required autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="http://192.168.1.10:8096" />
-                  <label>挂载路径（仅 WebDAV，可不填）</label>
-                  <input name="path" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="/dav" />
-                  <label>账号</label>
-                  <input name="username" autocomplete="off" autocapitalize="off" autocorrect="off" />
-                  <label>密码</label>
-                  <input name="password" type="password" autocomplete="off" />
-                  <label class="check"><input type="checkbox" name="verifyCert" value="0" />不校验 HTTPS 证书（自签名证书时勾选）</label>
-                  <button type="submit">保存到电视并扫描</button>
-                </form>
+                ${smartPasteHtml()}
+                ${mountFormHtml("/mount/submit", token, includeLocal = false)}
               </div>
+              ${mountFormScript()}
+              ${smartPasteScript()}
             </body>
             </html>
         """.trimIndent()
@@ -1772,27 +2407,11 @@ class QrSubscriptionServer private constructor(
                 }
             }
             "/manage/mount" -> {
-                val type = params["type"].orEmpty().trim().uppercase()
-                val address = params["address"].orEmpty().trim()
-                val req = MountImportRequest(
-                    type = type,
-                    name = params["name"].orEmpty().trim().take(64),
-                    address = address,
-                    path = params["path"].orEmpty().trim().take(512),
-                    username = params["username"].orEmpty().trim().take(128),
-                    password = params["password"].orEmpty().take(256),
-                    verifyCert = params["verifyCert"] != "0"
-                )
-                val err = when {
-                    type !in setOf("WEBDAV","EMBY","JELLYFIN","FEINIU",
-                        "ZSPACE","UGREEN","SMB","LOCAL") -> "请选择挂载类型"
-                    type == "SMB" ->
-                        "SMB 尚未接通，不能保存；请开启 WebDAV 后改用 WebDAV"
-                    type == "LOCAL" -> "本地影片请在电视上选择文件夹添加"
-                    address.isBlank() -> "请填写服务器地址"
-                    !PlaybackUrlSafety.isHttpUrl(address) ->
-                        "服务器地址须为 http/https（可带端口）"
-                    else -> runCatching { h.onMount(req) }
+                val (req, formError) = mountRequestFromParams(params)
+                val err = formError ?: if (req == null) {
+                    "请核对挂载信息后重试"
+                } else {
+                    runCatching { h.onMount(req) }
                         .getOrElse { "电视保存挂载失败，旧挂载已保留" }
                 }
                 if (err == null) "挂载已保存到电视并开始扫描" to false
@@ -1913,39 +2532,8 @@ class QrSubscriptionServer private constructor(
             val cls = if (isError) "msg err" else "msg ok"
             "<div class=\"$cls\" role=\"status\">${escapeHtml(notice)}</div>"
         } else ""
-        val mountTypes = listOf(
-            "WEBDAV" to "WebDAV", "EMBY" to "Emby",
-            "JELLYFIN" to "Jellyfin", "FEINIU" to "飞牛影视",
-            "ZSPACE" to "极空间影视", "UGREEN" to "绿联云",
-            "SMB" to "SMB", "LOCAL" to "本地影片"
-        )
-        val mountForms = mountTypes.joinToString("") { (v, label) ->
-            """
-            <details class="sub">
-              <summary><span>$label</span><span class="chev"></span></summary>
-              <form method="POST" action="/manage/mount" accept-charset="UTF-8">
-                <input type="hidden" name="token" value="$t" />
-                <input type="hidden" name="type" value="$v" />
-                <label>名称</label>
-                <input name="name" autocomplete="off" placeholder="可不填" />
-                <label>服务器地址</label>
-                <input name="address" required inputmode="url" autocomplete="off"
-                  autocapitalize="off" autocorrect="off" spellcheck="false"
-                  placeholder="http://192.168.1.10:8096" />
-                <label>路径</label>
-                <input name="path" autocomplete="off" autocapitalize="off"
-                  autocorrect="off" placeholder="/dav" />
-                <label>账号</label>
-                <input name="username" autocomplete="off" autocapitalize="off" autocorrect="off" />
-                <label>密码</label>
-                <input name="password" type="password" autocomplete="off" />
-                <label class="check"><input type="checkbox" name="verifyCert" value="0" />
-                  <span>不校验 HTTPS 证书</span></label>
-                <button type="submit">保存到电视</button>
-              </form>
-            </details>
-            """.trimIndent()
-        }
+        // 挂载单表单（类型选择切换矩阵），不再 8 份手风琴表单。
+        val mountForm = mountFormHtml("/manage/mount", token, includeLocal = true)
         val settingRows = settings.groupBy { it.group }.entries
             .joinToString("") { (group, items) ->
                 val rows = items.joinToString("") { item ->
@@ -2111,37 +2699,41 @@ class QrSubscriptionServer private constructor(
             <head>
               <meta charset="utf-8" />
               <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-              <meta name="color-scheme" content="light dark" />
+              <meta name="color-scheme" content="dark" />
               <title>Bulusky 手机管理</title>
               <style>
-                :root{--bg:#eef2f7;--card:#ffffff;--text:#0f172a;--muted:#64748b;
-                  --line:rgba(15,23,42,.08);--field:#f1f5f9;--accent:#0891b2;
-                  --accent2:#06b6d4;--ok:#047857;--err:#b91c1c;
-                  --shadow:none}
-                @media (prefers-color-scheme:dark){
-                  :root{--bg:#070b14;--card:#101827;--text:#f1f5f9;--muted:#94a3b8;
-                    --line:rgba(255,255,255,.09);--field:#0b1220;--accent:#22d3ee;
-                    --accent2:#38bdf8;--ok:#34d399;--err:#f87171;
-                    --shadow:none}}
+                :root{--text:#f1f5f9;--muted:rgba(226,232,240,.62);
+                  --line:rgba(255,255,255,.10);--field:rgba(255,255,255,.07);
+                  --accent:#22d3ee;--accent2:rgba(56,189,248,.82);
+                  --ok:#34d399;--err:#f87171;--shadow:none}
                 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-                body{margin:0;background:
-                  radial-gradient(120% 60% at 50% -10%,rgba(34,211,238,.22),transparent 60%),
-                  var(--bg);color:var(--text);min-height:100dvh;
+                body{margin:0;min-height:100vh;min-height:100dvh;color:var(--text);
+                  background:
+                    radial-gradient(120% 55% at 50% -10%,rgba(34,211,238,.28),transparent 60%),
+                    radial-gradient(90% 50% at 110% 110%,rgba(99,102,241,.22),transparent 60%),
+                    linear-gradient(180deg,#0a1120,#05080f);
+                  background-attachment:fixed;
                   font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
                 main{max-width:560px;margin:0 auto;padding:28px 18px 48px}
                 header{display:flex;align-items:center;gap:14px;margin:6px 2px 22px}
-                .logo{width:52px;height:52px;border-radius:16px;flex:none;
-                  background:linear-gradient(145deg,var(--accent2),#2563eb);
-                  display:grid;place-items:center;box-shadow:var(--shadow)}
+                .logo{width:52px;height:52px;border-radius:16px;flex:none;border:0;
+                  background:linear-gradient(145deg,rgba(56,189,248,.55),rgba(37,99,235,.45));
+                  display:grid;place-items:center;box-shadow:none;
+                  backdrop-filter:blur(18px) saturate(160%);
+                  -webkit-backdrop-filter:blur(18px) saturate(160%)}
                 .logo svg{width:26px;height:26px;fill:#fff;margin-left:3px}
                 h1{margin:0;font-size:26px;letter-spacing:.2px}
                 header p{margin:3px 0 0;color:var(--muted);font-size:14px}
-                .msg{padding:14px 16px;border-radius:16px;font-size:15px;
-                  margin-bottom:16px;background:var(--card);box-shadow:var(--shadow)}
+                .msg{padding:14px 16px;border-radius:16px;font-size:15px;border:0;
+                  margin-bottom:16px;background:rgba(255,255,255,.06);box-shadow:none;
+                  backdrop-filter:blur(20px) saturate(160%);
+                  -webkit-backdrop-filter:blur(20px) saturate(160%)}
                 .msg.ok{color:var(--ok)} .msg.err{color:var(--err)}
-                details.card{background:var(--card);border:1px solid var(--line);
-                  border-radius:22px;box-shadow:var(--shadow);margin-bottom:14px;
-                  overflow:hidden}
+                details.card{background:rgba(255,255,255,.055);border:0;
+                  border-radius:24px;box-shadow:none;margin-bottom:14px;
+                  overflow:hidden;
+                  backdrop-filter:blur(22px) saturate(160%);
+                  -webkit-backdrop-filter:blur(22px) saturate(160%)}
                 details.card>summary{list-style:none;cursor:pointer;
                   padding:20px;display:flex;align-items:center;gap:12px;
                   font-size:18px;font-weight:700;min-height:64px}
@@ -2153,29 +2745,32 @@ class QrSubscriptionServer private constructor(
                   transition:transform .2s}
                 details[open]>summary .chev{transform:rotate(225deg)}
                 .body{padding:0 20px 20px}
-                details.sub{border-top:1px solid var(--line)}
-                details.sub>summary{list-style:none;cursor:pointer;padding:16px 2px;
-                  display:flex;align-items:center;justify-content:space-between;
-                  font-size:16px;font-weight:600;min-height:56px}
                 label{display:block;font-size:13px;color:var(--muted);margin:14px 0 7px}
                 input,select,textarea{width:100%;padding:14px 16px;border-radius:14px;
                   border:1px solid var(--line);background:var(--field);color:var(--text);
-                  font-size:16px;outline:none}
-                input:focus,select:focus{border-color:var(--accent)}
+                  font-size:16px;outline:none;box-shadow:none;
+                  backdrop-filter:blur(14px) saturate(150%);
+                  -webkit-backdrop-filter:blur(14px) saturate(150%)}
+                input:focus,select:focus,textarea:focus{border-color:rgba(34,211,238,.65)}
+                input::placeholder,textarea::placeholder{color:rgba(226,232,240,.38)}
+                select option{background:#0f172a;color:#f8fafc}
                 button{margin-top:18px;width:100%;min-height:54px;border:0;
-                  border-radius:16px;background:linear-gradient(135deg,var(--accent2),#2563eb);
-                  color:#fff;font-weight:700;font-size:16px;cursor:pointer}
+                  border-radius:16px;box-shadow:none;
+                  background:linear-gradient(135deg,rgba(34,211,238,.82),rgba(37,99,235,.72));
+                  color:#fff;font-weight:700;font-size:16px;cursor:pointer;
+                  backdrop-filter:blur(14px) saturate(160%);
+                  -webkit-backdrop-filter:blur(14px) saturate(160%)}
                 button:active{opacity:.85}
                 .check{display:flex;align-items:center;gap:10px;font-size:14px;
                   color:var(--text);margin-top:16px}
                 .check input{width:22px;height:22px;flex:none}
                 .file{border:1.5px dashed var(--line);border-radius:16px;
-                  padding:18px;text-align:center}
+                  padding:18px;text-align:center;background:rgba(255,255,255,.04)}
                 .file input{border:0;background:transparent;padding:8px}
                 h3{font-size:13px;color:var(--muted);margin:20px 0 4px;
                   letter-spacing:.08em}
                 .row{display:flex;align-items:center;justify-content:space-between;
-                  gap:16px;padding:13px 0;border-bottom:1px solid var(--line);
+                  gap:16px;padding:13px 0;border:0;
                   font-size:16px;min-height:56px}
                 .row select{width:auto;min-width:132px;padding:10px 12px}
                 .row input[type=range]{width:150px;padding:0}
@@ -2183,26 +2778,33 @@ class QrSubscriptionServer private constructor(
                 .switch input{display:none}
                 .track{display:block;width:52px;height:32px;border-radius:999px;
                   background:var(--field);border:1px solid var(--line);position:relative;
-                  transition:background .2s}
+                  transition:background .2s;box-shadow:none}
                 .track:after{content:"";position:absolute;top:3px;left:3px;
                   width:24px;height:24px;border-radius:50%;background:#fff;
                   box-shadow:none;transition:left .2s}
-                .switch input:checked+.track{background:var(--accent)}
+                .switch input:checked+.track{background:rgba(34,211,238,.75)}
                 .switch input:checked+.track:after{left:23px}
                 footer{text-align:center;color:var(--muted);font-size:12px;margin-top:22px}
                 .pad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;
                   max-width:300px;margin:6px auto 14px}
                 .keys{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-                button.key{margin:0;min-height:56px;background:var(--field);
-                  color:var(--text);border:1px solid var(--line);font-size:15px;
+                button.key{margin:0;min-height:56px;background:rgba(255,255,255,.07);
+                  color:var(--text);border:0;font-size:15px;box-shadow:none;
                   touch-action:manipulation;user-select:none;-webkit-user-select:none}
-                button.key.ok{background:linear-gradient(135deg,var(--accent2),#2563eb);color:#fff}
+                button.key.ok{background:linear-gradient(135deg,rgba(34,211,238,.82),rgba(37,99,235,.72));color:#fff}
                 button.key:active{opacity:.7}
                 .note{color:var(--muted);font-size:13px;line-height:1.6;margin:12px 0 0}
                 a.dl{display:block;text-align:center;margin-top:14px;min-height:54px;
-                  line-height:54px;border-radius:16px;text-decoration:none;
-                  background:linear-gradient(135deg,var(--accent2),#2563eb);
+                  line-height:54px;border-radius:16px;text-decoration:none;box-shadow:none;
+                  background:linear-gradient(135deg,rgba(34,211,238,.82),rgba(37,99,235,.72));
                   color:#fff;font-weight:700;font-size:16px}
+                .smart-paste{margin:0 0 6px;padding:2px 0 4px}
+                .smart-paste button{margin-top:10px;
+                  background:rgba(34,211,238,.20);color:#a5f3fc}
+                .sp-preview{margin:10px 0 0;font-size:13px;line-height:1.6;
+                  color:rgba(165,243,252,.88);word-break:break-all}
+                .sp-preview:empty{display:none}
+                ${mountFormCss()}
               </style>
             </head>
             <body><main>
@@ -2230,7 +2832,7 @@ class QrSubscriptionServer private constructor(
               </details>
               <details class="card">
                 <summary>挂载<span class="hint">影视库</span><span class="chev"></span></summary>
-                <div class="body">$mountForms</div>
+                <div class="body">${smartPasteHtml()}$mountForm</div>
               </details>
               <details class="card">
                 <summary>导入本地源文件<span class="hint">txt / m3u / json / pls / xml 等</span><span class="chev"></span></summary>
@@ -2262,6 +2864,8 @@ class QrSubscriptionServer private constructor(
               $apkSection
               <footer>仅在家庭局域网内使用 · 链接 30 分钟后失效</footer>
               $manageScript
+              ${mountFormScript()}
+              ${smartPasteScript()}
             </main></body>
             </html>
         """.trimIndent()

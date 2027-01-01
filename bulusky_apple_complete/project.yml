@@ -120,6 +120,9 @@ targets:
         PRODUCT_NAME: BuluskyMacOS
         ENABLE_APP_SANDBOX: false
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Apple Silicon only: VLCKit 4.0.0-b1 macOS slice suspected arm64-only; universal ld arch mismatch gives exit 65 with no swift error line
+        ARCHS: arm64
+        VALID_ARCHS: arm64
   BuluskyTVOS:
     type: application
     platform: tvOS
