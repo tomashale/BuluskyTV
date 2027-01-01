@@ -65,7 +65,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -4357,7 +4356,6 @@ fun TvPandaSettingsScreen(
                                                 }
                                             ),
                                             contentDescription = "Bulusky",
-                    filterQuality = FilterQuality.High,
                                             modifier = Modifier.height(48.dp)
                                         )
                                     }

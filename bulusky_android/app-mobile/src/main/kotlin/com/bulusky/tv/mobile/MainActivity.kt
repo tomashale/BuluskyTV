@@ -97,7 +97,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -1294,7 +1293,6 @@ private fun MobileAppShell() {
                         if (!(tab == MobileTab.LIVE && nowPlaying != null)) Image(
                             painter = painterResource(id = R.drawable.ic_cinema_fg),
                             contentDescription = "Bulusky",
-                    filterQuality = FilterQuality.High,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.align(Alignment.TopStart)
                                 .statusBarsPadding()
@@ -2010,7 +2008,6 @@ private fun SplashOverlay(onFinished: () -> Unit) {
                 Image(
                     painter = painterResource(id = R.drawable.bulusky_logo_3d),
                     contentDescription = if (index == 0) "Bulusky" else null,
-                    filterQuality = FilterQuality.High,
                     contentScale = ContentScale.FillWidth,
                     modifier = Modifier.fillMaxWidth()
                         .graphicsLayer { this.alpha = alpha }
@@ -2129,7 +2126,6 @@ private fun EmptyState(
             Image(
                 painter = painterResource(id = R.drawable.bulusky_icon_3d),
                 contentDescription = "Bulusky",
-                    filterQuality = FilterQuality.High,
                 modifier = Modifier.size(72.dp)
             )
             Text(title, color = glass.textSecondary, fontSize = 15.sp)
@@ -2319,7 +2315,6 @@ private fun LiveTab(
                         Image(
                             painter = painterResource(id = R.drawable.bulusky_icon_3d),
                             contentDescription = "Bulusky",
-                    filterQuality = FilterQuality.High,
                             modifier = Modifier.size(72.dp)
                         )
                         Text("还没有直播源和影视挂载", color = glass.textPrimary, fontSize = 16.sp,
@@ -3959,7 +3954,6 @@ item {
                     Image(
                         painter = painterResource(id = R.drawable.bulusky_logo_3d),
                         contentDescription = "Bulusky",
-                    filterQuality = FilterQuality.High,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.height(28.dp).width(104.dp)
                     )
