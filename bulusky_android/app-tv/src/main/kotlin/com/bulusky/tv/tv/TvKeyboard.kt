@@ -404,7 +404,7 @@ private fun Modifier.kbSurface(
 ): Modifier = clip(RoundedCornerShape(radiusDp.dp))
     .background(
         Brush.verticalGradient(
-            listOf(solid.copy(alpha = 1f), solid.copy(alpha = 1f))
+            listOf(solid, solid)
         )
     )
 

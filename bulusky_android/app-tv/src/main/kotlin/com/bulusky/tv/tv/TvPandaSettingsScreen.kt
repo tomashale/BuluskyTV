@@ -54,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusGroup
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -329,6 +330,26 @@ private fun Modifier.setSurface(focused: Boolean, hovered: Boolean, radiusDp: In
     }
 }
 
+/** 弹窗/覆盖层初始焦点：requestFocus 返回 false 不抛错，旧写法 runCatching
+ *  吞掉失败且多为单发/无条件连发，焦点根本没落进弹窗时取消/删除看起来
+ *  都没焦点（或连发把焦点从删除拽回取消）。这里验返回值重试、成功即停，
+ *  不与用户后续方向键抢焦点。须在 Dialog 内容/覆盖层内调用。 */
+@Composable
+internal fun TvDialogInitialFocus(requester: FocusRequester, key: Any? = Unit) {
+    LaunchedEffect(key, requester) {
+        repeat(24) {
+            if (runCatching { requester.requestFocus() }.getOrDefault(false)) {
+                return@LaunchedEffect
+            }
+            delay(50L)
+        }
+    }
+}
+
+/** 弹窗焦点陷阱：方向键不逃出弹窗落到下层不可见控件。 */
+internal fun Modifier.tvDialogFocusTrap(): Modifier =
+    this.focusProperties { exit = { FocusRequester.Cancel } }.focusGroup()
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PandaPillButton(
@@ -350,11 +371,17 @@ fun PandaPillButton(
     val shape = RoundedCornerShape(50)
     Box(
         modifier = modifier
+            .graphicsLayer {
+                val sc = if (focused) 1.05f else 1f; scaleX = sc; scaleY = sc
+            }
             .clip(shape)
             .background(
                 when {
-                    focused && highlighted -> SetCyan.copy(alpha = 0.92f)
-                    focused -> Color.White.copy(alpha = 0.16f)
+                    // 真焦点实心高亮（与 TvActionCapsule 同口径）：旧版非
+                    // highlighted 焦点只有白 16%+细框，电视上看不出落点，
+                    // 删除确认的取消/删除即因此无可见焦点。
+                    focused && isDanger -> SetDanger
+                    focused -> SetCyan.copy(alpha = 0.95f)
                     highlighted -> SetCyan.copy(alpha = 0.12f)
                     hovered -> Color.White.copy(alpha = 0.12f)
                     else -> Color.White.copy(alpha = 0.07f)
@@ -388,7 +415,8 @@ fun PandaPillButton(
         Text(
             text = label,
             color = when {
-                focused && highlighted -> Color(0xFF06222B)
+                focused && isDanger -> Color(0xFF2B0606)
+                focused -> Color(0xFF06222B)
                 isDanger -> SetDanger
                 else -> SetTextMain
             },
@@ -415,6 +443,7 @@ private fun SetSelectChip(
     val shape = RoundedCornerShape(50)
     Box(
         modifier = modifier
+            .widthIn(min = 68.dp)
             .clip(shape)
             .background(
                 when {
@@ -572,8 +601,8 @@ private fun SetActionRow(
 
 /**
  * 左标签 + 右单选胶囊组行（标签不聚焦，胶囊逐个聚焦，左右直行）。
- * fillChips=true 时胶囊等宽填满剩余宽度（v18 播放与画质定版行）：
- * 整行左右边缘与下方开关行对齐成组，末项（如 4K HDR）不孤悬、不换行。
+ * 胶囊按内容自然宽（SetSelectChip 最小 68dp）：旧 fillChips 等宽填满
+ * 760dp 列，画质每颗约 130dp、RTSP 两颗各约 270dp，远超文字所需。
  */
 @Composable
 private fun SetChipRow(
@@ -582,7 +611,6 @@ private fun SetChipRow(
     selectedIndex: Int,
     modifier: Modifier = Modifier,
     chipModifier: (Int) -> Modifier = { Modifier },
-    fillChips: Boolean = false,
     onSelect: (Int) -> Unit
 ) {
     Row(
@@ -598,19 +626,12 @@ private fun SetChipRow(
             softWrap = false,
             modifier = Modifier.width(118.dp)
         )
-        Row(
-            modifier = if (fillChips) Modifier.weight(1f) else Modifier,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEachIndexed { index, label ->
                 SetSelectChip(
                     label = label,
                     selected = index == selectedIndex,
-                    modifier = (if (fillChips) {
-                        Modifier.weight(1f)
-                    } else {
-                        Modifier
-                    }).then(chipModifier(index)),
+                    modifier = chipModifier(index),
                     onClick = { onSelect(index) }
                 )
             }
@@ -640,17 +661,12 @@ private fun SetConfirmDialog(
     onConfirm: () -> Unit
 ) {
     val cancelFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        repeat(6) {
-            delay(80L)
-            runCatching { cancelFocus.requestFocus() }
-        }
-    }
     Dialog(onDismissRequest = onCancel) {
+        TvDialogInitialFocus(cancelFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130),
-            modifier = Modifier.width(440.dp)
+            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            modifier = Modifier.width(440.dp).tvDialogFocusTrap()
         ) {
             Column(modifier = Modifier.padding(22.dp)) {
                 Text(text = title, color = SetTextMain, fontSize = 19.sp, fontWeight = FontWeight.Bold)
@@ -1449,12 +1465,13 @@ private fun SubscriptionContent(
     }
     if (qrEnlarged && qrBitmap != null) {
         val closeFocus = remember { FocusRequester() }
-        LaunchedEffect(Unit) { delay(60L); runCatching { closeFocus.requestFocus() } }
         Dialog(onDismissRequest = { qrEnlarged = false }) {
+            TvDialogInitialFocus(closeFocus)
             Column(
                 modifier = Modifier
+                    .tvDialogFocusTrap()
                     .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xFF1A2130))
+                    .background(Color(0xFF1A2130).copy(alpha = 0.78f))
                     .padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -1571,7 +1588,6 @@ private fun SourceFormDialog(
     var enabled by remember { mutableStateOf(initialEnabled) }
     var error by remember { mutableStateOf<String?>(null) }
     val firstFieldFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(80L); runCatching { firstFieldFocus.requestFocus() } }
 
     fun submit(testAfterSave: Boolean) {
         val urlValue = urlInput.trim()
@@ -1602,10 +1618,11 @@ private fun SourceFormDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
+        TvDialogInitialFocus(firstFieldFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130),
-            modifier = Modifier.width(620.dp)
+            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            modifier = Modifier.width(620.dp).tvDialogFocusTrap()
         ) {
             Column(
                 modifier = Modifier.padding(28.dp),
@@ -1635,6 +1652,17 @@ private fun SourceFormDialog(
                     placeholder = if (isEdit) "$maskedUrl（留空保持不变）" else "https://…",
                     kind = TvKeyboardKind.URL
                 )
+                if (urlInput.isNotBlank()) {
+                    val parsed = tvParseSmartPaste(urlInput.trim())
+                    Text(
+                        text = if (parsed != null) {
+                            "粘贴预览：" + tvSmartPastePreview(parsed)
+                        } else {
+                            "粘贴预览：未能解析为完整链接，请检查格式"
+                        },
+                        color = SetTextMuted, fontSize = 13.sp
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1779,12 +1807,12 @@ private fun CapsuleMenuDialog(
     onDelete: () -> Unit
 ) {
     val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(60L); runCatching { firstFocus.requestFocus() } }
     Dialog(onDismissRequest = onDismiss) {
+        TvDialogInitialFocus(firstFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130),
-            modifier = Modifier.width(420.dp)
+            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            modifier = Modifier.width(420.dp).tvDialogFocusTrap()
         ) {
             Column(
                 modifier = Modifier.padding(24.dp),
@@ -1849,12 +1877,12 @@ private fun DuplicateSourceDialog(
     onAddAnyway: () -> Unit
 ) {
     val cancelFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(60L); runCatching { cancelFocus.requestFocus() } }
     Dialog(onDismissRequest = onCancel) {
+        TvDialogInitialFocus(cancelFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130),
-            modifier = Modifier.width(520.dp)
+            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            modifier = Modifier.width(520.dp).tvDialogFocusTrap()
         ) {
             Column(modifier = Modifier.padding(28.dp)) {
                 Text(
@@ -2535,15 +2563,18 @@ private fun MountsContent(
 
     localRenameEntry?.let { entry ->
         var renameText by remember(entry.id) { mutableStateOf(entry.name) }
+        val renameFocus = remember { FocusRequester() }
+        TvDialogInitialFocus(renameFocus, entry.id)
         Box(
             modifier = Modifier.fillMaxSize()
-                .background(Color(0xCC000000)),
+                .background(Color(0x99000000))
+                .tvDialogFocusTrap(),
             contentAlignment = Alignment.Center
         ) {
             Column(
                 modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF1A2130))
+                    .background(Color(0xFF1A2130).copy(alpha = 0.78f))
                     .padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -2559,6 +2590,7 @@ private fun MountsContent(
                     placeholder = "本地影片",
                     kind = TvKeyboardKind.TEXT,
                     modifier = Modifier.fillMaxWidth()
+                        .focusRequester(renameFocus)
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     PandaPillButton(
@@ -2893,12 +2925,12 @@ private fun ChannelManagerScreen(
 
     lockLineTarget?.let { entry ->
         val firstFocus = remember { FocusRequester() }
-        LaunchedEffect(Unit) { delay(60L); runCatching { firstFocus.requestFocus() } }
         Dialog(onDismissRequest = { lockLineTarget = null }) {
+            TvDialogInitialFocus(firstFocus)
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = Color(0xFF1A2130),
-                modifier = Modifier.width(440.dp)
+                color = Color(0xFF1A2130).copy(alpha = 0.78f),
+                modifier = Modifier.width(440.dp).tvDialogFocusTrap()
             ) {
                 Column(
                     modifier = Modifier.padding(24.dp),
@@ -2940,7 +2972,12 @@ private fun ChannelManagerScreen(
                     PandaPillButton(
                         label = "取消",
                         highlighted = false,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
+                            .then(
+                                if (entry.lines.isEmpty()) {
+                                    Modifier.focusRequester(firstFocus)
+                                } else Modifier
+                            ),
                         onClick = { lockLineTarget = null }
                     )
                 }
@@ -3103,12 +3140,12 @@ private fun PandaUpdateConfirmDialog(
     onDownload: () -> Unit
 ) {
     val cancelFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(60L); runCatching { cancelFocus.requestFocus() } }
     Dialog(onDismissRequest = onCancel) {
+        TvDialogInitialFocus(cancelFocus)
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1A2130),
-            modifier = Modifier.width(480.dp)
+            color = Color(0xFF1A2130).copy(alpha = 0.78f),
+            modifier = Modifier.width(480.dp).tvDialogFocusTrap()
         ) {
             Column(modifier = Modifier.padding(28.dp)) {
                 Text(
@@ -3805,10 +3842,8 @@ fun TvPandaSettingsScreen(
                         when (category) {
                             SettingsCategory.PLAYBACK -> {
                                 // 定版：左侧单列四行，其余播放项不在本页出现。
-                                // v18 成组：列宽 660dp，左边缘与页眉/分类行
-                                // 同为页边距 32dp；胶囊等宽填满（标签 118 +
-                                // 胶囊区 542），四行右边缘齐平，4K HDR 为
-                                // 画质行末项同行成组，不再孤悬左下。
+                                // 左边缘与页眉/分类行同为页边距 32dp；选项
+                                // 胶囊自然宽左排成组，不等宽填满整列。
                                 Column(
                                     modifier = Modifier
                                         .widthIn(max = 760.dp)
@@ -3829,7 +3864,6 @@ fun TvPandaSettingsScreen(
                                                 )
                                             )
                                         },
-                                        fillChips = true,
                                         onSelect = { index ->
                                             val targetOldIndex = listOf(2, 3, 3, 4)[index]
                                             val currentOldIndex = when (state.defaultResolution) {
@@ -3860,7 +3894,6 @@ fun TvPandaSettingsScreen(
                                                 decodeChipRequesters[index]
                                             )
                                         },
-                                        fillChips = true,
                                         onSelect = { index ->
                                             val delta = index - decodeSelectedIndex
                                             if (delta != 0) onCycleDecodeMode(delta)
@@ -3880,7 +3913,6 @@ fun TvPandaSettingsScreen(
                                                 bufferChipRequesters[index]
                                             )
                                         },
-                                        fillChips = true,
                                         onSelect = { index ->
                                             onSelectBufferMode(bufferOptions[index])
                                         }
@@ -3901,7 +3933,6 @@ fun TvPandaSettingsScreen(
                                         options = listOf("TCP", "UDP"),
                                         selectedIndex =
                                             if (state.rtspTcp) 0 else 1,
-                                        fillChips = true,
                                         onSelect = { index ->
                                             onSelectRtspTcp(index == 0)
                                         }
@@ -4219,7 +4250,6 @@ fun TvPandaSettingsScreen(
                                             "ghproxy", "custom")
                                             .indexOf(state.githubProxyMode)
                                             .let { if (it >= 0) it else 0 },
-                                        fillChips = true,
                                         onSelect = { index ->
                                             onSelectGithubProxy(listOf(
                                                 "direct", "ghfast",
@@ -4274,7 +4304,6 @@ fun TvPandaSettingsScreen(
                                             "google", "cloudflare")
                                             .indexOf(state.dnsMode)
                                             .let { if (it >= 0) it else 0 },
-                                        fillChips = true,
                                         onSelect = { index ->
                                             onSelectDns(listOf(
                                                 "system", "aliyun",
@@ -4770,14 +4799,6 @@ fun TvPandaSourcesSplitScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        Color(0xFF0B0E14).copy(alpha = 0.55f),
-                        Color(0xFF0D111C).copy(alpha = 0.72f)
-                    )
-                )
-            )
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown &&
                     (ev.key == Key.Back || ev.key == Key.Escape) && !dialogOpen

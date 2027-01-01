@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -256,12 +255,16 @@ internal class TvPreviewHttpDataSource(
     private var currentUri: Uri? = null
     private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
     private var opened = false
+    private var lastDigestNonce: String? = null
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
-        var url = dataSpec.uri.toString()
+        // 初始地址同样编码路径非法字符（空格/中文/方括号），
+        // 与重定向 Location 同口径。
+        var url = encodeRedirectLocation(dataSpec.uri.toString())
         var headers = defaultHeaders + dataSpec.httpRequestHeaders
         var digestHeader: String? = null
+        var digestAttempts = 0
         var redirects = 0
         while (true) {
             val conn = openConnection(url, dataSpec, headers, digestHeader)
@@ -273,31 +276,76 @@ internal class TvPreviewHttpDataSource(
                     if (location.isNullOrBlank() || ++redirects > 5) {
                         throw IOException("重定向失败")
                     }
-                    val next = URL(URL(url), location).toString()
-                    if (!sameOrigin(url, next)) {
+                    val next = URL(URL(url), encodeRedirectLocation(location))
+                        .toString()
+                    if (!credentialOrigin(url, next)) {
                         headers = headers.filterKeys { key ->
                             key.lowercase(Locale.US) !in SENSITIVE
                         }
-                        digestHeader = null
                     }
+                    // Digest 应答绑定原 uri 路径，跳转后必须在
+                    // 新地址重新挑战，不能复用旧应答。
+                    digestHeader = null
+                    digestAttempts = 0
+                    lastDigestNonce = null
                     url = next
                 }
-                code == 401 && digestHeader == null &&
+                code == 401 && digestAttempts < 2 &&
                     digestUsername.isNotBlank() -> {
                     val challenge = conn.getHeaderField("WWW-Authenticate")
                     conn.disconnect()
+                    // 首次挑战应答；再次 401 只在 stale/换 nonce 时
+                    // 重试，凭据真错不无限重试触发账号锁定。
+                    val nonce = challenge?.let {
+                        Regex("nonce=\"([^\"]+)\"").find(it)
+                            ?.groupValues?.getOrNull(1)
+                    }
+                    val stale = challenge?.contains(
+                        "stale=true", ignoreCase = true
+                    ) == true
+                    if (digestAttempts > 0 && !stale &&
+                        (nonce == null || nonce == lastDigestNonce)
+                    ) {
+                        throw IOException("HTTP 401")
+                    }
+                    lastDigestNonce = nonce
+                    digestAttempts++
                     digestHeader = challenge?.let {
                         buildDigestHeader(it, url)
                     } ?: throw IOException("HTTP 401")
                 }
                 code in 200..299 -> {
                     connection = conn
-                    input = conn.inputStream
+                    val stream = conn.inputStream
+                    input = stream
                     currentUri = Uri.parse(url)
                     val contentLength = conn.contentLengthLong
+                    // Range 校验：请求了偏移却回 200 全量时服务器
+                    // 忽略了 Range，旧逻辑把文件头当偏移处数据喂
+                    // 解码器，seek/续播必坏。真跳过偏移字节；
+                    // 206 则校验 Content-Range 起点与请求一致。
+                    if (dataSpec.position > 0L && code == 200) {
+                        skipFully(stream, dataSpec.position)
+                    } else if (code == 206) {
+                        val rangeStart = conn.getHeaderField("Content-Range")
+                            ?.let {
+                                Regex("bytes\\s+(\\d+)-").find(it)
+                                    ?.groupValues?.getOrNull(1)?.toLongOrNull()
+                            }
+                        if (rangeStart != null &&
+                            rangeStart != dataSpec.position
+                        ) {
+                            conn.disconnect()
+                            throw IOException("Range 起点不一致")
+                        }
+                    }
                     bytesRemaining = when {
                         dataSpec.length != C.LENGTH_UNSET.toLong() ->
                             dataSpec.length
+                        contentLength >= 0L && code == 200 &&
+                            dataSpec.position > 0L ->
+                            (contentLength - dataSpec.position)
+                                .coerceAtLeast(0L)
                         contentLength >= 0L -> contentLength
                         else -> C.LENGTH_UNSET.toLong()
                     }
@@ -378,18 +426,87 @@ internal class TvPreviewHttpDataSource(
         }
     }
 
-    private fun sameOrigin(a: String, b: String): Boolean {
+    /**
+     * 凭据放行口径与扫描器一致：同主机 http->https 升级保留
+     * 鉴权（NAS 强制 HTTPS 跳转，旧全等判定剥头后 401）；
+     * https->http 降级、跨主机一律剥离。
+     */
+    private fun credentialOrigin(a: String, b: String): Boolean {
         val ua = runCatching { URI(a) }.getOrNull() ?: return false
         val ub = runCatching { URI(b) }.getOrNull() ?: return false
         fun port(u: URI): Int =
             if (u.port > 0) u.port else if (u.scheme == "https") 443 else 80
-        return ua.scheme.equals(ub.scheme, true) &&
-            ua.host.equals(ub.host, true) && port(ua) == port(ub)
+        if (!ua.host.equals(ub.host, true) || ua.host.isNullOrBlank()) {
+            return false
+        }
+        if (ua.scheme.equals("http", true) &&
+            ub.scheme.equals("https", true)
+        ) return true
+        return ua.scheme.equals(ub.scheme, true) && port(ua) == port(ub)
+    }
+
+    /** 跳过服务器忽略 Range 时多回的文件头字节，跳不够即失败。 */
+    private fun skipFully(stream: InputStream, count: Long) {
+        var remaining = count
+        val buffer = ByteArray(16 * 1024)
+        while (remaining > 0L) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+                continue
+            }
+            val read = stream.read(
+                buffer, 0, minOf(buffer.size.toLong(), remaining).toInt()
+            )
+            if (read < 0) throw IOException("Range 偏移超出文件长度")
+            remaining -= read
+        }
+    }
+
+    /** 重定向 Location 未编码字符（中文/空格/方括号）百分号编码。 */
+    private fun encodeRedirectLocation(location: String): String {
+        val noFragment = location.substringBefore('#')
+        val schemeIdx = noFragment.indexOf("://")
+        val pathStart = if (schemeIdx >= 0) {
+            noFragment.indexOf('/', schemeIdx + 3)
+                .takeIf { it >= 0 } ?: noFragment.length
+        } else {
+            0
+        }
+        val out = StringBuilder(noFragment.length)
+        out.append(noFragment.substring(0, pathStart))
+        var i = pathStart
+        while (i < noFragment.length) {
+            val c = noFragment[i]
+            when {
+                c == '%' && i + 2 < noFragment.length &&
+                    noFragment.substring(i + 1, i + 3)
+                        .toIntOrNull(16) != null -> {
+                    out.append(noFragment.substring(i, i + 3))
+                    i += 3
+                }
+                c.code > 0x7F || c == ' ' || c in "<>\"{ }|^`\\[]" -> {
+                    for (b in c.toString().toByteArray(Charsets.UTF_8)) {
+                        out.append('%')
+                            .append("%02X".format(b.toInt() and 0xFF))
+                    }
+                    i++
+                }
+                else -> {
+                    out.append(c)
+                    i++
+                }
+            }
+        }
+        return out.toString()
     }
 
     /** 最小 Digest 应答：MD5/SHA-256，qop=auth（auth-int 不假装支持）。 */
-    private fun buildDigestHeader(challenge: String, url: String): String? {
-        if (!challenge.startsWith("Digest", true)) return null
+    private fun buildDigestHeader(rawChallenge: String, url: String): String? {
+        // Basic 与 Digest 合并进同一头时定位 Digest 段再解析。
+        val digestIdx = Regex("(?i)(^|,)\\s*Digest\\s+")
+            .find(rawChallenge)?.range?.last ?: return null
+        val challenge = rawChallenge.substring(digestIdx)
         fun param(name: String): String? =
             Regex("""$name="?([^",]+)"?""").find(challenge)
                 ?.groupValues?.getOrNull(1)
@@ -521,10 +638,8 @@ internal fun TvMountDiagnosticsOverlay(
         }
     }
 
-    LaunchedEffect(mount.id) {
-        startDiagnosis()
-        runCatching { backFocus.requestFocus() }
-    }
+    LaunchedEffect(mount.id) { startDiagnosis() }
+    TvDialogInitialFocus(backFocus, mount.id)
     DisposableEffect(mount.id) {
         onDispose { job?.cancel() }
     }
@@ -543,7 +658,7 @@ internal fun TvMountDiagnosticsOverlay(
                     listOf(Color(0xFF0B0E14), Color(0xFF101828), Color(0xFF0D111C))
                 )
             )
-            .focusProperties { exit = { FocusRequester.Cancel } }
+            .tvDialogFocusTrap()
     ) {
         Column(
             modifier = Modifier.fillMaxSize()

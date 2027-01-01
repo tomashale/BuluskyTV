@@ -17,7 +17,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.animation.core.Animatable
@@ -1420,26 +1419,18 @@ private fun TvLiveExperienceScreen(
     val capability = remember { playerAdapter.probeVideoCapability() }
     val deviceInfo = remember { AndroidDeviceDetector.detect(Platform.ANDROID_TV, appVersion, 1) }
 
-    // 分类以订阅真实 group-title 为准（按频道数降序），无真实分组时
-    // 回退固定关键词分类；「未分类」只在确有无分组频道时出现。
-    val categories = remember(channelsVersion) {
-        val realGroups = allChannels.map { it.group.trim() }
-            .filter { it.isNotEmpty() && it != "默认分组" && it != "全部频道" }
-            .groupingBy { it }.eachCount()
-            .entries.sortedByDescending { it.value }.map { it.key }
-        if (realGroups.isEmpty()) {
-            listOf("全部", "国家", "语言", "电影", "体育", "新闻", "少儿", "时尚旅游")
-        } else {
-            listOf("全部") + realGroups.take(40) +
-                if (allChannels.any {
-                        it.group.isBlank() || it.group == "默认分组" ||
-                            it.group == "全部频道"
-                    }
-                ) listOf("未分类") else emptyList()
-        }
+    // 生效分组：显示分组优先，缺失/占位时回退源 group-title；
+    // 两者皆无返回空（归「未分类」）。分类表与筛选共用同一口径，
+    // 禁止一处看 group、一处看 groupTitle 导致分类有按钮点开为空。
+    fun tvEffectiveGroup(ch: TvChannelItem): String {
+        fun real(v: String?): String = v?.trim()?.takeIf {
+            it.isNotEmpty() && it != "默认分组" && it != "全部频道" &&
+                it != "未分类"
+        }.orEmpty()
+        return real(ch.group).ifEmpty { real(ch.groupTitle) }
     }
     fun fixedCategoryOf(ch: TvChannelItem): Set<String> {
-        val t = (ch.group + " " + ch.name).lowercase()
+        val t = (tvEffectiveGroup(ch) + " " + ch.name).lowercase()
         val out = mutableSetOf<String>()
         if (listOf("电影","影院","movie","film","cinema").any { t.contains(it) }) out.add("电影")
         if (listOf("体育","sport","足球","篮球","nba","cba","f1","网球","高尔夫").any { t.contains(it) }) out.add("体育")
@@ -1449,6 +1440,30 @@ private fun TvLiveExperienceScreen(
         if (listOf("央视","卫视","cctv","中国","china","香港","台湾","澳门").any { t.contains(it) }) out.add("国家")
         if (listOf("english","中文","粤语","闽南","客家","维语","藏语","蒙语","language").any { t.contains(it) }) out.add("语言")
         return out
+    }
+
+    // 分类以订阅真实 group-title 为准（按频道数降序），无真实分组时
+    // 回退固定关键词分类；「未分类」只在确有无分组频道时出现。
+    val categories = remember(channelsVersion) {
+        val realGroups = allChannels.map { tvEffectiveGroup(it) }
+            .filter { it.isNotEmpty() }
+            .groupingBy { it }.eachCount()
+            .entries.sortedByDescending { it.value }.map { it.key }
+        val hasUngrouped = allChannels.any { tvEffectiveGroup(it).isEmpty() }
+        if (realGroups.isEmpty()) {
+            // 无真实分组只列确有频道命中的固定分类，禁止一排空按钮；
+            // 无分组频道归「未分类」保证点开必有频道。
+            val hitFixed = listOf(
+                "国家", "语言", "电影", "体育", "新闻", "少儿", "时尚旅游"
+            ).filter { cat ->
+                allChannels.any { fixedCategoryOf(it).contains(cat) }
+            }
+            listOf("全部") + hitFixed +
+                if (hasUngrouped) listOf("未分类") else emptyList()
+        } else {
+            listOf("全部") + realGroups.take(40) +
+                if (hasUngrouped) listOf("未分类") else emptyList()
+        }
     }
 
     // 国家/语言二级钻取（v16 组D）：只从真实频道名/分组关键词归类，
@@ -1487,14 +1502,14 @@ private fun TvLiveExperienceScreen(
     )
     fun matchesTvSubFilter(category: String, sub: String, ch: TvChannelItem): Boolean {
         val keywords = tvSubKeywords[category]?.firstOrNull { it.first == sub }?.second ?: return false
-        val text = (ch.group + " " + ch.name).lowercase()
+        val text = (tvEffectiveGroup(ch) + " " + ch.name).lowercase()
         return keywords.any { text.contains(it) }
     }
     val tvSubOptions = remember(selectedCategory, channelsVersion) {
         val table = tvSubKeywords[selectedCategory].orEmpty()
         table.filter { (_, keywords) ->
             allChannels.any { ch ->
-                val text = (ch.group + " " + ch.name).lowercase()
+                val text = (tvEffectiveGroup(ch) + " " + ch.name).lowercase()
                 keywords.any { text.contains(it) }
             }
         }.map { it.first }
@@ -1559,12 +1574,12 @@ private fun TvLiveExperienceScreen(
                     isAllowed(it) && matchesTvSubFilter(selectedCategory, selectedSubCategory, it)
                 }
                 selectedCategory == "未分类" -> allChannels.filter {
-                    isAllowed(it) && (it.group.isBlank() ||
-                        it.group == "默认分组" || it.group == "全部频道")
+                    isAllowed(it) && tvEffectiveGroup(it).isEmpty()
                 }
-                allChannels.any { it.group.trim() == selectedCategory } ->
+                allChannels.any { tvEffectiveGroup(it) == selectedCategory } ->
                     allChannels.filter {
-                        isAllowed(it) && it.group.trim() == selectedCategory
+                        isAllowed(it) &&
+                            tvEffectiveGroup(it) == selectedCategory
                     }
                 else -> allChannels.filter { isAllowed(it) && fixedCategoryOf(it).contains(selectedCategory) }
             }
@@ -2255,6 +2270,16 @@ private fun TvLiveExperienceScreen(
             val o = overrides[key]
             return if (o != null && o.groupSet) o.group else base.group
         }
+        // 生效分组同步回 groupTitle：用户改组/清组/合并后分类表口径
+        // 不得残留源 group-title（否则清组被回退逻辑复活、合并行串组）。
+        fun syncedGroupTitle(group: String): String? =
+            group.trim().takeIf {
+                it.isNotEmpty() && it != "默认分组" && it != "全部频道" &&
+                    it != "未分类"
+            }
+        fun syncedCategoryStatus(group: String): TvCategoryStatus =
+            if (syncedGroupTitle(group) != null) TvCategoryStatus.PARSED
+            else TvCategoryStatus.MISSING_IN_SOURCE
         fun resolveMergeTarget(key: String): String? {
             var cur = key
             val seen = mutableSetOf(key)
@@ -2278,12 +2303,16 @@ private fun TvLiveExperienceScreen(
                 if (targetOverride?.hidden == true) continue
                 val targetBase = baseOf(mergeTarget) ?: continue
                 val targetName = effectiveName(mergeTarget)
+                val targetGroup = effectiveGroup(mergeTarget)
                 val rowKey = targetBase.tvgId.ifBlank { targetName }.lowercase()
                 routes.distinctBy { it.url }.forEach { route ->
                     out.add(
                         (targetOverride?.pinned == true) to route.copy(
                             name = targetName,
-                            group = effectiveGroup(mergeTarget),
+                            group = targetGroup,
+                            groupTitle = syncedGroupTitle(targetGroup),
+                            categoryStatus =
+                                syncedCategoryStatus(targetGroup),
                             tvgId = targetBase.tvgId,
                             routeKeyOverride = rowKey
                         )
@@ -2300,13 +2329,22 @@ private fun TvLiveExperienceScreen(
                         o.pinned to route.copy(
                             name = name,
                             group = group,
+                            groupTitle = syncedGroupTitle(group),
+                            categoryStatus = syncedCategoryStatus(group),
                             routeKeyOverride = key + "#split" + index
                         )
                     )
                 }
             } else {
                 distinct.forEach { route ->
-                    out.add(o.pinned to route.copy(name = name, group = group))
+                    out.add(
+                        o.pinned to route.copy(
+                            name = name,
+                            group = group,
+                            groupTitle = syncedGroupTitle(group),
+                            categoryStatus = syncedCategoryStatus(group)
+                        )
+                    )
                 }
             }
         }
@@ -3370,11 +3408,26 @@ private fun TvLiveExperienceScreen(
             touchChrome()
         }
         val playMount = tvMountForItem(context, full)
+        // WebDAV 鉴权头以当前挂载凭据重建，不用条目落库时的旧
+        // Authorization：改密码/换账号后旧头会让全部条目 401
+        // 直到重扫（9409 全播不了形态之一）。其余头原样保留；
+        // 播放地址与挂载不同源（strm 外链）时扫描器已不带头，
+        // 此处只在条目原本带 Authorization 时替换，不新增加。
+        val freshHeaders = if (
+            playMount?.type == TvMountType.WEBDAV &&
+            full.headers.keys.any { it.equals("Authorization", true) }
+        ) {
+            full.headers.filterKeys {
+                !it.equals("Authorization", ignoreCase = true)
+            } + playMount.toWebDavConfig().authHeaders()
+        } else {
+            full.headers
+        }
         playStreamDirect(
             playUrl,
             if (episodeTitle.isNullOrBlank()) full.title
                 else "${full.title} · $episodeTitle",
-            "影视库", headers = full.headers,
+            "影视库", headers = freshHeaders,
             verifyCert = playMount?.verifyCert ?: true,
             digestUsername = if (playMount?.type == TvMountType.WEBDAV) {
                 playMount.username
@@ -3543,9 +3596,12 @@ private fun TvLiveExperienceScreen(
             index: Int, name: String, group: String, url: String,
             tvgId: String, logo: String, headers: Map<String, String>
         ): TvChannelItem {
-            val cleanName = name.trim().ifEmpty { "频道 ${index + 1}" }
+            val cleanName = name.trim()
+                .ifEmpty { tvgId.trim() }
+                .ifEmpty { "频道 ${index + 1}" }
             val realGroup = group.trim().takeIf {
-                it.isNotEmpty() && it != "默认分组" && it != "全部频道"
+                it.isNotEmpty() && it != "默认分组" && it != "全部频道" &&
+                    it != "未分类"
             }
             return TvChannelItem(
                 id = "${sourceLabel}_${index}_${(cleanName + url).hashCode()}",
@@ -3629,9 +3685,15 @@ private fun TvLiveExperienceScreen(
                 null, ""
             )
         }
+        // 格式判定顺序（根因修复）：M3U/TXT 小视分组必须先于嗅探格式。
+        // EXTINF 行含逗号+tvg-logo 的 https 地址，曾被 CSV 嗅探劫持，
+        // 整表只剩裸 URL 行，台名变「频道 N」、group-title 全丢分类为空。
+        val lower = content.lowercase()
+        val isM3u = lower.contains("#extinf") || lower.contains("#extm3u")
+        val hasTxtGenre = lower.contains(",#genre#")
         // PLS/XSPF/ASX/WPL/OPML/通用XML/CSV/TSV/YAML：内容嗅探解析，
         // 协议白名单与条目上限在解析器内把关；空表整次判失败保旧表。
-        TvPlaylistFormats.parse(content, baseUrl)?.let { parsed ->
+        if (!isM3u && !hasTxtGenre) TvPlaylistFormats.parse(content, baseUrl)?.let { parsed ->
             if (parsed.isEmpty()) {
                 return Triple(null, null, "未解析到可用频道（格式不支持或地址不合法），已保留原频道列表")
             }
@@ -3641,10 +3703,8 @@ private fun TvLiveExperienceScreen(
                 }, null, ""
             )
         }
-        val lower = content.lowercase()
-        val isM3u = lower.contains("#extinf") || lower.contains("#extm3u")
         val isTxt = !isM3u && (
-            lower.contains(",#genre#") ||
+            hasTxtGenre ||
                 Regex(""",\s*(https?|rtsp|rtmp|udp|rtp)://""").containsMatchIn(lower)
             )
         if (isTxt) {
@@ -10032,9 +10092,10 @@ private fun TvLiveExperienceScreen(
             val ch = activeChannel
             val isFav = favoriteIds.contains(ch.id)
             val menuFocus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { runCatching { menuFocus.requestFocus() } }
+            TvDialogInitialFocus(menuFocus, ch.id)
             Box(
                 modifier = Modifier.align(Alignment.Center).width(420.dp)
+                    .tvDialogFocusTrap()
                     .tvGlassSurface(LocalTvGlassSpec.current, 18, TvBgElevated.copy(alpha = 0.97f))
             ) {
                 Column(
@@ -10112,9 +10173,10 @@ private fun TvLiveExperienceScreen(
         }
         if (aiPanelText != null && !showAdvancedDiagnostics) {
             val aiCloseFocus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { runCatching { aiCloseFocus.requestFocus() } }
+            TvDialogInitialFocus(aiCloseFocus)
             Box(
                 modifier = Modifier.align(Alignment.Center).width(760.dp)
+                    .tvDialogFocusTrap()
                     .tvGlassSurface(LocalTvGlassSpec.current, 20, TvBgElevated.copy(alpha = 0.97f))
             ) {
                 Column(
@@ -10442,10 +10504,10 @@ private fun TvChannelPosterCard(
     val hovered by interaction.collectIsHoveredAsState()
     LaunchedEffect(hovered) { if (hovered) onHover() }
     val active = focused || hovered
-    // 低宽极简台卡：188x52，只留台标+台名+EPG/正在播一行；实心半透明保滚动帧率。
+    // 低宽极简台卡：156x52，只留台标+台名+EPG/正在播一行；实心半透明保滚动帧率。
     Box(
         modifier = modifier
-            .width(188.dp)
+            .width(156.dp)
             .height(52.dp)
             .graphicsLayer { val sc = if (active) 1.03f else 1f; scaleX = sc; scaleY = sc }
             .clip(RoundedCornerShape(10.dp))
@@ -10473,7 +10535,7 @@ private fun TvChannelPosterCard(
         }
         Row(
             modifier = Modifier.fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val bmp = logo
@@ -10482,11 +10544,11 @@ private fun TvChannelPosterCard(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = channel.name,
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.width(38.dp).height(26.dp)
+                    modifier = Modifier.width(32.dp).height(24.dp)
                 )
             } else {
                 Box(
-                    modifier = Modifier.width(38.dp).height(26.dp)
+                    modifier = Modifier.width(32.dp).height(24.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(TvAccentCyan.copy(alpha = 0.18f)),
                     contentAlignment = Alignment.Center
@@ -10499,7 +10561,7 @@ private fun TvChannelPosterCard(
                     )
                 }
             }
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = channel.name,
@@ -10555,6 +10617,8 @@ private fun TvFocusChip(
     compact: Boolean = false,
     // v20 追加：bare=未聚焦无底托（顶栏导航），其余调用保持原样。
     bare: Boolean = false,
+    // 分类胶囊限宽：长 group-title 截断省略，不再一颗按钮占半屏。
+    maxLabelWidthDp: Int? = null,
     onFocused: () -> Unit = {},
     onPreviewKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean =
         { false }
@@ -10566,6 +10630,11 @@ private fun TvFocusChip(
     val radius = BuluskyDesignTokens.RADIUS_BUTTON_DP
     Box(
         modifier = modifier
+            .then(
+                if (maxLabelWidthDp != null) {
+                    Modifier.widthIn(max = maxLabelWidthDp.dp)
+                } else Modifier
+            )
             .graphicsLayer {
                 val sc = if (focused) 1.05f else 1f; scaleX = sc; scaleY = sc
             }
@@ -10573,9 +10642,9 @@ private fun TvFocusChip(
             .background(
                 when {
                     focused -> TvAccentCyan.copy(alpha = 0.32f)
+                    bare -> Color.Transparent
                     selected -> TvAccentCyan.copy(alpha = 0.16f)
                     hovered -> Color.White.copy(alpha = 0.12f)
-                    bare -> Color.Transparent
                     else -> TvBgElevated.copy(alpha = surfaceAlpha)
                 }
             )
@@ -10594,7 +10663,8 @@ private fun TvFocusChip(
     ) {
         Text(
             text = label,
-            color = TvTextPrimary,
+            color = if (bare && selected && !focused) TvAccentCyan
+                else TvTextPrimary,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = if (selected || focused) FontWeight.Bold
                 else FontWeight.SemiBold,
@@ -10602,6 +10672,7 @@ private fun TvFocusChip(
             lineHeight = if (compact) 16.sp else 20.sp,
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(
                 horizontal = if (compact) 11.dp else 14.dp,
                 vertical = if (compact) 5.dp else 7.dp
@@ -10616,29 +10687,6 @@ private fun TvSplashIntroOverlay(logoStyle: String, onFinished: () -> Unit) {
     // 保留立体字原图，不退化成纯文字。区间为 logo 宽度分数（图标/B/u/l/u/s/k-y）。
     // 3D logo 原图 2232x652 实测横向区间换算（整字裁切，禁止半个字母显现）：
     // 图标 0-605，B 711-943，u 959-1184，l 1210-1303，u 1327-1552，s 1567-1755，k 1769-1996，y 1996-2232
-    val classicSlices = listOf(
-        0.000f to 0.271f, // 图标
-        0.319f to 0.422f, // B
-        0.430f to 0.530f, // u
-        0.542f to 0.584f, // l
-        0.594f to 0.695f, // u
-        0.702f to 0.786f, // s
-        0.793f to 0.894f, // k
-        0.894f to 1.000f  // y
-    )
-    // 星空版素材（2272 宽实测）：图标 0-0.275，字母区 0.295-0.984，
-    // 字母间辉光相连无空白列，按经典版字母相对宽映射估算并微重叠防切辉光。
-    val galaxySlices = listOf(
-        0.000f to 0.283f, // 图标
-        0.295f to 0.406f, // B
-        0.406f to 0.509f, // u
-        0.509f to 0.553f, // l
-        0.553f to 0.657f, // u
-        0.657f to 0.744f, // s
-        0.744f to 0.847f, // k
-        0.847f to 1.000f  // y
-    )
-    val slices = if (logoStyle == "classic") classicSlices else galaxySlices
     val logoRes = if (logoStyle == "classic") {
         R.drawable.bulusky_logo_3d
     } else {
@@ -10682,34 +10730,29 @@ private fun TvSplashIntroOverlay(logoStyle: String, onFinished: () -> Unit) {
             .clickable { finishSplash() },
         contentAlignment = Alignment.Center
     ) {
-        Box(modifier = Modifier.width(420.dp)) {
+        // 离散时隙揭示：8 个时隙依次只淡入一个完整图形（图标→B→u→l→u→s→k→y）。
+        // 每片裁切区间固定、只变 alpha，禁止连续右边界裁切（半个字母）、
+        // 禁止逐片缩放/位移（竖接缝+霜状底衬）。整屏连续背景，无底衬。
+        val slices = listOf(
+            0.000f to 0.271f, 0.319f to 0.422f, 0.430f to 0.530f,
+            0.542f to 0.584f, 0.594f to 0.695f, 0.702f to 0.786f,
+            0.793f to 0.894f, 0.894f to 1.000f
+        )
+        Box(modifier = Modifier.fillMaxWidth(0.72f).widthIn(max = 560.dp)) {
             slices.forEachIndexed { index, (startFrac, endFrac) ->
-                // 图标首帧即半显（进度负偏移），字母 B-u-l-u-s-k-y 依次错峰；
-                // 任何一帧都不出现无 Logo 空屏。
-                val localStart = if (index == 0) -0.12f
-                else 0.26f + (index - 1) * 0.075f
-                val local = ((progress.value - localStart) / 0.24f).coerceIn(0f, 1f)
+                val slotStart = index / slices.size.toFloat()
+                val slotFade = 0.6f / slices.size
+                val alpha = ((progress.value - slotStart) / slotFade).coerceIn(0f, 1f)
                 Image(
                     painter = painterResource(id = logoRes),
                     contentDescription = if (index == 0) "Bulusky" else null,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .graphicsLayer {
-                            alpha = local
-                            translationY = (1f - local) * 26f
-                            val sc = 0.94f + 0.06f * local
-                            scaleX = sc
-                            scaleY = sc
-                        }
+                    modifier = Modifier.fillMaxWidth()
+                        .graphicsLayer { this.alpha = alpha }
                         .drawWithContent {
                             clipRect(
-                                left = size.width * startFrac,
-                                top = 0f,
-                                right = size.width * endFrac,
-                                bottom = size.height
-                            ) {
-                                this@drawWithContent.drawContent()
-                            }
+                                left = size.width * startFrac, top = 0f,
+                                right = size.width * endFrac, bottom = size.height
+                            ) { this@drawWithContent.drawContent() }
                         }
                 )
             }
@@ -10735,7 +10778,6 @@ private fun TvAdvancedDiagnosticsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Color(0xFF151922), Color(0xFF1E2430))))
             .padding(horizontal = 32.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -10768,12 +10810,7 @@ private fun TvAdvancedDiagnosticsScreen(
                 verticalPaddingDp = 6
             )
         }
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = Color(0xFF2B313D),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(26.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -10811,9 +10848,10 @@ private fun TvSyncConfirmationDialog(
     onReject: () -> Unit
 ) {
     val rejectFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { rejectFocus.requestFocus() } }
+    TvDialogInitialFocus(rejectFocus, request.deviceName)
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xB3000000)),
+        modifier = Modifier.fillMaxSize().background(Color(0xB3000000))
+            .tvDialogFocusTrap(),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -11116,15 +11154,12 @@ private fun TvMainTopBar(
             contentDescription = "Bulusky",
             modifier = Modifier.height(34.dp)
         )
-        // 导航悬浮玻璃胶囊：整组悬浮在连续背景上，无整宽横条、
-        // 无色带分割；选中页浅青提示、真焦点青色高亮。
+        // 导航页签直接悬浮在连续背景上：无整组药丸底托/色带（旧版右侧
+        // 白 12% 胶囊底在整屏背景上是一条突兀色带），选中靠青字加粗、
+        // 真焦点靠青底+青框，整屏一块。
         Row(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color.White.copy(alpha = 0.12f))
-                .padding(horizontal = 8.dp, vertical = 4.dp)
+            verticalAlignment = Alignment.CenterVertically
         ) {
             TvTopTab.entries.forEach { tab ->
                 TvFocusChip(
@@ -11163,22 +11198,26 @@ private fun TvLiveBottomBar(
     onCardClick: (Int, TvChannelItem) -> Unit,
     onCardLongClick: (Int, TvChannelItem) -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(categories) { cat ->
                 TvFocusChip(
                     label = cat,
                     selected = selectedCategory == cat,
+                    compact = true,
+                    maxLabelWidthDp = 168,
                     onClick = { onCategory(cat) }
                 )
             }
         }
         if (subOptions.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(subOptions) { sub ->
                     TvFocusChip(
                         label = sub,
                         selected = selectedSubCategory == sub,
+                        compact = true,
+                        maxLabelWidthDp = 168,
                         onClick = { onSubCategory(sub) }
                     )
                 }
@@ -11188,7 +11227,7 @@ private fun TvLiveBottomBar(
             LazyRow(
                 state = channelListState,
                 contentPadding = PaddingValues(end = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 itemsIndexed(channels, key = { _, ch -> ch.id }) { idx, ch ->
                     TvChannelPosterCard(
@@ -11310,7 +11349,7 @@ private fun TvMainPosterCard(
         Box(
             modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(TvBgSurface.copy(alpha = 0.85f))
+                .background(TvBgSurface.copy(alpha = 0.35f))
                 .border(
                     width = if (focused) 2.5.dp else 0.dp,
                     color = if (focused) TvAccentCyan else Color.Transparent,
@@ -11415,7 +11454,7 @@ private fun TvContinueCard(
                     alpha = if (active) 1f else 0.82f
                 }
                 .clip(RoundedCornerShape(10.dp))
-                .background(TvBgSurface.copy(alpha = 0.85f))
+                .background(TvBgSurface.copy(alpha = 0.35f))
                 .border(
                     width = if (focused) 2.5.dp else 0.dp,
                     color = if (focused) TvAccentCyan else Color.Transparent,
@@ -11640,21 +11679,16 @@ private fun TvMountQrImportScreen(
             error
         }) { info -> session = info }
     }
-    LaunchedEffect(Unit) {
-        begin()
-        repeat(6) {
-            delay(80L)
-            runCatching { backFocus.requestFocus() }
-        }
-    }
+    LaunchedEffect(Unit) { begin() }
+    TvDialogInitialFocus(backFocus)
     DisposableEffect(Unit) {
         onDispose { onCancelMountImport() }
     }
     BackHandler { onClose() }
     Box(
         modifier = Modifier.fillMaxSize()
-            .background(Color(0xF20B0E14))
-            .focusProperties { exit = { FocusRequester.Cancel } },
+            .background(Color(0xB80B0E14))
+            .tvDialogFocusTrap(),
         contentAlignment = Alignment.Center
     ) {
         Column(

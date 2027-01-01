@@ -35,6 +35,14 @@ internal object TvPlaylistFormats {
     /** 嗅探并解析；不属于本解析器负责的格式返回 null（交回原有解析链）。 */
     fun parse(content: String, baseUrl: String? = null): List<Entry>? {
         if (content.length > MAX_CONTENT_CHARS) return emptyList()
+        // M3U/TXT 小视分组不归本解析器（文件头口径）：必须先于一切嗅探
+        // 排除。EXTINF 行同时含逗号与 tvg-logo 的 https 地址，会被
+        // looksLikeCsv 误判为 CSV，整表只剩裸 URL 行、台名/分组全丢
+        // （上屏「频道 N」+分类为空的根因）。返回 null 交回原有解析链。
+        if (content.contains("#EXTINF", ignoreCase = true) ||
+            content.contains("#EXTM3U", ignoreCase = true) ||
+            content.contains(",#genre#", ignoreCase = true)
+        ) return null
         val head = content.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         val lowerHead = head.take(4096).lowercase()
         return when {
@@ -260,7 +268,8 @@ internal object TvPlaylistFormats {
             (header.contains(",") || header.contains("\t") || header.contains(";"))
         ) return true
         val hits = lines.count { line ->
-            (line.contains(',') || line.contains('\t') || line.contains(';')) &&
+            !line.trimStart().startsWith("#") &&
+                (line.contains(',') || line.contains('\t') || line.contains(';')) &&
                 Regex("""(?i)(https?|rtsp|rtmp)://""").containsMatchIn(line) &&
                 !line.contains("#genre#", ignoreCase = true)
         }
@@ -311,6 +320,7 @@ internal object TvPlaylistFormats {
         val entries = mutableListOf<Entry>()
         for (line in lines.drop(start)) {
             if (entries.size >= MAX_ENTRIES) break
+            if (line.trimStart().startsWith("#")) continue
             val cells = split(line)
             val urlCell = when {
                 urlIdx in cells.indices -> cells[urlIdx]

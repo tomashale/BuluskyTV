@@ -69,6 +69,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -196,8 +197,61 @@ internal fun tvAppendLibraryErrorLog(
 }
 
 /**
- * 真重复去重：同一挂载内播放地址（或整组集地址）完全相同只留一张卡。
+ * 播放地址规范键：scheme/host 小写、默认端口剥离、路径百分号
+ * 解码并折叠 // 与 ./..、去尾斜杠与片段、查询参数排序且剥离
+ * 鉴权类参数（api_key/token 变化不算新条目）。同一文件经编码
+ * 变体、默认端口、http/https 升级前地址、重复挂载记录进入库时
+ * 此前各成一张卡（9409 重复形态），原始字符串比对去不掉。
+ * 路径大小写保留（大小写敏感服务器上是不同文件）。
+ */
+internal fun tvCanonicalLibraryUrl(rawUrl: String): String {
+    val url = rawUrl.trim()
+    if (!url.startsWith("http://", true) &&
+        !url.startsWith("https://", true)
+    ) return url
+    val uri = runCatching { URI(url) }.getOrNull() ?: return url
+    val host = uri.host?.lowercase() ?: return url
+    val scheme = uri.scheme.orEmpty().lowercase()
+    val hostForUrl =
+        if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+    val isDefaultPort = (scheme == "http" && uri.port == 80) ||
+        (scheme == "https" && uri.port == 443)
+    val segments = mutableListOf<String>()
+    for (seg in TvWebDavConfig.percentDecode(uri.rawPath.orEmpty())
+        .split('/')) {
+        when (seg) {
+            "", "." -> Unit
+            ".." -> if (segments.isNotEmpty()) {
+                segments.removeAt(segments.lastIndex)
+            }
+            else -> segments.add(seg)
+        }
+    }
+    val authParams = setOf(
+        "api_key", "apikey", "token", "access_token",
+        "x-emby-token", "x-mediabrowser-token", "auth"
+    )
+    val query = uri.rawQuery.orEmpty().split('&')
+        .filter { it.isNotEmpty() }
+        .filter {
+            it.substringBefore('=').lowercase() !in authParams
+        }
+        .sorted().joinToString("&")
+    return buildString {
+        append(scheme).append("://").append(hostForUrl)
+        if (uri.port > 0 && !isDefaultPort) append(':').append(uri.port)
+        append('/').append(segments.joinToString("/"))
+        if (query.isNotEmpty()) append('?').append(query)
+    }
+}
+
+/**
+ * 真重复去重：规范播放地址（或整组集地址）相同只留一张卡，
+ * 跨挂载记录的同一地址同样合并（同库重复挂载不再双倍上墙）；
+ * 鉴权头不同（同服务器不同账号）不合并，防保留错账号条目。
  * 同名但地址不同（不同目录/版本）不合并，宁可多一张不误删。
+ * 注：DB 行数（wallTotal）仍含未去重行，窗口内卡片已合并；
+ * 完整重扫 SUCCESS 删未见行后计数才收敛（见汇报残留项）。
  */
 internal fun tvDedupeLibraryItems(
     list: List<TvMediaItem>
@@ -205,17 +259,17 @@ internal fun tvDedupeLibraryItems(
     val seen = HashSet<String>()
     return list.filter { item ->
         val urls = if (item.episodes.isNotEmpty()) {
-            item.episodes.map { it.second.trim() }.sorted()
+            item.episodes.map { tvCanonicalLibraryUrl(it.second) }.sorted()
         } else {
-            listOf(item.playUrl.trim())
+            listOf(tvCanonicalLibraryUrl(item.playUrl))
         }
         if (urls.all { it.isBlank() }) {
             true
         } else {
-            seen.add(
-                item.id.removePrefix("mount:").substringBefore(':') +
-                    "|" + urls.joinToString("|")
-            )
+            val authTag = item.headers.entries
+                .firstOrNull { it.key.equals("Authorization", true) }
+                ?.value?.hashCode()?.toString().orEmpty()
+            seen.add(authTag + "|" + urls.joinToString("|"))
         }
     }
 }
@@ -1960,20 +2014,17 @@ fun TvMediaLibraryScreen(
                 mutableStateOf(target.name)
             }
             val renameFocus = remember { FocusRequester() }
-            LaunchedEffect(target.id) {
-                delay(60L)
-                runCatching { renameFocus.requestFocus() }
-            }
+            TvDialogInitialFocus(renameFocus, target.id)
             Box(
                 modifier = Modifier.fillMaxSize()
-                    .background(Color(0xCC000000))
-                    .focusProperties { exit = { FocusRequester.Cancel } },
+                    .background(Color(0x99000000))
+                    .tvDialogFocusTrap(),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF1A2130))
+                        .background(Color(0xFF1A2130).copy(alpha = 0.78f))
                         .padding(22.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -2289,7 +2340,7 @@ internal fun TvLibraryPoster(
         }
     }
     // 占位常驻底层、海报到了直接盖上：无空白帧、无长相跳变。
-    Box(modifier = modifier.background(Color(0xFF1A2130))) {
+    Box(modifier = modifier.background(Color(0xFF1A2130).copy(alpha = 0.35f))) {
         if (maxWidth <= 640) {
             Text(
                 tvDisplayTitle(item).take(1).ifBlank { "影" },
@@ -2382,7 +2433,7 @@ internal fun TvPosterCard(
             } else {
                 Box(
                     modifier = Modifier.fillMaxSize()
-                        .background(Color(0xFF1A2130)),
+                        .background(Color(0xFF1A2130).copy(alpha = 0.78f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -2441,6 +2492,7 @@ internal fun TvActionCapsule(
     label: String,
     modifier: Modifier = Modifier,
     accent: Boolean = false,
+    danger: Boolean = false,
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -2452,6 +2504,8 @@ internal fun TvActionCapsule(
                 when {
                     // 全局只有一个焦点高亮：实心只给真焦点，hover 只弱高亮，
                     // accent 非焦点只浅青强调，不得与焦点同色实心。
+                    focused && danger -> Modifier.clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFFF28B82))
                     focused -> Modifier.clip(RoundedCornerShape(18.dp))
                         .background(Color(0xFF38E1FF).copy(alpha = 0.92f))
                     accent -> Modifier.clip(RoundedCornerShape(18.dp))
@@ -2469,6 +2523,7 @@ internal fun TvActionCapsule(
                     else -> 0.dp
                 },
                 when {
+                    focused && danger -> Color(0xFFF28B82)
                     focused -> Color(0xFF38E1FF)
                     hovered -> Color.White.copy(alpha = 0.30f)
                     else -> Color.Transparent
@@ -2482,7 +2537,12 @@ internal fun TvActionCapsule(
     ) {
         Text(
             label,
-            color = if (focused) Color(0xFF06222B) else Color.White,
+            color = when {
+                focused && danger -> Color(0xFF2B0606)
+                focused -> Color(0xFF06222B)
+                danger -> Color(0xFFF28B82)
+                else -> Color.White
+            },
             fontSize = 13.sp, fontWeight = FontWeight.SemiBold
         )
     }
@@ -2499,10 +2559,10 @@ private fun TvLongPressMenu(
     onRescrape: () -> Unit = {}
 ) {
     val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
+    TvDialogInitialFocus(firstFocus, item.id)
     Box(
         modifier = Modifier.fillMaxSize().background(Color(0xE6000000))
-            .focusProperties { exit = { FocusRequester.Cancel } },
+            .tvDialogFocusTrap(),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -2579,10 +2639,7 @@ internal fun TvEpisodeGrid(
     }
     val firstFocus = remember { FocusRequester() }
     if (requestInitialFocus) {
-        LaunchedEffect(item.id) {
-            delay(60L)
-            runCatching { firstFocus.requestFocus() }
-        }
+        TvDialogInitialFocus(firstFocus, item.id)
     }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -2736,7 +2793,7 @@ internal fun TvEpisodeOverlay(
 ) {
     Box(
         modifier = Modifier.fillMaxSize()
-            .focusProperties { exit = { FocusRequester.Cancel } }
+            .tvDialogFocusTrap()
     ) {
         TvDetailBackdrop(item, posterConfig)
         Row(
@@ -2798,13 +2855,10 @@ internal fun TvMediaDetailOverlay(
     onPlayEpisode: ((String, String) -> Unit)? = null
 ) {
     val playFocus = remember { FocusRequester() }
-    LaunchedEffect(item.id) {
-        delay(60L)
-        runCatching { playFocus.requestFocus() }
-    }
+    TvDialogInitialFocus(playFocus, item.id)
     Box(
         modifier = Modifier.fillMaxSize()
-            .focusProperties { exit = { FocusRequester.Cancel } }
+            .tvDialogFocusTrap()
     ) {
         TvDetailBackdrop(item, posterConfig)
         Row(
@@ -3383,23 +3437,17 @@ private fun TvMountManagerOverlay(
         deleteTarget?.let { target ->
             val cancelFocus = remember { FocusRequester() }
             BackHandler { deleteTarget = null }
-            LaunchedEffect(Unit) {
-                // requestFocus 不抛错不等于真聚焦：连发重试确保光标落取消
-                repeat(6) {
-                    delay(80L)
-                    runCatching { cancelFocus.requestFocus() }
-                }
-            }
+            TvDialogInitialFocus(cancelFocus, target.id)
             Box(
                 modifier = Modifier.fillMaxSize()
-                    .background(Color(0xCC000000))
-                    .focusProperties { exit = { FocusRequester.Cancel } },
+                    .background(Color(0x99000000))
+                    .tvDialogFocusTrap(),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     modifier = Modifier.width(420.dp)
                         .clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF1A2130))
+                        .background(Color(0xFF1A2130).copy(alpha = 0.78f))
                         .padding(22.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -3416,7 +3464,7 @@ private fun TvMountManagerOverlay(
                         TvActionCapsule(
                             "取消", Modifier.focusRequester(cancelFocus)
                         ) { deleteTarget = null }
-                        TvActionCapsule("确认删除") {
+                        TvActionCapsule("确认删除", danger = true) {
                             onDelete(target)
                             deleteTarget = null
                             focusedMountId = null
@@ -3591,6 +3639,7 @@ private fun TvMountFormOverlay(
         )
     }
     var testing by remember(initial.id) { mutableStateOf(false) }
+    var pendingPaste by remember(initial.id) { mutableStateOf<TvSmartPaste?>(null) }
 
     val nameFocus = remember { FocusRequester() }
     val hostFocus = remember { FocusRequester() }
@@ -3600,41 +3649,38 @@ private fun TvMountFormOverlay(
     val passFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     val saveFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(60L)
-        runCatching { hostFocus.requestFocus() }
-    }
+    TvDialogInitialFocus(hostFocus)
 
     fun applySmartPaste(text: String): Boolean {
-        // emby://|jellyfin:// 规范化为 http；剥 /web 网页路径。
         var normalized = text.trim()
         val lower = normalized.lowercase()
         normalized = when {
-            lower.startsWith("emby://") ->
-                "http://" + normalized.substring("emby://".length)
-            lower.startsWith("jellyfin://") ->
-                "http://" + normalized.substring("jellyfin://".length)
+            lower.startsWith("emby://") -> "http://" + normalized.substring(7)
+            lower.startsWith("jellyfin://") -> "http://" + normalized.substring(11)
             else -> normalized
         }
         val parsed = tvParseSmartPaste(normalized) ?: return false
         if (parsed.scheme !in listOf("http", "https", "smb")) return false
-        scheme = if (type == TvMountType.SMB) {
-            "smb"
-        } else if (parsed.scheme == "smb") {
-            "http"
-        } else parsed.scheme
-        host = parsed.host
-        // 粘贴为准：清残留 port/path/user/pass，不留旧值混拼。
-        port = parsed.port
-        path = parsed.path
-            .removeSuffix("/web/index.html")
-            .removeSuffix("/web")
-            .removeSuffix("/web/")
-            .let { if (it == "/") "" else it }
-        user = parsed.username
-        pass = parsed.password
-        msg = "已拆分粘贴的链接，请确认各字段后保存"
+        // 本地预览确认后才覆盖字段；预览全打码，不上屏完整地址/凭据。
+        pendingPaste = parsed
+        msg = "已解析粘贴链接，请核对预览后点应用"
         return true
+    }
+
+    fun confirmSmartPaste() {
+        val parsed = pendingPaste ?: return
+        scheme = if (type == TvMountType.SMB) "smb"
+            else if (parsed.scheme == "smb") "http" else parsed.scheme
+        host = parsed.host
+        port = parsed.port
+        path = parsed.path.removeSuffix("/web/index.html")
+            .removeSuffix("/web").removeSuffix("/web/")
+            .let { if (it == "/") "" else it }
+        // 粘贴无凭据时保留原用户名/密码，禁止掩码/空值回写覆盖。
+        if (parsed.username.isNotBlank()) user = parsed.username
+        if (parsed.password.isNotBlank()) pass = parsed.password
+        pendingPaste = null
+        msg = "已应用粘贴链接，请确认各字段后保存"
     }
 
     /** host 栏手填 host:port（非 IPv6）拆分到端口栏。 */
@@ -3651,6 +3697,13 @@ private fun TvMountFormOverlay(
     }
 
     fun candidate(): TvMount {
+        // 未改动地址字段时原样返回保存配置，默认值/掩码绝不回写覆盖。
+        val untouched = !isNewMount && scheme == (parsedInitial?.scheme ?: scheme) &&
+            host == (parsedInitial?.host ?: host) &&
+            port == (parsedInitial?.port ?: port) &&
+            user == initial.username && pass == initial.password &&
+            (path == initial.path || path == type.defaultPath)
+        if (untouched) return initial.copy(name = name.trim(), verifyCert = verifyCert)
         val cleanHost = host.trim().trim('/')
         // IPv6 地址拼 URL 必须加方括号（已带方括号不重复加）。
         val hostForUrl = if (cleanHost.contains(':') &&
@@ -3718,7 +3771,7 @@ private fun TvMountFormOverlay(
     }
 
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14))
+        modifier = Modifier.fillMaxSize().background(Color(0xFF0B0E14).copy(alpha = 0.72f))
             .focusProperties { exit = { FocusRequester.Cancel } }
             .padding(horizontal = 44.dp, vertical = 22.dp),
         contentAlignment = Alignment.TopCenter
@@ -3750,15 +3803,9 @@ private fun TvMountFormOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("协议", color = Color(0xCCFFFFFF), fontSize = 14.sp)
-                    TvActionCapsule("HTTP", accent = scheme == "http") {
-                        // 端口仍为旧默认时同步：8920 -> 8096。
-                        if (port.trim() == "8920") port = "8096"
-                        scheme = "http"
-                    }
-                    TvActionCapsule("HTTPS", accent = scheme == "https") {
-                        if (port.trim() == "8096") port = "8920"
-                        scheme = "https"
-                    }
+                    // 切换协议绝不自动改端口（编辑回填覆盖根源）；端口以保存值为准。
+                    TvActionCapsule("HTTP", accent = scheme == "http") { scheme = "http" }
+                    TvActionCapsule("HTTPS", accent = scheme == "https") { scheme = "https" }
                     if (scheme == "https") {
                         Spacer(modifier = Modifier.width(16.dp))
                         Text("证书校验", color = Color(0xCCFFFFFF), fontSize = 14.sp)
@@ -3878,6 +3925,16 @@ private fun TvMountFormOverlay(
                     "SMB 文件读取未接通：保存只做协议探测，不会扫描出影片。",
                     color = Color(0xFFFBBF24), fontSize = 13.sp
                 )
+            }
+            pendingPaste?.let { parsed ->
+                Text(
+                    "粘贴预览：" + tvSmartPastePreview(parsed),
+                    color = Color(0xFFFBBF24), fontSize = 13.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvActionCapsule("应用粘贴", accent = true) { confirmSmartPaste() }
+                    TvActionCapsule("取消粘贴") { pendingPaste = null }
+                }
             }
             Text(
                 tvSanitizeStatus(null, msg),

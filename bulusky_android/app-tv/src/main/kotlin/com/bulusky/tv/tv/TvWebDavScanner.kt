@@ -9,13 +9,17 @@ import com.bulusky.tv.core.LibraryNameRules
 import com.bulusky.tv.core.PlaybackUrlSafety
 import com.bulusky.tv.data.EnhancedEpgEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -405,8 +409,13 @@ object TvWebDavScanner {
     private val yearRegex = Regex("\\b(19\\d{2}|20[0-2]\\d)\\b")
     private val seasonEpRegex = Regex("(?:S(\\d{1,2})E(\\d{1,3})|第(\\d{1,3})[集话期]|EP?(\\d{1,3})\\b)", RegexOption.IGNORE_CASE)
 
-    private const val CONNECT_TIMEOUT_MS = 5_000
-    private const val READ_TIMEOUT_MS = 8_000
+    // 连接 8s：远程/云盘 WebDAV 首次建连（含 TLS）常超旧 5s。
+    private const val CONNECT_TIMEOUT_MS = 8_000
+    // 读超时是「相邻字节间隔」而非总时长：大目录 PROPFIND 服务器
+    // 生成 multistatus 首字节常 >8s（几万部/NAS/云盘），旧 8s 把
+    // 慢目录整批判超时且无重试。PROPFIND 给 25s，普通 GET 15s。
+    private const val READ_TIMEOUT_MS = 15_000
+    private const val PROPFIND_READ_TIMEOUT_MS = 25_000
     private const val MAX_PROPFIND_BYTES = 8 * 1024 * 1024
     private const val MAX_NFO_BYTES = 512 * 1024
     private const val MAX_POSTER_BYTES = 8 * 1024 * 1024
@@ -421,7 +430,87 @@ object TvWebDavScanner {
     /** 扫描开始释放海报位图缓存，把堆让给扫描。 */
     fun clearPosterMemoryCache() { memoryCache.evictAll() }
 
+    // 负缓存存「到期时刻」：瞬时失败（超时/网络）60s、坏图 10 分钟。
+    // 旧逻辑 bytes==null 直接返回不记失败，超时海报每进屏/滚动
+    // 回来都重新回源，与可见卡无并发门叠加成回源风暴、全墙占位。
     private val posterFailures = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    // 海报回源全局并发门：可见卡（十几张）+ 预加载 + 背景图此前
+    // 全部无门并发打同一 NAS，连接被限流/超时后整墙占位。
+    // 与扫描并发同量级，扫描期卡片本就不加载海报。
+    private val posterSemaphore = Semaphore(3)
+
+    // 在途去重：同一海报（文件夹海报被几十张卡共用、重复条目）
+    // 只发一次请求，其余等同一结果；leader 跑在独立作用域，
+    // 单张卡离开组合取消不拖死其他卡的同一张图。
+    private val posterInFlight =
+        ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
+    private val posterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * 海报缓存规范键：scheme/host 小写、默认端口剥离、路径
+     * 百分号解码折叠、查询参数排序。同一海报的编码/端口/参数序
+     * 变体此前各占一份缓存、各发一次请求（重复条目放大回源）。
+     * 鉴权头哈希并入键，不同账号不串图；键不含明文凭据。
+     */
+    private fun posterCacheKey(
+        posterUrl: String,
+        effectiveHeaders: Map<String, String>,
+        widthBucket: Int
+    ): String {
+        val canonical = if (
+            posterUrl.startsWith("http://", true) ||
+            posterUrl.startsWith("https://", true)
+        ) {
+            val uri = runCatching { URI(posterUrl) }.getOrNull()
+            if (uri?.host == null) {
+                posterUrl
+            } else {
+                val scheme = uri.scheme.orEmpty().lowercase()
+                val host = uri.host.orEmpty().lowercase()
+                val hostForUrl =
+                    if (host.contains(':') && !host.startsWith("[")) {
+                        "[$host]"
+                    } else {
+                        host
+                    }
+                val isDefaultPort = (scheme == "http" && uri.port == 80) ||
+                    (scheme == "https" && uri.port == 443)
+                val query = uri.rawQuery.orEmpty()
+                    .split('&').filter { it.isNotEmpty() }.sorted()
+                    .joinToString("&")
+                buildString {
+                    append(scheme).append("://").append(hostForUrl)
+                    if (uri.port > 0 && !isDefaultPort) {
+                        append(':').append(uri.port)
+                    }
+                    append(canonicalPath(uri.rawPath.orEmpty()))
+                    if (query.isNotEmpty()) append('?').append(query)
+                }
+            }
+        } else {
+            posterUrl
+        }
+        return canonical + "|" +
+            sha256Short(effectiveHeaders["Authorization"].orEmpty()) +
+            "|w" + widthBucket
+    }
+
+    /**
+     * 海报鉴权头合并：当前挂载配置凭据优先于条目落库时的旧
+     * Authorization（改密码后旧头此前一直毒化海报/播放直到重扫）；
+     * 配置无凭据时保留 caller 头（Emby token 等）。
+     */
+    private fun posterEffectiveHeaders(
+        cfg: TvWebDavConfig,
+        headers: Map<String, String>
+    ): Map<String, String> {
+        val cfgAuth = cfg.authHeaders()
+        if (cfgAuth.isEmpty()) return headers
+        return headers.filterKeys {
+            !it.equals("Authorization", ignoreCase = true)
+        } + cfgAuth
+    }
 
     /** 同步查内存海报缓存（零闪烁首帧）；与 loadPosterBitmap 同键。 */
     fun peekPosterMemoryCache(
@@ -431,10 +520,10 @@ object TvWebDavScanner {
         maxWidth: Int = 420
     ): Bitmap? {
         if (posterUrl.isBlank()) return null
-        val effectiveHeaders = headers.ifEmpty { cfg.authHeaders() }
-        val cacheKey = posterUrl + "|" +
-            sha256Short(effectiveHeaders["Authorization"].orEmpty()) +
-            "|w" + maxWidth.coerceIn(64, 1920)
+        val effectiveHeaders = posterEffectiveHeaders(cfg, headers)
+        val cacheKey = posterCacheKey(
+            posterUrl, effectiveHeaders, maxWidth.coerceIn(64, 1920)
+        )
         return memoryCache.get(cacheKey)
     }
 
@@ -1038,6 +1127,7 @@ object TvWebDavScanner {
 
                     val folderVideos = mutableListOf<RawDavFile>()
                     var folderPoster = ""
+                    var folderPosterScore = -1
                     val sameNamePosters = HashMap<String, String>()
                     var folderNfo = ""
                     val sameNameNfos = HashMap<String, String>()
@@ -1078,9 +1168,30 @@ object TvWebDavScanner {
                                 val lower = entry.name.lowercase()
                                 sameNamePosters[entry.name.substringBeforeLast('.').lowercase()] =
                                     entry.fullUrl
-                                if (folderPoster.isEmpty() || lower.contains("poster") ||
-                                    lower.contains("cover") || lower.contains("folder")
-                                ) {
+                                // 文件夹海报按名优先级选，不再「首图/
+                                // 后到 poster 图」last-wins：fanart/
+                                // backdrop 横图此前可盖掉真海报，
+                                // 整目录共用一张错图/占位感。
+                                val base = lower.substringBeforeLast('.')
+                                val score = when {
+                                    base in setOf(
+                                        "poster", "cover", "folder",
+                                        "movie-poster", "show-poster"
+                                    ) -> 100
+                                    base.endsWith("-poster") ||
+                                        base.endsWith("_poster") -> 90
+                                    lower.contains("poster") -> 80
+                                    lower.contains("cover") ||
+                                        lower.contains("folder") -> 70
+                                    lower.contains("fanart") ||
+                                        lower.contains("backdrop") ||
+                                        lower.contains("thumb") ||
+                                        lower.contains("banner") ||
+                                        lower.contains("logo") -> 10
+                                    else -> 40
+                                }
+                                if (score > folderPosterScore) {
+                                    folderPosterScore = score
                                     folderPoster = entry.fullUrl
                                 }
                             }
@@ -1549,10 +1660,22 @@ object TvWebDavScanner {
         return if (response.code in 200..299) response.bodyText() else null
     }
 
+    /** 取消可中断的退避睡眠（100ms 切片查取消标记）。 */
+    private fun sleepCancellable(session: DavSession, ms: Long) {
+        var remainingMs = ms
+        while (remainingMs > 0) {
+            if (session.cancelled) throw CancellationException("cancelled")
+            val slice = minOf(remainingMs, 100L)
+            Thread.sleep(slice)
+            remainingMs -= slice
+        }
+    }
+
     /**
      * 原始请求：手动重定向（逐跳校验 scheme、跨主机剥离凭据）、401 Digest
      * 挑战应答（MD5/SHA-256、qop=auth）、HTTPS 主机名校验、响应体上限、
-     * 单请求连接/读超时。异常统一转安全诊断（不含地址/账号）。
+     * 单请求连接/读超时、瞬时 IO 错误有限重试。异常统一转安全诊断
+     * （不含地址/账号）。
      */
     private fun rawRequest(
         session: DavSession,
@@ -1567,6 +1690,7 @@ object TvWebDavScanner {
         var digestAttempts = 0
         var rateLimitRetried = false
         var transientRetries = 0
+        var ioRetries = 0
         val visitedUrls = mutableSetOf<String>()
         while (true) {
             if (session.cancelled) throw CancellationException("cancelled")
@@ -1584,7 +1708,23 @@ object TvWebDavScanner {
                 throw e
             } catch (e: Exception) {
                 if (session.cancelled) throw CancellationException("cancelled")
-                throw DavException(diagnosticFor(e))
+                // 瞬时 IO 错误重试（PROPFIND/GET 均幂等）：旧逻辑只
+                // 重试 HTTP 408/5xx/429，SocketTimeout/连接重置一次
+                // 即判目录失败——慢 NAS/云盘整轮扫描超时主因。
+                // 超时重试 1 次（已等满读超时，防慢目录拖死整轮），
+                // 连接类重试 2 次指数退避；证书/地址错误不重试。
+                val diagnostic = diagnosticFor(e)
+                val maxIoRetries = when (diagnostic.kind) {
+                    TvWebDavErrorKind.TIMEOUT -> 1
+                    TvWebDavErrorKind.NETWORK -> 2
+                    else -> 0
+                }
+                if (ioRetries >= maxIoRetries) {
+                    throw DavException(diagnostic)
+                }
+                ioRetries++
+                sleepCancellable(session, 500L shl (ioRetries - 1))
+                continue
             }
             // 301/302/307/308 及 303（DAV 规范化跳转保持原方法）手动跟随，
             // 逐跳在 rawRequestOnce 内复检凭据放行（跨主机/降级剥离）。
@@ -1620,17 +1760,14 @@ object TvWebDavScanner {
                 rateLimitRetried = true
                 val retryAfterSec = response.header("retry-after")
                     ?.trim()?.toLongOrNull()
-                var remainingMs = if (retryAfterSec != null && retryAfterSec > 0) {
-                    minOf(retryAfterSec, 5L) * 1000L
-                } else {
-                    1000L
-                }
-                while (remainingMs > 0) {
-                    if (session.cancelled) throw CancellationException("cancelled")
-                    val slice = minOf(remainingMs, 100L)
-                    Thread.sleep(slice)
-                    remainingMs -= slice
-                }
+                sleepCancellable(
+                    session,
+                    if (retryAfterSec != null && retryAfterSec > 0) {
+                        minOf(retryAfterSec, 5L) * 1000L
+                    } else {
+                        1000L
+                    }
+                )
                 continue
             }
             // 408/5xx 瞬时错误重试最多 2 次指数退避（取消可中断）；
@@ -1639,13 +1776,7 @@ object TvWebDavScanner {
                 transientRetries < 2
             ) {
                 transientRetries++
-                var remainingMs = 500L shl (transientRetries - 1)
-                while (remainingMs > 0) {
-                    if (session.cancelled) throw CancellationException("cancelled")
-                    val slice = minOf(remainingMs, 100L)
-                    Thread.sleep(slice)
-                    remainingMs -= slice
-                }
+                sleepCancellable(session, 500L shl (transientRetries - 1))
                 continue
             }
             if (response.code == 401 && digestAttempts < 2 &&
@@ -1717,7 +1848,11 @@ object TvWebDavScanner {
         session.activeSockets.add(socket)
         try {
             socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            socket.soTimeout = READ_TIMEOUT_MS
+            socket.soTimeout = if (method == "PROPFIND") {
+                PROPFIND_READ_TIMEOUT_MS
+            } else {
+                READ_TIMEOUT_MS
+            }
             if (socket is SSLSocket) {
                 // 主机名校验 + SNI：裸 SSLSocket 默认不校验主机名，必须显式开启；
                 // verifyCert=false 时同时跳过主机名校验（文案已提示中间人风险）。
@@ -2434,7 +2569,10 @@ object TvWebDavScanner {
                     out.append(href.substring(i, i + 3))
                     i += 3
                 }
-                c.code > 0x7F || c == ' ' || c in "<>\"{ }|^`\\" -> {
+                // # 是片段分隔符：文件名含 # 时未编码会把播放/海报
+                // URL 截断在 # 处；[ ] 在路径中非法，OkHttp 解析
+                // 为 null 后鉴权/Digest 客户端被整体跳过。
+                c.code > 0x7F || c == ' ' || c in "<>\"{ }|^`\\#[]" -> {
                     for (b in c.toString().toByteArray(Charsets.UTF_8)) {
                         out.append('%').append("%02X".format(b.toInt() and 0xFF))
                     }
@@ -2491,19 +2629,54 @@ object TvWebDavScanner {
         cfg: TvWebDavConfig,
         headers: Map<String, String> = emptyMap(),
         maxWidth: Int = 420
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        if (posterUrl.isBlank()) return@withContext null
+    ): Bitmap? {
+        if (posterUrl.isBlank()) return null
         val widthBucket = maxWidth.coerceIn(64, 1920)
-        // 缓存键含鉴权头哈希与解码宽度：不同挂载/尺寸不串图，键不含明文凭据。
-        val effectiveHeaders = headers.ifEmpty { cfg.authHeaders() }
-        val cacheKey = posterUrl + "|" +
-            sha256Short(effectiveHeaders["Authorization"].orEmpty()) + "|w" + widthBucket
+        val effectiveHeaders = posterEffectiveHeaders(cfg, headers)
+        val cacheKey = posterCacheKey(posterUrl, effectiveHeaders, widthBucket)
+        memoryCache.get(cacheKey)?.let { return it }
+        // 负缓存未到期不回源（瞬时 60s / 坏图 10 分钟，见内部实现）。
+        val failureUntil = posterFailures[cacheKey]
+        if (failureUntil != null &&
+            System.currentTimeMillis() < failureUntil
+        ) return null
+        // 在途去重：同键只跑一个 leader，其余等同一结果。
+        // leader 在独立作用域执行，单卡取消不拖死共用同一海报的卡；
+        // 调用方取消只放弃等待，leader 受并发门+超时约束且结果入缓存。
+        val deferred = CompletableDeferred<Bitmap?>()
+        val existing = posterInFlight.putIfAbsent(cacheKey, deferred)
+        if (existing != null) return existing.await()
+        posterScope.launch {
+            try {
+                deferred.complete(
+                    loadPosterBitmapInternal(
+                        context.applicationContext, posterUrl, cfg,
+                        effectiveHeaders,
+                        cacheKey, widthBucket
+                    )
+                )
+            } catch (e: CancellationException) {
+                deferred.complete(null)
+            } catch (e: Exception) {
+                posterFailures[cacheKey] =
+                    System.currentTimeMillis() + 60_000L
+                deferred.complete(null)
+            } finally {
+                posterInFlight.remove(cacheKey, deferred)
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun loadPosterBitmapInternal(
+        context: Context,
+        posterUrl: String,
+        cfg: TvWebDavConfig,
+        effectiveHeaders: Map<String, String>,
+        cacheKey: String,
+        widthBucket: Int
+    ): Bitmap? = withContext(Dispatchers.IO) {
         memoryCache.get(cacheKey)?.let { return@withContext it }
-        // 失败负缓存 10 分钟：失败卡不反复回源闪烁。
-        val failedAt = posterFailures[cacheKey]
-        if (failedAt != null &&
-            System.currentTimeMillis() - failedAt < 600_000L
-        ) return@withContext null
 
         val cacheDir = File(context.cacheDir, "bulusky_posters").apply { mkdirs() }
         val file = File(cacheDir, sha256Short(cacheKey.substringBefore("|w")) + ".img")
@@ -2559,10 +2732,17 @@ object TvWebDavScanner {
         ) {
             runCatching { file.readBytes() }.getOrNull()
         } else {
-            fetchPosterBytes()
+            // 全局并发门只约束回源，磁盘命中/解码不占门。
+            posterSemaphore.withPermit { fetchPosterBytes() }
         }
         currentCoroutineContext().ensureActive()
-        if (bytes == null || bytes.isEmpty()) return@withContext null
+        if (bytes == null || bytes.isEmpty()) {
+            // 瞬时失败负缓存 60s：旧逻辑不记失败，超时海报
+            // 每进屏都重试，风暴下整墙占位且越重试越超时。
+            posterFailures[cacheKey] =
+                System.currentTimeMillis() + 60_000L
+            return@withContext null
+        }
 
         fun decode(data: ByteArray): Bitmap? {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -2580,7 +2760,7 @@ object TvWebDavScanner {
         if (bmp == null && !posterUrl.startsWith("content://")) {
             // 坏图缓存失效：删缓存回源重试一次，只缓存能解码的真图片。
             runCatching { file.delete() }
-            val fresh = fetchPosterBytes()
+            val fresh = posterSemaphore.withPermit { fetchPosterBytes() }
             currentCoroutineContext().ensureActive()
             if (fresh != null && fresh.isNotEmpty()) {
                 bmp = decode(fresh)
@@ -2597,7 +2777,9 @@ object TvWebDavScanner {
             memoryCache.put(cacheKey, bmp)
             posterFailures.remove(cacheKey)
         } else {
-            posterFailures[cacheKey] = System.currentTimeMillis()
+            // 有字节但解码失败（坏图/登录页 HTML）：负缓存 10 分钟。
+            posterFailures[cacheKey] =
+                System.currentTimeMillis() + 600_000L
         }
         bmp
     }
@@ -2795,7 +2977,11 @@ object TvWebDavScanner {
                     year = year,
                     rating = nfo.rating,
                     subText = "共 ${videos.size} 集",
-                    posterUrl = folderPoster.ifBlank { resolveThumb(nfo.thumb, dirUrl) },
+                    posterUrl = folderPoster.ifBlank {
+                        sameNamePosters[seriesTitle.lowercase()]
+                            ?: sameNamePosters[folderTitle.lowercase()]
+                            ?: resolveThumb(nfo.thumb, dirUrl)
+                    },
                     playUrl = episodePairs.first().second.first,
                     updatedAt = videos.maxOf { it.updatedAt },
                     headers = episodePairs.first().second.second,

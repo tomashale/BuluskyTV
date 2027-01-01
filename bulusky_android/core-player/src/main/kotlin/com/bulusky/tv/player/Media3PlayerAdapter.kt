@@ -94,6 +94,29 @@ private class InMemoryCookieJar : CookieJar {
 }
 
 /**
+ * 凭据放行口径（与 WebDAV 扫描器一致）：同主机 http->https
+ * 升级保留鉴权（NAS 强制 HTTPS 跳转，旧 scheme+端口全等判定
+ * 在升级跳转时剥掉 Authorization/Digest，整库 401 播不了）；
+ * https->http 降级、跨主机一律不放行。
+ */
+private fun isCredentialOrigin(
+    originScheme: String,
+    originHost: String,
+    originPort: Int,
+    scheme: String,
+    host: String,
+    port: Int
+): Boolean {
+    if (!host.equals(originHost, ignoreCase = true) ||
+        originHost.isBlank()
+    ) return false
+    if (originScheme.equals("http", true) &&
+        scheme.equals("https", true)
+    ) return true
+    return scheme.equals(originScheme, true) && port == originPort
+}
+
+/**
  * Digest 挑战应答（RFC 7616，MD5/SHA-256/SHA-512-256，qop=auth）：
  * 静态 Basic 头过不了 Digest-only 服务器（WebDAV 播放），由 OkHttp
  * Authenticator 在 401 时真应答。凭据只发原始 origin
@@ -111,28 +134,36 @@ private class DigestAuthenticator(
 
     override fun authenticate(route: Route?, response: Response): Request? {
         if (username.isBlank()) return null
-        var priorCount = 0
+        // 只数 401 先行响应：重定向（http->https 升级等）不占
+        // 鉴权重试额度，旧逻辑跳转+挑战叠加即放弃应答。
+        var priorAuthCount = 0
         var prior = response.priorResponse
         while (prior != null) {
-            priorCount++
+            if (prior.code == 401) priorAuthCount++
             prior = prior.priorResponse
         }
-        if (priorCount >= 2) return null
+        if (priorAuthCount >= 2) return null
         val url = response.request.url
-        if (url.scheme != originScheme ||
-            !url.host.equals(originHost, ignoreCase = true) ||
-            url.port != originPort
+        if (!isCredentialOrigin(
+                originScheme, originHost, originPort,
+                url.scheme, url.host, url.port
+            )
         ) {
             return null
         }
         val challenges = response.challenges()
         val digest = challenges.firstOrNull { it.scheme.equals("Digest", true) }
         if (digest == null) {
-            // Basic 挑战且尚未带 Authorization：用凭据应答一次。
+            // Basic 挑战：无头时应答；带的是旧凭据头（条目落库
+            // 时的 Authorization，改密码后过期）时用当前凭据替换
+            // 一次，旧逻辑见头即放弃，整库 401 直到重扫。
             val basic = challenges.any { it.scheme.equals("Basic", true) }
-            if (basic && response.request.header("Authorization") == null) {
+            val freshBasic = Credentials.basic(username, password)
+            if (basic &&
+                response.request.header("Authorization") != freshBasic
+            ) {
                 return response.request.newBuilder()
-                    .header("Authorization", Credentials.basic(username, password))
+                    .header("Authorization", freshBasic)
                     .build()
             }
             return null
@@ -1066,9 +1097,10 @@ class Media3PlayerAdapter(
                     throw java.io.IOException("redirect to non-http scheme blocked")
                 }
                 val requestBuilder = request.newBuilder()
-                val sameOrigin = scheme == origin.scheme &&
-                    request.url.host.equals(origin.host, ignoreCase = true) &&
-                    request.url.port == origin.port
+                val sameOrigin = isCredentialOrigin(
+                    origin.scheme, origin.host, origin.port,
+                    scheme, request.url.host, request.url.port
+                )
                 if (sameOrigin) {
                     for ((k, v) in sensitive) {
                         if (request.header(k) == null &&
@@ -1091,6 +1123,48 @@ class Media3PlayerAdapter(
     /** 解码模式：smart=硬解优先失败自动软解并记忆；hardware=只硬解；software=只软解。设置页写入同一 prefs。 */
     fun decodeMode(): String =
         decodePrefs.getString("pref_decode_mode", "smart") ?: "smart"
+
+    /**
+     * 播放 URL 路径规范化：文件名含空格/中文/[ ]/# 时旧地址
+     * OkHttp toHttpUrlOrNull 解析为 null，鉴权/Digest/证书客户端
+     * 被整体跳过（整库播不了）；此处百分号编码路径段非法字符，
+     * 已有 %XX 与查询串原样保留，authority 段不动。
+     */
+    private fun normalizeStreamUrl(rawUrl: String): String {
+        val schemeIdx = rawUrl.indexOf("://")
+        if (schemeIdx < 0) return rawUrl
+        val pathStart = rawUrl.indexOf('/', schemeIdx + 3)
+        if (pathStart < 0) return rawUrl
+        val queryStart = rawUrl.indexOf('?', pathStart)
+            .takeIf { it >= 0 } ?: rawUrl.length
+        val out = StringBuilder(rawUrl.length)
+        out.append(rawUrl.substring(0, pathStart))
+        var i = pathStart
+        while (i < queryStart) {
+            val c = rawUrl[i]
+            when {
+                c == '%' && i + 2 < queryStart &&
+                    rawUrl.substring(i + 1, i + 3)
+                        .toIntOrNull(16) != null -> {
+                    out.append(rawUrl.substring(i, i + 3))
+                    i += 3
+                }
+                c.code > 0x7F || c == ' ' || c in "<>\"{ }|^`\\#[]" -> {
+                    for (b in c.toString().toByteArray(Charsets.UTF_8)) {
+                        out.append('%')
+                            .append("%02X".format(b.toInt() and 0xFF))
+                    }
+                    i++
+                }
+                else -> {
+                    out.append(c)
+                    i++
+                }
+            }
+        }
+        out.append(rawUrl.substring(queryStart))
+        return out.toString()
+    }
 
     /**
      * 剥离 URL 内嵌 userinfo 凭据并转 Authorization 头：播放 URL 不带明文账号密码。
@@ -1194,7 +1268,10 @@ class Media3PlayerAdapter(
         } else {
             userInfoCreds?.substringAfter(':', "").orEmpty()
         }
-        val channel = stripUserInfo(rawChannel)
+        val stripped = stripUserInfo(rawChannel)
+        val channel = stripped.copy(
+            streamUrl = normalizeStreamUrl(stripped.streamUrl)
+        )
         playGeneration++
         currentChannel = channel
         lastUaOverride = uaOverride

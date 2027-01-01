@@ -982,6 +982,24 @@ internal fun tvParseSmartPaste(raw: String): TvSmartPaste? {
     )
 }
 
+
+/** 智能粘贴本地预览（脱敏）：只显示协议/打码主机/端口/路径与凭据有无。 */
+internal fun tvSmartPastePreview(p: TvSmartPaste): String {
+    val h = p.host
+    val maskedHost = when {
+        h.length <= 2 -> "***"
+        h.contains('.') -> h.take(2) + "***." + h.substringAfterLast('.')
+        else -> h.take(2) + "***"
+    }
+    return buildString {
+        append(p.scheme).append("://").append(maskedHost)
+        if (p.port.isNotBlank()) append(':').append(p.port)
+        append(if (p.path.isBlank()) "（根路径）" else "（含路径）")
+        append(" · 用户名").append(if (p.username.isBlank()) "无" else "已填（打码）")
+        append(" · 密码").append(if (p.password.isBlank()) "无" else "已填（打码）")
+    }
+}
+
 /**
  * SMB 协议探测（半落地，如实标注）：无新依赖前提下只做 TCP 445 连通 +
  * SMB2 NEGOTIATE 协商报文并解析方言，证明对端真是 SMB 服务；
@@ -1776,7 +1794,8 @@ object TvMediaServerClient {
         notFoundText: String = "路径不存在，请确认已开启媒体库服务"
     ): String = when {
         code == 400 -> "$action 被服务器拒绝（HTTP 400），请检查地址路径与填写内容"
-        code == 401 || code == 403 -> "$authText（HTTP $code）"
+        code == 401 -> "$authText（HTTP 401）"
+        code == 403 -> "$action 被拒绝（HTTP 403）：可能是协议/端口错配、反向代理或权限限制，不等同登录失效"
         code == 404 -> "$notFoundText（HTTP 404）"
         code == 429 -> "$action 请求过于频繁（HTTP 429），请稍后重试"
         code in 500..599 -> "服务器内部错误（HTTP $code），请稍后重试"
@@ -1958,7 +1977,48 @@ object TvMediaServerClient {
             return@withContext null to
                 "飞牛 Emby 兼容接口：${compat.second}；原生接口（未验证）：${native.second}"
         }
-        loginEmbyCompat(mount)
+        val first = loginEmbyCompat(mount)
+        if (first.first != null) return@withContext first
+        // 协议/端口自检：保存配置为准（https 已确认时不擅改），失败先用
+        // 公开信息接口探测常见组合，识别为媒体服务才用凭据登录；
+        // 403 不再直接误报登录失效。成功则回写纠正后的地址。
+        probeAlternateEndpoints(mount)?.let { return@withContext it }
+        first
+    }
+
+    private fun probeAlternateEndpoints(mount: TvMount): Pair<TvMount?, String>? {
+        if (mount.type !in setOf(TvMountType.EMBY, TvMountType.JELLYFIN)) return null
+        val uri = runCatching { URI(base(mount)) }.getOrNull() ?: return null
+        val host = uri.host ?: return null
+        val path = uri.path.orEmpty().trimEnd('/')
+        val combos = listOf(
+            "https" to 8920, "https" to -1, "http" to 8096, "https" to 8096
+        )
+        for ((scheme, port) in combos) {
+            val hostPart = if (host.contains(':')) "[$host]" else host
+            val candidateUrl = buildString {
+                append(scheme).append("://").append(hostPart)
+                if (port > 0) append(':').append(port)
+                append(path)
+            }
+            if (candidateUrl == base(mount)) continue
+            val cand = mount.copy(serverUrl = candidateUrl, token = "", userId = "")
+            val root = apiRoot(cand)
+            val identified = runCatching {
+                val (code, body) = request(cand, "$root/System/Info/Public")
+                code in 200..299 && JSONObject(body).let {
+                    it.has("ServerName") || it.has("Version") || it.has("ProductName")
+                }
+            }.getOrDefault(false)
+            if (!identified) continue
+            val logged = loginEmbyCompat(cand)
+            if (logged.first != null) {
+                return logged.first to
+                    "登录成功（已自动纠正协议/端口组合，请保存后确认）"
+            }
+            return null to "已识别媒体服务但认证失败，请检查账号密码（认证失败）"
+        }
+        return null
     }
 
     private fun loginEmbyCompat(mount: TvMount): Pair<TvMount?, String> {

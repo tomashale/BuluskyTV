@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -1997,32 +1998,24 @@ private fun SplashOverlay(onFinished: () -> Unit) {
             .clickable { finishOnce() },
         contentAlignment = Alignment.Center
     ) {
-        Box(modifier = Modifier.width(300.dp)) {
+        // 离散时隙：图标→B→u→l→u→s→k→y，每时隙只淡入一个完整字母，
+        // 无位移/缩放/连续裁切，无底衬无接缝，宽度随屏不裁右侧 y。
+        Box(modifier = Modifier.fillMaxWidth(0.84f).widthIn(max = 360.dp)) {
             slices.forEachIndexed { index, (startFrac, endFrac) ->
-                val localStart = if (index == 0) 0f else 0.26f + (index - 1) * 0.075f
-                val local = ((progress.value - localStart) / 0.24f).coerceIn(0f, 1f)
+                val slotStart = index / slices.size.toFloat()
+                val slotFade = 0.6f / slices.size
+                val alpha = ((progress.value - slotStart) / slotFade).coerceIn(0f, 1f)
                 Image(
                     painter = painterResource(id = R.drawable.bulusky_logo_3d),
                     contentDescription = if (index == 0) "Bulusky" else null,
                     contentScale = ContentScale.FillWidth,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .graphicsLayer {
-                            alpha = local
-                            translationY = (1f - local) * 26f
-                            val sc = 0.94f + 0.06f * local
-                            scaleX = sc
-                            scaleY = sc
-                        }
+                    modifier = Modifier.fillMaxWidth()
+                        .graphicsLayer { this.alpha = alpha }
                         .drawWithContent {
                             clipRect(
-                                left = size.width * (startFrac - 0.004f).coerceAtLeast(0f),
-                                top = 0f,
-                                right = size.width * (endFrac + 0.004f).coerceAtMost(1f),
-                                bottom = size.height
-                            ) {
-                                this@drawWithContent.drawContent()
-                            }
+                                left = size.width * startFrac, top = 0f,
+                                right = size.width * endFrac, bottom = size.height
+                            ) { this@drawWithContent.drawContent() }
                         }
                 )
             }

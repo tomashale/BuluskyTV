@@ -2117,12 +2117,12 @@ class QrSubscriptionServer private constructor(
                 :root{--bg:#eef2f7;--card:#ffffff;--text:#0f172a;--muted:#64748b;
                   --line:rgba(15,23,42,.08);--field:#f1f5f9;--accent:#0891b2;
                   --accent2:#06b6d4;--ok:#047857;--err:#b91c1c;
-                  --shadow:0 10px 30px rgba(15,23,42,.08)}
+                  --shadow:none}
                 @media (prefers-color-scheme:dark){
                   :root{--bg:#070b14;--card:#101827;--text:#f1f5f9;--muted:#94a3b8;
                     --line:rgba(255,255,255,.09);--field:#0b1220;--accent:#22d3ee;
                     --accent2:#38bdf8;--ok:#34d399;--err:#f87171;
-                    --shadow:0 12px 34px rgba(0,0,0,.45)}}
+                    --shadow:none}}
                 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
                 body{margin:0;background:
                   radial-gradient(120% 60% at 50% -10%,rgba(34,211,238,.22),transparent 60%),
@@ -2186,7 +2186,7 @@ class QrSubscriptionServer private constructor(
                   transition:background .2s}
                 .track:after{content:"";position:absolute;top:3px;left:3px;
                   width:24px;height:24px;border-radius:50%;background:#fff;
-                  box-shadow:0 2px 6px rgba(0,0,0,.25);transition:left .2s}
+                  box-shadow:none;transition:left .2s}
                 .switch input:checked+.track{background:var(--accent)}
                 .switch input:checked+.track:after{left:23px}
                 footer{text-align:center;color:var(--muted);font-size:12px;margin-top:22px}

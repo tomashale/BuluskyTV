@@ -43,7 +43,9 @@ object TvScanTrace {
 
 object TvSubscriptionCacheMeta {
     /** 解析规则版本：分类/字段映射变更时递增，旧缓存触发重解析。 */
-    const val PARSER_VERSION = 2
+    // v3：修复 M3U 被 CSV 嗅探劫持（台名/分组全丢）；旧版毒快照
+    // 靠版本号失效在启动时静默重拉重解析，不等订阅间隔到期。
+    const val PARSER_VERSION = 3
     const val CACHE_VERSION = 1
     private const val PREF = "bulusky_sub_cache_meta"
     private const val KEY = "meta_json"
