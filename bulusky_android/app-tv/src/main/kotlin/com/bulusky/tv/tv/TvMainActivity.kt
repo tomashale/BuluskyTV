@@ -231,7 +231,12 @@ private data class TvChannelItem(
     // （合并指向目标行 / 拆分每行独立；空则按 tvg-id/台名分组）。
     val sourceId: String = "",
     val stableKey: String = "",
-    val routeKeyOverride: String = ""
+    val routeKeyOverride: String = "",
+    // 分类诊断：groupTitle 保留源真实分组（无分组为 null，不提前
+    // 写死「未分类」）；group 仍为显示回退。状态区分源无分类/
+    // 解析失败/旧快照关联缺失，只作内部诊断不上 UI。
+    val groupTitle: String? = null,
+    val categoryStatus: TvCategoryStatus = TvCategoryStatus.MISSING_IN_SOURCE
 )
 
 /**
@@ -755,6 +760,8 @@ class TvMainActivity : ComponentActivity() {
     var imeVisible: () -> Boolean = { false }
     // v17 主屏唤出/搜索键/数字确认回调（沉浸任意键唤出、搜索键直达输入框）。
     var onWakeChrome: (() -> Unit)? = null
+    // 播放菜单定版：沉浸态按键分工（确认=菜单/下=选集或频道条/上=信息/左右=快进退），参数为 keyCode 与 repeatCount。
+    var onPlaybackKey: ((Int, Int) -> Unit)? = null
     var onSearchKey: (() -> Unit)? = null
     var onConfirmDigit: (() -> Boolean)? = null
 
@@ -864,7 +871,7 @@ class TvMainActivity : ComponentActivity() {
                 // 沉浸隐藏态任意方向键只唤出控制层，不切台/不乱跳；
                 // 无焦点非沉浸时左右键切台保留。
                 if (isFullscreenLiveMode?.invoke() == true) {
-                    if (repeat == 0) onWakeChrome?.invoke()
+                    onPlaybackKey?.invoke(keyCode, repeat)
                     return true
                 }
                 if (currentFocus == null &&
@@ -901,7 +908,7 @@ class TvMainActivity : ComponentActivity() {
             mainHandler.removeCallbacks(centerLongRunnable)
             val wasFullscreen = isFullscreenLiveMode?.invoke() == true
             if (!centerLongFired && (wasFullscreen || currentFocus == null)) {
-                if (wasFullscreen) onWakeChrome?.invoke()
+                if (wasFullscreen) onPlaybackKey?.invoke(KeyEvent.KEYCODE_DPAD_CENTER, 0)
                 else onToggleChannelBar?.invoke()
                 return true
             }
@@ -1320,6 +1327,8 @@ private fun TvLiveExperienceScreen(
     var vodEpisodeTitle by remember { mutableStateOf<String?>(null) }
     var vodControlsVisible by remember { mutableStateOf(true) }
     var vodMenu by remember { mutableStateOf<String?>(null) }
+    var vodEpisodeStripVisible by remember { mutableStateOf(false) }
+    var vodSeekOverlayText by remember { mutableStateOf<String?>(null) }
     var vodLoopEnabled by remember { mutableStateOf(false) }
     var vodSleepMinutes by remember { mutableIntStateOf(0) }
     var vodShowStats by remember { mutableStateOf(false) }
@@ -1606,6 +1615,7 @@ private fun TvLiveExperienceScreen(
     val latestVodItem by rememberUpdatedState(vodItem)
     val latestVodMenu by rememberUpdatedState(vodMenu)
     val latestVodControlsVisible by rememberUpdatedState(vodControlsVisible)
+    val latestVodEpisodeStripVisible by rememberUpdatedState(vodEpisodeStripVisible)
     val latestLiveMenu by rememberUpdatedState(liveMenu)
     val latestLiveControlsVisible by rememberUpdatedState(liveControlsVisible)
     val latestSearchKeyboardOpen by rememberUpdatedState(searchKeyboardOpen)
@@ -2780,6 +2790,12 @@ private fun TvLiveExperienceScreen(
             val priorComplete = TvLibraryCache.meta(
                 context, TvMountStore.load(context)
             ).first
+            // 同影视库：扫描开始先落盘标未完成，进程被杀不误判完整。
+            runCatching {
+                TvLibraryCache.markPartial(
+                    context, TvMountStore.load(context)
+                )
+            }
             // 增量合并：partial/批次与旧墙按 id 合并，数量不回退；
             // 删除条目只在完整 SUCCESS 整表替换时移除。
             fun mergeCollected(
@@ -2943,13 +2959,13 @@ private fun TvLiveExperienceScreen(
                                     }
                                 ) { batch ->
                                     if (TvMountScanGate.isCurrent(gateToken)) {
-                                        runCatching {
-                                            TvLibraryCache
-                                                .upsertStreamingBatchSync(
-                                                    context, mounts, batch, 0,
-                                                    seenMountId = mount.id
-                                                )
-                                        }
+                                        // 落库异常上抛走失败收尾，
+                                        // 不吞后按 SUCCESS 删未见行。
+                                        TvLibraryCache
+                                            .upsertStreamingBatchSync(
+                                                context, mounts, batch, 0,
+                                                seenMountId = mount.id
+                                            )
                                     }
                                 }
                             result.updatedMount?.let { updated ->
@@ -3008,13 +3024,11 @@ private fun TvLiveExperienceScreen(
                                 onTruncated = { localTruncated = true }
                             ) { batch ->
                                 if (TvMountScanGate.isCurrent(gateToken)) {
-                                    runCatching {
-                                        TvLibraryCache
-                                            .upsertStreamingBatchSync(
-                                                context, mounts, batch, 0,
-                                                seenMountId = mount.id
-                                            )
-                                    }
+                                    TvLibraryCache
+                                        .upsertStreamingBatchSync(
+                                            context, mounts, batch, 0,
+                                            seenMountId = mount.id
+                                        )
                                 }
                             }
                             if (localTruncated) anyFailedOrPartial = true
@@ -3114,9 +3128,22 @@ private fun TvLiveExperienceScreen(
                 }
             }
             val staleMs = 12L * 60 * 60 * 1000
-            val needScan = dbTotal == 0 ||
-                !metaComplete ||
-                System.currentTimeMillis() - metaLastComplete > staleMs
+            // 与影视库同口径自动冷却：未完成且 10 分钟内刚收尾、
+            // 已有缓存时不因切页/ensure 重复触发整轮扫描。
+            val lastSaved = TvLibraryCache.lastSavedAtMs(context, mounts)
+            val autoCooldown = dbTotal > 0 && !metaComplete &&
+                lastSaved > 0 &&
+                System.currentTimeMillis() - lastSaved < 10L * 60 * 1000
+            val needScan = !autoCooldown && (
+                dbTotal == 0 ||
+                    !metaComplete ||
+                    System.currentTimeMillis() - metaLastComplete > staleMs
+                )
+            android.util.Log.i(
+                "BuluskyScan",
+                "auto-main total=$dbTotal complete=$metaComplete " +
+                    "cooldown=$autoCooldown need=$needScan"
+            )
             if (needScan && !libraryScanning) scanMountsMain()
         }
     }
@@ -3138,8 +3165,10 @@ private fun TvLiveExperienceScreen(
                 !it.id.startsWith("mount:$mountId:")
             }
             mainScope.launch {
-                TvLibraryCache.save(
-                    context, next, libraryItemsCache,
+                // 只删该挂载 DB 行：大库时 libraryItemsCache 未全量
+                // 预载，整表 save 会把未加载行当已删清掉。
+                TvLibraryCache.removeMount(
+                    context, mounts, next, mountId,
                     complete = TvLibraryCache.meta(context, mounts).first
                 )
             }
@@ -3176,8 +3205,8 @@ private fun TvLiveExperienceScreen(
             }
         }
         mainScope.launch {
-            TvLibraryCache.save(
-                context, next, libraryItemsCache,
+            TvLibraryCache.removeMount(
+                context, mounts, next, mountId,
                 complete = TvLibraryCache.meta(context, mounts).first
             )
         }
@@ -3515,10 +3544,19 @@ private fun TvLiveExperienceScreen(
             tvgId: String, logo: String, headers: Map<String, String>
         ): TvChannelItem {
             val cleanName = name.trim().ifEmpty { "频道 ${index + 1}" }
+            val realGroup = group.trim().takeIf {
+                it.isNotEmpty() && it != "默认分组" && it != "全部频道"
+            }
             return TvChannelItem(
                 id = "${sourceLabel}_${index}_${(cleanName + url).hashCode()}",
                 name = cleanName,
-                group = group.trim().ifEmpty { "默认分组" },
+                group = realGroup ?: "默认分组",
+                groupTitle = realGroup,
+                categoryStatus = if (realGroup != null) {
+                    TvCategoryStatus.PARSED
+                } else {
+                    TvCategoryStatus.MISSING_IN_SOURCE
+                },
                 url = url.trim(),
                 tvgId = tvgId.trim(),
                 logoUrl = logo.trim(),
@@ -3675,8 +3713,12 @@ private fun TvLiveExperienceScreen(
     fun saveChannelsSnapshot(list: List<TvChannelItem>) {
         // 大表序列化+落盘走后台线程，绝不阻塞主页首帧/遥控响应。
         val copy = list.toList()
+        val subUrls = subscriptions.associate { it.id to it.url }
+        val runId = TvScanTrace.newRunId()
         Thread({
           runCatching {
+            TvScanTrace.log(runId, "", "snapshot",
+                TvScanStage.DB_TRANSACTION_STARTED, copy.size)
             val arr = JSONArray()
             copy.filter { !TvPinLockManager.isChannelProtected(context, it.name, it.group) }.forEach { ch ->
                 arr.put(
@@ -3690,9 +3732,39 @@ private fun TvLiveExperienceScreen(
                         .put("headers", JSONObject(ch.headers))
                         .put("sourceId", ch.sourceId)
                         .put("stableKey", stableKeyOf(ch))
+                        .put("groupTitle", ch.groupTitle ?: JSONObject.NULL)
+                        .put("categoryStatus", ch.categoryStatus.name)
                 )
             }
             homeCache.saveHomeMenuSnapshot(arr.toString())
+            // 元数据与快照同批提交：频道/分类计数、指纹、解析版本、
+            // 完整性一次 commit；失败则下次判读不完整重拉，不假命中。
+            val nowMs = System.currentTimeMillis()
+            val metas = copy.groupBy { it.sourceId }
+                .filterKeys { it.isNotBlank() && subUrls.containsKey(it) }
+                .map { (id, items) ->
+                    TvSubscriptionCacheMeta.Meta(
+                        subscriptionId = id,
+                        sourceFingerprint =
+                            TvSubscriptionCacheMeta.fingerprint(subUrls[id]!!),
+                        parserVersion = TvSubscriptionCacheMeta.PARSER_VERSION,
+                        channelCount = items.size,
+                        categoryCount = items.mapNotNull { it.groupTitle }
+                            .distinct().size,
+                        etag = null, lastModifiedMs = 0L,
+                        lastSuccessfulSyncMs = nowMs,
+                        cacheVersion = TvSubscriptionCacheMeta.CACHE_VERSION,
+                        isComplete = true
+                    )
+                }
+            val committed = TvSubscriptionCacheMeta.commit(
+                context, metas, subUrls.keys)
+            TvScanTrace.log(runId, "", "snapshot",
+                if (committed) TvScanStage.DB_TRANSACTION_COMMITTED
+                else TvScanStage.SCAN_FAILED, copy.size)
+          }.onFailure {
+            TvScanTrace.log(runId, "", "snapshot",
+                TvScanStage.SCAN_FAILED, copy.size)
           }
         }, "BuluskyTvSnapshotSave").start()
     }
@@ -3708,7 +3780,10 @@ private fun TvLiveExperienceScreen(
                 if (url.isNotBlank()) {
                     restored.add(
                         TvChannelItem(
-                            id = obj.optString("id", UUID.randomUUID().toString().take(8)),
+                            id = obj.optString("id", "").ifBlank {
+                                "ch-" + (obj.optString("name", "") + url)
+                                    .hashCode().toString()
+                            },
                             name = obj.optString("name", "未命名频道"),
                             group = obj.optString("group", "全部频道"),
                             url = url,
@@ -3721,7 +3796,19 @@ private fun TvLiveExperienceScreen(
                                 .ifBlank {
                                     obj.optString("id", "").substringBefore("_")
                                 },
-                            stableKey = obj.optString("stableKey", "")
+                            stableKey = obj.optString("stableKey", ""),
+                            groupTitle = if (obj.has("groupTitle") &&
+                                !obj.isNull("groupTitle")
+                            ) obj.optString("groupTitle").ifBlank { null }
+                            else null,
+                            categoryStatus = runCatching {
+                                TvCategoryStatus.valueOf(
+                                    obj.optString("categoryStatus", "")
+                                )
+                            }.getOrDefault(
+                                // 旧快照无分类字段：关联缺失，与源无分类区分。
+                                TvCategoryStatus.RELATION_MISSING
+                            )
                         )
                     )
                 }
@@ -3735,8 +3822,23 @@ private fun TvLiveExperienceScreen(
      * null + 中文原因（不含地址），调用方保留该源旧频道与用户覆盖。
      */
     fun fetchSourceChannels(
-        sub: TvSubscriptionItem
+        sub: TvSubscriptionItem,
+        trigger: String = "fetch"
+    ): Triple<List<TvChannelItem>?, String?, String> =
+        // 同源互斥：全量/单源/管理拉取并发时串行，防覆盖竞态。
+        TvSubscriptionLocks.withLock(sub.id) {
+            fetchSourceChannelsLocked(sub, trigger)
+        }
+
+    private fun fetchSourceChannelsLocked(
+        sub: TvSubscriptionItem,
+        trigger: String
     ): Triple<List<TvChannelItem>?, String?, String> {
+        val runId = TvScanTrace.newRunId()
+        TvScanTrace.log(runId, sub.id, trigger,
+            TvScanStage.SUBSCRIPTION_REQUESTED)
+        TvScanTrace.log(runId, sub.id, trigger,
+            TvScanStage.DOWNLOAD_STARTED)
         var normalized = normalizeXtreamUrl(sub.url.trim())
         // scheme 大小写不敏感（旧逻辑只认小写 http://，HTTP:// 开头会被
         // 当成订阅正文解析，整表 0 频道）；无 scheme 的主机/路径写法补 http。
@@ -3786,8 +3888,17 @@ private fun TvLiveExperienceScreen(
                     sanitizeNotice(err.message ?: "订阅拉取失败，已保留原频道列表")
                 )
             }
+            TvScanTrace.log(runId, sub.id, trigger,
+                TvScanStage.DOWNLOAD_COMPLETED)
+            TvScanTrace.log(runId, sub.id, trigger,
+                TvScanStage.PARSE_STARTED)
             // 相对播放地址按重定向后的最终地址解析。
-            return parsePlaylistContent(fetched.body, sub.id, baseUrl = fetched.finalUrl)
+            val parsed = parsePlaylistContent(
+                fetched.body, sub.id, baseUrl = fetched.finalUrl)
+            TvScanTrace.log(runId, sub.id, trigger,
+                if (parsed.first != null) TvScanStage.PARSE_COMPLETED
+                else TvScanStage.SCAN_FAILED, parsed.first?.size ?: -1)
+            return parsed
         }
         // 直播流直链订阅（rtsp/rtmp 等单频道）：整链即一个频道。
         if (TvPlaylistFormats.isAllowedStreamUrl(normalized) &&
@@ -3844,6 +3955,14 @@ private fun TvLiveExperienceScreen(
     fun reloadAllSubscriptions(silent: Boolean = false) {
         val generation = ++reloadGeneration
         val activeSubs = subscriptions.filter { it.enabled }
+        // 全量重拉也记尝试时刻：失败源不被自动循环每分钟重试。
+        val attemptNow = System.currentTimeMillis()
+        activeSubs.forEach { sourceAutoAttemptMs[it.id] = attemptNow }
+        android.util.Log.i(
+            "BuluskyScan",
+            "sub-reload gen=$generation silent=$silent " +
+                "sources=${activeSubs.size}"
+        )
         if (activeSubs.isEmpty()) {
             // 无启用源：频道表清空，收藏/历史/用户覆盖保留不清除。
             publishChannels(emptyList())
@@ -3863,7 +3982,7 @@ private fun TvLiveExperienceScreen(
             // 原子刷新：单源失败保留该源旧频道，残缺结果不整表替换。
             val oldBySource = oldRaw.groupBy { it.sourceId }
             for (sub in activeSubs) {
-                val (items, parsedEpg, error) = fetchSourceChannels(sub)
+                val (items, parsedEpg, error) = fetchSourceChannels(sub, "reload-all")
                 if (items != null) {
                     collected.addAll(items)
                     successIds.add(sub.id)
@@ -3978,7 +4097,7 @@ private fun TvLiveExperienceScreen(
         val reqUrl = sub.url
         if (notify) statusNotice = "正在更新订阅「${sub.name}」…"
         Thread({
-            val (items, parsedEpg, error) = fetchSourceChannels(sub)
+            val (items, parsedEpg, error) = fetchSourceChannels(sub, "refresh-single")
             uiHandler.post {
                 // 旧结果不得覆盖：已被同源更新的刷新取代，或源已删/改址。
                 // 不再因全量重载代次变化整结果静默丢弃（添加新源后其它操作
@@ -4048,7 +4167,7 @@ private fun TvLiveExperienceScreen(
         val reqUrl = sub.url
         statusNotice = "正在加载「${sub.name}」频道数据…"
         Thread({
-            val (items, _, error) = fetchSourceChannels(sub)
+            val (items, _, error) = fetchSourceChannels(sub, "manager")
             uiHandler.post {
                 if (managerSourceId != sourceId) return@post
                 if (subscriptions.firstOrNull { it.id == sourceId }?.url !=
@@ -4086,7 +4205,7 @@ private fun TvLiveExperienceScreen(
         }
         // 重复地址已在设置页弹窗确认（更新已有/仍然添加），此处尊重用户选择。
         val item = TvSubscriptionItem(
-            id = UUID.randomUUID().toString().take(8),
+            id = UUID.randomUUID().toString(),
             name = name.trim().ifEmpty { "直播源 ${subscriptions.size + 1}" },
             url = cleanUrl,
             enabled = true,
@@ -4304,6 +4423,11 @@ private fun TvLiveExperienceScreen(
         if (cleanUrl.isEmpty()) return
         val cleanName = name.trim().ifEmpty { "直播源 ${subscriptions.size + 1}" }
         val isVodGuess = cleanName.contains("点播") || cleanUrl.contains("vod", ignoreCase = true)
+        // 同址重推复用原 id 与单源设置：换 id 会让频道 id/EPG
+        // 隔离区/收藏覆盖全部对不上，表现为分类与收藏丢失。
+        val existingSameUrl = subscriptions.firstOrNull {
+            it.url.equals(cleanUrl, ignoreCase = true)
+        }
         if (replaceAll) {
             subscriptions.clear()
         } else {
@@ -4312,11 +4436,15 @@ private fun TvLiveExperienceScreen(
         subscriptions.add(
             0,
             TvSubscriptionItem(
-                id = UUID.randomUUID().toString().take(8),
+                id = existingSameUrl?.id ?: UUID.randomUUID().toString(),
                 name = cleanName,
                 url = cleanUrl,
                 enabled = true,
-                isVod = isVodGuess
+                isVod = isVodGuess,
+                epgUrl = existingSameUrl?.epgUrl.orEmpty(),
+                autoUpdate = existingSameUrl?.autoUpdate ?: true,
+                intervalHours = existingSameUrl?.intervalHours ?: 6,
+                lastUpdateTs = existingSameUrl?.lastUpdateTs ?: 0L
             )
         )
         persistSubscriptions()
@@ -4455,7 +4583,7 @@ private fun TvLiveExperienceScreen(
                 if (subscriptions.any { it.url.equals(url, ignoreCase = true) }) continue
                 subscriptions.add(
                     TvSubscriptionItem(
-                        id = UUID.randomUUID().toString().take(8),
+                        id = UUID.randomUUID().toString(),
                         name = o.optString("name", "同步订阅").ifBlank { "同步订阅" },
                         url = url,
                         enabled = o.optBoolean("enabled", true),
@@ -5067,11 +5195,21 @@ private fun TvLiveExperienceScreen(
         // 快照秒开优先：先在 IO 解析缓存频道并上墙，再解密订阅/历史，
         // 不让订阅加载排在频道显示前面（每次打开等 2-3 秒的主因之一）。
         var startupCachedCount = 0
+        val startupRunId = TvScanTrace.newRunId()
+        TvScanTrace.log(startupRunId, "", "startup",
+            TvScanStage.CACHE_LOOKUP_STARTED)
         val startupCached = withContext(Dispatchers.IO) {
             restoreChannelsSnapshot()
         }
+        TvScanTrace.log(startupRunId, "", "startup",
+            TvScanStage.CACHE_LOOKUP_COMPLETED, startupCached.size)
+        TvScanTrace.log(startupRunId, "", "startup",
+            if (startupCached.isNotEmpty()) TvScanStage.CACHE_HIT
+            else TvScanStage.CACHE_MISS, startupCached.size)
         if (startupCached.isNotEmpty() && allChannels.isEmpty()) {
             publishChannels(startupCached)
+            TvScanTrace.log(startupRunId, "", "startup",
+                TvScanStage.PAGE_DATA_OBSERVED, startupCached.size)
             startupCachedCount = startupCached.size
             val lastUrl = homeCache.getLastChannel()?.third
             val lastIdx = if (!lastUrl.isNullOrBlank()) {
@@ -5126,8 +5264,15 @@ private fun TvLiveExperienceScreen(
                     if (url.isBlank()) continue
                     parsed.add(
                         TvSubscriptionItem(
-                            id = obj.optString("id", "")
-                                .ifBlank { UUID.randomUUID().toString().take(8) },
+                            // 缺 id 时按地址确定性派生，跨加载稳定，
+                            // 不再每次随机生成导致频道/EPG/收藏对不上。
+                            id = obj.optString("id", "").ifBlank {
+                                "sub-" + java.security.MessageDigest
+                                    .getInstance("SHA-256")
+                                    .digest(url.toByteArray(Charsets.UTF_8))
+                                    .joinToString("") { "%02x".format(it) }
+                                    .take(16)
+                            },
                             name = obj.optString("name", "直播源"),
                             url = url,
                             enabled = obj.optBoolean("enabled", true),
@@ -5141,7 +5286,29 @@ private fun TvLiveExperienceScreen(
                     )
                 }
                 // 原文有条目但全被跳过属损坏，不当有效空表。
-                if (arr.length() > 0 && parsed.isEmpty()) null else parsed
+                if (arr.length() > 0 && parsed.isEmpty()) {
+                    null
+                } else {
+                    // 历史短 id 可能撞车：重复 id 后到者按地址派生
+                    // 新 id，避免两源共用 id 互相覆盖频道/错误状态。
+                    val seen = mutableSetOf<String>()
+                    parsed.map { item ->
+                        if (seen.add(item.id)) {
+                            item
+                        } else {
+                            val derived = "sub-" +
+                                java.security.MessageDigest
+                                    .getInstance("SHA-256")
+                                    .digest(
+                                        item.url.toByteArray(Charsets.UTF_8)
+                                    )
+                                    .joinToString("") { "%02x".format(it) }
+                                    .take(16)
+                            seen.add(derived)
+                            item.copy(id = derived)
+                        }
+                    }
+                }
             }.getOrNull()
         val mainEncPresent =
             !prefs.getString("subscriptions_json_enc", null).isNullOrBlank()
@@ -5212,7 +5379,30 @@ private fun TvLiveExperienceScreen(
                     .remove("latest_time").apply()
             }
             if (subscriptions.isNotEmpty()) {
-                if (startupCachedCount > 0) {
+                // 过期条件在冷启动同样生效：有缓存墙且无源到期时
+                // 不整表重拉（旧逻辑每次冷启动无视间隔全量更新，
+                // 是反复扫描主因之一）；无缓存或有源到期才拉。
+                val nowMs = System.currentTimeMillis()
+                val cacheMetas = TvSubscriptionCacheMeta.load(context)
+                val anyDue = subscriptions.any { sub ->
+                    sub.enabled && (
+                        // 缓存不完整/指纹变/解析版本旧：到期重拉。
+                        !TvSubscriptionCacheMeta.isUsable(
+                            cacheMetas[sub.id], sub.url) ||
+                        sub.lastUpdateTs <= 0L ||
+                            nowMs - sub.lastUpdateTs >=
+                            sub.intervalHours.coerceIn(1, 720) *
+                            60L * 60L * 1000L
+                        )
+                }
+                android.util.Log.i(
+                    "BuluskyScan",
+                    "sub-startup cached=$startupCachedCount due=$anyDue"
+                )
+                if (startupCachedCount > 0 && !anyDue) {
+                    statusNotice =
+                        "已秒开本地缓存（${startupCachedCount} 个频道）"
+                } else if (startupCachedCount > 0) {
                     // 缓存已秒开：静默更新延后，先让首帧与起播稳定，
                     // 避免大表二次发布与预览抢主线程/内存。
                     mainScope.launch {
@@ -5250,13 +5440,15 @@ private fun TvLiveExperienceScreen(
                 if (!sub.enabled || !sub.autoUpdate) return@filter false
                 val intervalMs =
                     sub.intervalHours.coerceIn(1, 720) * 60L * 60L * 1000L
-                if (sub.lastUpdateTs > 0L) {
+                val dueBySuccess = sub.lastUpdateTs <= 0L ||
                     now - sub.lastUpdateTs >= intervalMs
-                } else {
-                    // 从未成功：立即到期一次，失败后按间隔再试（内存尝试时间防狂刷）。
-                    val attempt = sourceAutoAttemptMs[sub.id]
-                    attempt == null || now - attempt >= intervalMs
-                }
+                // 失败退避：上次尝试 30 分钟内不自动重试。旧逻辑
+                // lastUpdateTs>0 时不看尝试时刻，过期源拉取失败后
+                // 每分钟被自动循环重试一轮（反复扫描实锤）。
+                val attempt = sourceAutoAttemptMs[sub.id]
+                val backoffOk = attempt == null ||
+                    now - attempt >= 30L * 60L * 1000L
+                dueBySuccess && backoffOk
             }.forEach { sub -> refreshSingleSource(sub.id, notify = false) }
         }
     }
@@ -5469,6 +5661,24 @@ private fun TvLiveExperienceScreen(
         if (vodItem != null && vodControlsVisible && vodMenu == null && vodPlaying) {
             delay(4000L)
             vodControlsVisible = false
+        }
+    }
+    LaunchedEffect(vodEpisodeStripVisible, lastInteractionAt) {
+        if (vodEpisodeStripVisible) {
+            delay(8000L)
+            vodEpisodeStripVisible = false
+        }
+    }
+    LaunchedEffect(vodSeekOverlayText) {
+        if (vodSeekOverlayText != null) {
+            delay(1200L)
+            vodSeekOverlayText = null
+        }
+    }
+    LaunchedEffect(vodMenu, lastInteractionAt, vodPlaying) {
+        if (vodMenu != null && vodPlaying) {
+            delay(10000L)
+            vodMenu = null
         }
     }
     // 状态提示自动消失，不常驻压画面。
@@ -6033,6 +6243,92 @@ private fun TvLiveExperienceScreen(
                     chromeVisible = true
                 }
             }
+            act.onPlaybackKey = { keyCode, repeat ->
+                touchChrome()
+                val item = latestVodItem
+                if (item != null) {
+                    when (keyCode) {
+                        android.view.KeyEvent.KEYCODE_DPAD_CENTER -> {
+                            vodEpisodeStripVisible = false
+                            vodControlsVisible = true
+                            vodMenu = "settings"
+                        }
+                        android.view.KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (item.episodes.size > 1) {
+                                vodMenu = null
+                                vodControlsVisible = false
+                                vodEpisodeStripVisible = true
+                            } else {
+                                vodControlsVisible = true
+                            }
+                        }
+                        android.view.KeyEvent.KEYCODE_DPAD_UP -> {
+                            vodEpisodeStripVisible = false
+                            vodMenu = null
+                            vodControlsVisible = true
+                        }
+                        android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+                        android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            val stepSec = when {
+                                repeat >= 12 -> 60L
+                                repeat >= 6 -> 30L
+                                repeat >= 2 -> 20L
+                                else -> 10L
+                            }
+                            val delta = if (keyCode ==
+                                android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                            ) -stepSec * 1000L else stepSec * 1000L
+                            val exo = runCatching {
+                                playerAdapter.getOrCreatePlayer()
+                            }.getOrNull()
+                            if (exo != null) {
+                                val target = (exo.currentPosition + delta)
+                                    .coerceIn(0L, exo.duration.coerceAtLeast(0L))
+                                runCatching { exo.seekTo(target) }
+                                vodPositionMs = target
+                                vodSeekOverlayText =
+                                    (if (delta < 0) "快退 " else "快进 ") +
+                                        stepSec + " 秒 · " + tvFormatMs(target)
+                            }
+                        }
+                    }
+                } else if (latestIsFullscreenPreview) {
+                    when (keyCode) {
+                        android.view.KeyEvent.KEYCODE_DPAD_CENTER -> {
+                            // 直播确认键菜单：控制行即菜单（清晰度/线路/收藏/统计）。
+                            showOverlayBar = false
+                            chromeVisible = true
+                            liveControlsVisible = true
+                        }
+                        android.view.KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            liveMenu = null
+                            liveControlsVisible = false
+                            chromeVisible = true
+                            showOverlayBar = true
+                        }
+                        android.view.KeyEvent.KEYCODE_DPAD_UP -> {
+                            showOverlayBar = false
+                            chromeVisible = true
+                            liveControlsVisible = true
+                        }
+                        android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+                        android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            if (repeat == 0) {
+                                val channels = latestDisplayedChannels
+                                if (channels.isNotEmpty()) {
+                                    val delta = if (keyCode ==
+                                        android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                                    ) -1 else 1
+                                    directPlaybackUrl = null
+                                    currentChannelIndex =
+                                        (latestCurrentChannelIndex + delta +
+                                            channels.size) % channels.size
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             act.onSearchKey = {
                 touchChrome()
                 when {
@@ -6142,7 +6438,7 @@ private fun TvLiveExperienceScreen(
                 !latestShowAdvancedDiagnostics &&
                 latestActivePinPrompt == null &&
                 latestShowSplashIntro.not() &&
-                if (latestVodItem != null) !latestVodControlsVisible
+                if (latestVodItem != null) !latestVodControlsVisible && !latestVodEpisodeStripVisible && latestVodMenu == null
                 else latestActiveTab == TvTopTab.LIVE &&
                     !latestLiveControlsVisible &&
                     !latestShowOverlayBar &&
@@ -6181,6 +6477,9 @@ private fun TvLiveExperienceScreen(
                 latestLibraryEpisodeItem != null -> { libraryEpisodeItem = null; true }
                 latestLibraryDetailItem != null -> { libraryDetailItem = null; true }
                 latestDigitBuffer.isNotEmpty() -> { digitBuffer = ""; true }
+                latestVodItem != null && latestVodEpisodeStripVisible -> {
+                    vodEpisodeStripVisible = false; true
+                }
                 latestVodItem != null && latestVodControlsVisible -> {
                     vodControlsVisible = false; true
                 }
@@ -7312,6 +7611,72 @@ private fun TvLiveExperienceScreen(
                             }
                         }
                     }
+                }
+            }
+            if (vodSeekOverlayText != null) {
+                Text(
+                    vodSeekOverlayText!!,
+                    color = TvTextPrimary,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center)
+                        .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 28.dp, vertical = 16.dp)
+                )
+            }
+            if (vodEpisodeStripVisible && item.episodes.size > 1) {
+                val stripState = rememberLazyListState(
+                    initialFirstVisibleItemIndex = episodeIndex.coerceAtLeast(0)
+                )
+                Column(
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.55f),
+                                    Color.Black.copy(alpha = 0.88f)
+                                )
+                            )
+                        )
+                        .padding(horizontal = 48.dp, vertical = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        "选集 · 共 ${item.episodes.size} 集",
+                        color = TvTextPrimary,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    LazyRow(
+                        state = stripState,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        itemsIndexed(item.episodes) { index, ep ->
+                            val resume = resumeMsForUrl(ep.second)
+                            val label = "第" + tvEpisodeShortLabel(ep.first, index) + "集" +
+                                when {
+                                    index == episodeIndex -> " · 正在播"
+                                    resume > 0L -> " · 看到 " + tvFormatMs(resume)
+                                    else -> ""
+                                }
+                            TvPlayerButton(
+                                label = label,
+                                primary = index == episodeIndex,
+                                modifier = if (index == episodeIndex) {
+                                    Modifier.focusRequester(menuFirstFocus)
+                                } else Modifier
+                            ) {
+                                vodEpisodeStripVisible = false
+                                playEpisodeAt(index)
+                            }
+                        }
+                    }
+                }
+                LaunchedEffect(vodEpisodeStripVisible) {
+                    delay(60L)
+                    runCatching { menuFirstFocus.requestFocus() }
                 }
             }
             if (vodShowStats) {
@@ -9959,7 +10324,7 @@ private fun TvLiveExperienceScreen(
 
                     // 沉浸隐藏态：鼠标移动/点击/触摸唤出（任意键由 Activity 唤出）。
                     val immersiveHidden = isFullscreenPreview &&
-                        if (vodItem != null) !vodControlsVisible
+                        if (vodItem != null) !vodControlsVisible && !vodEpisodeStripVisible && vodMenu == null
                         else !liveControlsVisible && !showOverlayBar &&
                             liveMenu == null
                     if (immersiveHidden) {

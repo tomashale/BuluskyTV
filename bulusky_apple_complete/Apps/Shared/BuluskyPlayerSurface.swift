@@ -58,10 +58,15 @@ private struct BuluskyManagedAVSurface: View {
     var volume: Double = 1.0
     var subtitleEnabled: Bool = true
     var audioLanguage: String = ""
+    var seekNonce: Int = 0
+    var seekDeltaSeconds: Double = 0
+    var playbackRate: Float = 1.0
+    var onTime: (Double, Double) -> Void = { _, _ in }
 
     @State private var player: AVPlayer?
     @State private var statusObservation: NSKeyValueObservation?
     @State private var endObserver: NSObjectProtocol?
+    @State private var timeObserver: Any?
 
     var body: some View {
         Group {
@@ -81,15 +86,35 @@ private struct BuluskyManagedAVSurface: View {
                 NotificationCenter.default.removeObserver(endObserver)
             }
             endObserver = nil
+            if let timeObserver, let player {
+                player.removeTimeObserver(timeObserver)
+            }
+            timeObserver = nil
             player?.pause()
+            BuluskyDisplayMatching.clear()
             player = nil
         }
         .onChange(of: isPlaying) { newValue in
             if newValue {
                 player?.play()
+                player?.rate = playbackRate
             } else {
                 player?.pause()
             }
+        }
+        .onChange(of: seekNonce) { _ in
+            guard let player else { return }
+            let current = player.currentTime().seconds
+            guard current.isFinite else { return }
+            var target = max(0, current + seekDeltaSeconds)
+            if let duration = player.currentItem?.duration.seconds,
+               duration.isFinite, duration > 0 {
+                target = min(target, duration)
+            }
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        }
+        .onChange(of: playbackRate) { newRate in
+            if isPlaying { player?.rate = newRate }
         }
     }
 
@@ -139,6 +164,10 @@ private struct BuluskyManagedAVSurface: View {
         applyTrackPreferences(item: item)
 
         let newPlayer = AVPlayer(playerItem: item)
+        // AirPlay: allow external playback (route picker in HUD).
+        newPlayer.allowsExternalPlayback = true
+        newPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
+        BuluskyDisplayMatching.apply(playerItem: item)
         newPlayer.volume = Float(volume)
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -164,10 +193,23 @@ private struct BuluskyManagedAVSurface: View {
             }
         }
         player = newPlayer
+        timeObserver = newPlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 1, preferredTimescale: 600),
+            queue: .main
+        ) { time in
+            let duration = newPlayer.currentItem?.duration.seconds ?? 0
+            onTime(time.seconds.isFinite ? time.seconds : 0,
+                   duration.isFinite ? duration : 0)
+        }
         if isPlaying {
             newPlayer.play()
+            newPlayer.rate = playbackRate
         }
     }
+}
+
+enum BuluskyPlaybackCommand {
+    case menu, strip, info, seekBack, seekForward, close
 }
 
 struct BuluskyPlayerSurface: View {
@@ -176,6 +218,9 @@ struct BuluskyPlayerSurface: View {
     var playPauseNonce: Int = 0
     /// Increment to reveal the HUD from a remote / keyboard.
     var revealHudNonce: Int = 0
+    var commandNonce: Int = 0
+    var command: BuluskyPlaybackCommand = .info
+    var onOverlayChange: (Bool) -> Void = { _ in }
 
     @State private var isPlaying: Bool = true
     @State private var showHUD: Bool = true
@@ -186,6 +231,16 @@ struct BuluskyPlayerSurface: View {
     @State private var softDecode: Bool = false
     @State private var softRetried: Bool = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var overlay: String? = nil
+    @State private var menuSection: String = "清晰度"
+    @State private var playbackRate: Float = 1.0
+    @State private var seekNonce: Int = 0
+    @State private var seekDelta: Double = 0
+    @State private var seekText: String?
+    @State private var positionSeconds: Double = 0
+    @State private var durationSeconds: Double = 0
+    @State private var showStats: Bool = false
+    @FocusState private var overlayFocus: String?
 
     var body: some View {
         ZStack {
@@ -215,7 +270,26 @@ struct BuluskyPlayerSurface: View {
 
                 if showHUD || playbackError != nil {
                     hudOverlay(channel: channel, route: route)
+                        .buluskyOverscanSafe()
                         .transition(.opacity)
+                }
+                if let seekText {
+                    Text(seekText)
+                        .font(.title.weight(.bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 16)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+                if overlay == "menu" {
+                    playbackMenu(channel: channel)
+                } else if overlay == "strip" {
+                    episodeStrip
+                } else if overlay == "info" {
+                    infoStrip(channel: channel)
+                }
+                if showStats {
+                    statsOverlay(channel: channel, route: route)
                 }
             } else {
                 emptyState
@@ -244,6 +318,21 @@ struct BuluskyPlayerSurface: View {
         }
         .onChange(of: revealHudNonce) { _ in
             revealHUDTemporarily()
+        }
+        .onChange(of: commandNonce) { _ in
+            handleCommand()
+        }
+        .onChange(of: overlay) { newValue in
+            onOverlayChange(newValue != nil)
+            if newValue == "menu" {
+                overlayFocus = "section-清晰度"
+                scheduleOverlayHide(seconds: 10)
+            } else if newValue == "strip" {
+                overlayFocus = "episode-\(state.libraryQueueIndex)"
+                scheduleOverlayHide(seconds: 8)
+            } else if newValue == "info" {
+                scheduleOverlayHide(seconds: 4)
+            }
         }
         .onAppear {
             revealHUDTemporarily()
@@ -298,7 +387,14 @@ struct BuluskyPlayerSurface: View {
                 forwardBufferSeconds: state.bufferMode.forwardBufferSeconds,
                 volume: state.defaultVolume,
                 subtitleEnabled: state.subtitleEnabled,
-                audioLanguage: state.audioLanguage
+                audioLanguage: state.audioLanguage,
+                seekNonce: seekNonce,
+                seekDeltaSeconds: seekDelta,
+                playbackRate: playbackRate,
+                onTime: { position, duration in
+                    positionSeconds = position
+                    durationSeconds = duration
+                }
             )
             .id(playerID)
         }
@@ -318,7 +414,14 @@ struct BuluskyPlayerSurface: View {
             forwardBufferSeconds: state.bufferMode.forwardBufferSeconds,
             volume: state.defaultVolume,
             subtitleEnabled: state.subtitleEnabled,
-            audioLanguage: state.audioLanguage
+            audioLanguage: state.audioLanguage,
+            seekNonce: seekNonce,
+            seekDeltaSeconds: seekDelta,
+            playbackRate: playbackRate,
+            onTime: { position, duration in
+                positionSeconds = position
+                durationSeconds = duration
+            }
         )
         .id(playerID)
         #endif
@@ -417,12 +520,8 @@ struct BuluskyPlayerSurface: View {
         }
         .padding(20)
         .frame(maxWidth: 320)
-        .background(Color.black.opacity(0.82))
+        .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 1)
-        )
     }
 
     private func hudOverlay(channel: Channel, route: BuluskyAppleEngineRoute) -> some View {
@@ -446,17 +545,14 @@ struct BuluskyPlayerSurface: View {
                     .foregroundColor(.white.opacity(0.95))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.55))
+                    .background(Color.white.opacity(0.14))
                     .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.75)
-                    )
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .background(
                 LinearGradient(
-                    colors: [Color.black.opacity(0.72), Color.clear],
+                    colors: [Color.black.opacity(0.35), Color.clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -489,6 +585,11 @@ struct BuluskyPlayerSurface: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+
+                #if os(iOS) || os(tvOS)
+                BuluskyAirPlayButton()
+                    .frame(width: 34, height: 34)
+                #endif
 
                 Spacer()
 
@@ -547,6 +648,260 @@ struct BuluskyPlayerSurface: View {
                 )
             )
         }
+    }
+
+
+    private var isVod: Bool { state.libraryQueue.count > 1 }
+
+    private func handleCommand() {
+        switch command {
+        case .menu:
+            overlay = overlay == "menu" ? nil : "menu"
+            showHUD = false
+        case .strip:
+            overlay = isVod ? "strip" : nil
+            showHUD = false
+        case .info:
+            overlay = "info"
+        case .seekBack:
+            seek(by: -10)
+        case .seekForward:
+            seek(by: 10)
+        case .close:
+            overlay = nil
+            showStats = false
+        }
+    }
+
+    private func seek(by delta: Double) {
+        seekDelta = delta
+        seekNonce += 1
+        let target = max(0, positionSeconds + delta)
+        seekText = (delta < 0 ? "快退 10 秒 · " : "快进 10 秒 · ") + formatTime(target)
+        Task {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            await MainActor.run { seekText = nil }
+        }
+    }
+
+    private func scheduleOverlayHide(seconds: UInt64) {
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { overlay = nil }
+        }
+    }
+
+    private func formatTime(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func menuChip(_ label: String, selected: Bool, focusId: String,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if selected { Image(systemName: "checkmark") }
+                Text(label).lineLimit(1)
+            }
+            .font(.callout.weight(selected ? .bold : .medium))
+            .foregroundColor(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .buluskyTvFocus(cornerRadius: 14)
+        }
+        .buttonStyle(.plain)
+        .focused($overlayFocus, equals: focusId)
+    }
+
+    private func playbackMenu(channel: Channel) -> some View {
+        let sections = isVod
+            ? ["清晰度", "字幕", "音轨", "倍速", "统计信息"]
+            : ["清晰度", "线路", "收藏", "统计信息"]
+        return VStack {
+            Spacer()
+            HStack(alignment: .top, spacing: 28) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(sections, id: \.self) { section in
+                        menuChip(section, selected: menuSection == section,
+                                 focusId: "section-\(section)") {
+                            menuSection = section
+                            scheduleOverlayHide(seconds: 10)
+                        }
+                    }
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        menuOptions(channel: channel)
+                    }
+                    .padding(.vertical, 8)
+                }
+            }
+            .padding(.horizontal, 48)
+            .padding(.vertical, 28)
+            .background(
+                LinearGradient(
+                    colors: [Color.clear, Color.black.opacity(0.55), Color.black.opacity(0.88)],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func menuOptions(channel: Channel) -> some View {
+        switch menuSection {
+        case "清晰度":
+            // Honest cap only: real variants are the lines below, never fake tiers.
+            ForEach(QualityPreset.allCases) { preset in
+                menuChip(preset.rawValue, selected: state.qualityPreset == preset,
+                         focusId: "quality-\(preset.rawValue)") {
+                    state.qualityPreset = preset
+                    reloadNonce += 1
+                    scheduleOverlayHide(seconds: 10)
+                }
+            }
+        case "线路":
+            if let group = state.group(for: channel), group.lines.count > 1 {
+                ForEach(Array(group.lines.enumerated()), id: \.element.id) { index, line in
+                    menuChip("线路 \(index + 1)", selected: line.id == channel.id,
+                             focusId: "line-\(index)") {
+                        state.playChannel(line)
+                        overlay = nil
+                    }
+                }
+            } else {
+                Text("当前源仅单版本，无额外清晰度可切")
+                    .foregroundColor(.white.opacity(0.8))
+            }
+        case "字幕":
+            menuChip("开启", selected: state.subtitleEnabled, focusId: "sub-on") {
+                state.subtitleEnabled = true; reloadNonce += 1
+            }
+            menuChip("关闭", selected: !state.subtitleEnabled, focusId: "sub-off") {
+                state.subtitleEnabled = false; reloadNonce += 1
+            }
+        case "音轨":
+            ForEach([("", "跟随片源"), ("zh", "中文"), ("en", "英语"),
+                     ("ja", "日语"), ("ko", "韩语")], id: \.0) { code, label in
+                menuChip(label, selected: state.audioLanguage == code,
+                         focusId: "audio-\(code)") {
+                    state.audioLanguage = code; reloadNonce += 1
+                }
+            }
+        case "倍速":
+            ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                menuChip(rate == 1.0 ? "正常" : "\(rate)x",
+                         selected: playbackRate == rate,
+                         focusId: "rate-\(rate)") {
+                    playbackRate = rate
+                    scheduleOverlayHide(seconds: 10)
+                }
+            }
+        case "收藏":
+            let isFav = state.favoriteKeys.contains(channel.channelKey)
+            menuChip(isFav ? "已收藏" : "收藏", selected: isFav, focusId: "fav") {
+                state.toggleFavorite(channel)
+                scheduleOverlayHide(seconds: 10)
+            }
+        default:
+            menuChip(showStats ? "隐藏统计" : "显示统计", selected: showStats,
+                     focusId: "stats") {
+                showStats.toggle()
+                scheduleOverlayHide(seconds: 10)
+            }
+        }
+    }
+
+    private var episodeStrip: some View {
+        VStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 12) {
+                Text("选集 · 共 \(state.libraryQueue.count) 集")
+                    .font(.title3.weight(.bold))
+                    .foregroundColor(.white)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(state.libraryQueue.enumerated()),
+                                    id: \.element.id) { index, episode in
+                                menuChip(
+                                    episode.title + (index == state.libraryQueueIndex ? " · 正在播" : ""),
+                                    selected: index == state.libraryQueueIndex,
+                                    focusId: "episode-\(index)"
+                                ) {
+                                    if let item = state.libraryQueueItem {
+                                        state.libraryStore.play(
+                                            item: item, episode: episode,
+                                            queue: state.libraryQueue,
+                                            queueIndex: index, state: state
+                                        )
+                                    }
+                                    overlay = nil
+                                }
+                                .id(index)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .onAppear {
+                        proxy.scrollTo(state.libraryQueueIndex, anchor: .center)
+                    }
+                }
+            }
+            .padding(.horizontal, 48)
+            .padding(.vertical, 28)
+            .background(
+                LinearGradient(
+                    colors: [Color.clear, Color.black.opacity(0.55), Color.black.opacity(0.88)],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+        }
+    }
+
+    private func infoStrip(channel: Channel) -> some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 16) {
+                Text(channel.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                if durationSeconds > 0 {
+                    Text("\(formatTime(positionSeconds)) / \(formatTime(durationSeconds)) · 剩余 \(formatTime(durationSeconds - positionSeconds))")
+                }
+                Text("清晰度上限 \(state.qualityPreset.rawValue)")
+                if !state.audioLanguage.isEmpty {
+                    Text("音轨偏好 \(state.audioLanguage)")
+                }
+                Spacer()
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 48)
+            .padding(.vertical, 24)
+            .background(
+                LinearGradient(
+                    colors: [Color.clear, Color.black.opacity(0.75)],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+        }
+    }
+
+    private func statsOverlay(channel: Channel, route: BuluskyAppleEngineRoute) -> some View {
+        VStack {
+            HStack {
+                Text("引擎 \(route.rawValue)\n位置 \(formatTime(positionSeconds)) / \(formatTime(durationSeconds))\n倍速 \(playbackRate)x")
+                    .font(.callout.monospacedDigit())
+                    .foregroundColor(.white)
+                    .padding(16)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                Spacer()
+            }
+            Spacer()
+        }
+        .padding(32)
     }
 
     /// Smart decode: hardware first; on failure retry once with software

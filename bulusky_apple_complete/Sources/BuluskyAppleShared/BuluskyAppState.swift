@@ -152,12 +152,15 @@ public final class BuluskyAppState: ObservableObject {
     public let aiSubtitles = AiSubtitleController()
 
     private var isLoading = false
+    private var loadedSchemaVersion = 0
     private var refreshTask: Task<Void, Never>?
 
     public init() {
         BuluskyCrashLog.install()
+        BuluskySafeMode.recordLaunch()
         isLoading = true
         if let saved = BuluskyConfigStore.load(BuluskyPersistedState.self) {
+            loadedSchemaVersion = saved.schemaVersion
             channels = saved.channels
             favoriteKeys = Set(saved.favoriteKeys)
             recentChannelKeys = saved.recentChannelKeys
@@ -215,7 +218,17 @@ public final class BuluskyAppState: ObservableObject {
                 self?.log(BuluskyChineseError.message(forRaw: safeMessage))
             }
         }
-        startAutoRefreshLoop()
+        BuluskyPerformanceGuard.install(posterCacheLimitMB: posterCacheLimitMB)
+        if BuluskySafeMode.isActive {
+            // Degraded launch: no auto-refresh storm, prefs untouched.
+            log("安全模式已启用：暂停自动刷新，配置未改动。")
+        } else {
+            startAutoRefreshLoop()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
+            BuluskySafeMode.markStable()
+        }
     }
 
     public func log(_ message: String) {
@@ -226,6 +239,9 @@ public final class BuluskyAppState: ObservableObject {
     // MARK: Persistence (atomic write + backup, see BuluskyConfigStore)
 
     public func persist() {
+        // Config written by a newer build: never rewrite it from this build,
+        // unknown fields would be dropped. Read-only until upgraded.
+        guard !BuluskyConfigSchema.isFromNewerBuild(loadedSchemaVersion) else { return }
         var saved = BuluskyPersistedState()
         saved.channels = channels
         saved.favoriteKeys = Array(favoriteKeys)
@@ -384,7 +400,7 @@ public final class BuluskyAppState: ObservableObject {
             if selectedFixedCategory != .all && FixedCategoryClassifier.classify(ch) != selectedFixedCategory {
                 return false
             }
-            return query.isEmpty || ch.name.localizedCaseInsensitiveContains(query)
+            return query.isEmpty || BuluskyPinyinSearch.matches(query: query, text: ch.name)
         }
     }
 
@@ -446,6 +462,10 @@ public final class BuluskyAppState: ObservableObject {
     // MARK: Playback / smart decode / dead routes
 
     public func playChannel(_ channel: Channel) {
+        if BuluskyTvBusGate.isTvBusUrl(channel.streamUrl) {
+            statusMessage = BuluskyTvBusGate.disabledNotice
+            return
+        }
         if isProtected(channel) && !privacyUnlocked {
             statusMessage = "该频道受保护，请先解锁。"
             return
@@ -497,6 +517,7 @@ public final class BuluskyAppState: ObservableObject {
     }
 
     public func recordPlaybackSuccess(_ channel: Channel) {
+        BuluskyLineHealth.shared.record(channelKey: channel.channelKey, url: channel.streamUrl, success: true)
         if deadRoutes[channel.streamUrl] != nil {
             deadRoutes[channel.streamUrl] = nil
             persist()
@@ -504,6 +525,7 @@ public final class BuluskyAppState: ObservableObject {
     }
 
     public func recordPlaybackFailure(_ channel: Channel) {
+        BuluskyLineHealth.shared.record(channelKey: channel.channelKey, url: channel.streamUrl, success: false)
         deadRoutes[channel.streamUrl] = DeadRoutePolicy.recordingFailure(deadRoutes[channel.streamUrl])
         if DeadRoutePolicy.isBlocked(deadRoutes[channel.streamUrl]) {
             log("线路多次播放失败，已暂时移除 7 天：\(channel.name)")
@@ -550,6 +572,8 @@ public final class BuluskyAppState: ObservableObject {
             next.refreshIntervalHours = subscriptionRefreshHours
             replaceSubscription(next)
             log("订阅已自动更新：\(sub.name)，共 \(parsed.count) 个频道。")
+            BuluskyDiagnosticsRecorder.shared.record(
+                kind: "subscription", result: "ok", elapsedMs: 0, itemCount: parsed.count)
             persist()
         case .unchanged(var next):
             next.url = sub.url
@@ -557,6 +581,18 @@ public final class BuluskyAppState: ObservableObject {
             persist()
         case .failedKeepExisting(let reason, _):
             log(BuluskyChineseError.message(forRaw: reason) + "已保留旧列表。")
+            BuluskyDiagnosticsRecorder.shared.record(
+                kind: "subscription", result: "fail", elapsedMs: 0,
+                errorCode: BuluskyErrorKind.unknown.rawValue)
+            if let url = URL(string: sub.url), url.scheme == "https" {
+                Task { [weak self] in
+                    if let info = await BuluskyCertificateProbe.probe(url: url), info.needsWarning {
+                        await MainActor.run {
+                            self?.log("订阅服务器证书将在 \(info.daysRemaining ?? 0) 天内到期，请联系源提供方续期。")
+                        }
+                    }
+                }
+            }
         }
     }
 

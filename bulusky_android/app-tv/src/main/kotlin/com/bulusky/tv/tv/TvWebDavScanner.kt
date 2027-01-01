@@ -19,7 +19,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import org.w3c.dom.Element
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -48,7 +47,8 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
-import javax.xml.parsers.DocumentBuilderFactory
+import android.util.Xml
+import org.xmlpull.v1.XmlPullParser
 
 /**
  * WebDAV 配置。地址规范化规则（扫描器侧防御性处理，与挂载表单约定一致）：
@@ -1199,21 +1199,43 @@ object TvWebDavScanner {
         username: String,
         password: String
     ): String = sha256Hex(
-        rootUrl + "|" + dirUrl + "|" + sha256Hex(username + "\u0000" + password)
+        rootUrl + "|" + dedupKey(dirUrl) + "|" + sha256Hex(username + "\u0000" + password)
     )
 
     /**
      * 去重键：仅 scheme/host 小写，路径/查询保留大小写
      * （大小写敏感的服务器上 /Movies 与 /movies 是两个目录）。
      */
+    /**
+     * 规范路径：百分号解码、折叠 // 与 ./..、去尾斜杠。
+     * 自引用判定与目录去重共用，防 /dav/./Movies、/dav//Movies、
+     * /dav/%2e%2e/dav/Movies 等形态重复扫描或自引用误判。
+     * 路径大小写保留（大小写敏感服务器上是不同目录）。
+     */
+    private fun canonicalPath(rawPath: String): String {
+        val decoded = TvWebDavConfig.percentDecode(rawPath)
+        val segments = mutableListOf<String>()
+        for (seg in decoded.split('/')) {
+            when (seg) {
+                "", "." -> Unit
+                ".." -> if (segments.isNotEmpty()) {
+                    segments.removeAt(segments.lastIndex)
+                }
+                else -> segments.add(seg)
+            }
+        }
+        return "/" + segments.joinToString("/")
+    }
+
     private fun dedupKey(url: String): String {
         val schemeEnd = url.indexOf("://")
         if (schemeEnd < 0) return url
         val rest = url.substring(schemeEnd + 3)
         val authority = rest.substringBefore("/")
         val pathPart = rest.substring(authority.length)
+            .substringBefore('?').substringBefore('#')
         return url.substring(0, schemeEnd).lowercase() + "://" +
-            authority.lowercase() + pathPart
+            authority.lowercase() + canonicalPath(pathPart)
     }
 
     private fun sha256Hex(value: String): String =
@@ -2077,37 +2099,14 @@ object TvWebDavScanner {
      * error 计入诊断，绝不静默变空目录。外部实体保持关闭防 XXE。
      */
     private fun parseDavXml(dirUrl: String, xml: String): DavParseResult {
-        val domResult = runCatching { parseDavXmlDom(dirUrl, xml) }.getOrNull()
-        if (domResult != null && !domResult.error) return domResult
+        // 流式 XmlPullParser（Android 内置，非 StAX/DOM）：大目录不建
+        // 整棵 DOM 树，内存随单条 response 而非整包。怪 XML 失败走容错兜底。
+        val pullResult = runCatching { parseDavXmlPull(dirUrl, xml) }.getOrNull()
+        if (pullResult != null && !pullResult.error) return pullResult
         val fallback = parseDavXmlTolerant(dirUrl, xml)
         if (!fallback.error) return fallback
-        return domResult ?: fallback
+        return pullResult ?: fallback
     }
-
-    private fun localNameOf(element: Element): String =
-        (element.localName ?: element.tagName.substringAfter(':')).lowercase()
-
-    /** 元素子树内按 local-name 找全部后代（不含自身）。 */
-    private fun descendantsByLocalName(root: Element, name: String): List<Element> {
-        val out = mutableListOf<Element>()
-        fun walk(node: org.w3c.dom.Node) {
-            val children = node.childNodes
-            for (i in 0 until children.length) {
-                val child = children.item(i)
-                if (child is Element) {
-                    if (localNameOf(child) == name) out.add(child)
-                    walk(child)
-                }
-            }
-        }
-        walk(root)
-        return out
-    }
-
-    private fun firstTextByLocalName(root: Element, name: String): String =
-        descendantsByLocalName(root, name)
-            .firstNotNullOfOrNull { it.textContent?.trim()?.takeIf { t -> t.isNotEmpty() } }
-            .orEmpty()
 
     private data class DavEntryRaw(
         val href: String,
@@ -2115,106 +2114,131 @@ object TvWebDavScanner {
         val isCollection: Boolean,
         val etag: String?,
         val modifiedMs: Long,
-        /** response 内嵌状态码（null=无状态/成功）；非 2xx 条目跳过。 */
         val statusCode: Int? = null
     )
 
-    /** "HTTP/1.1 404 Not Found" -> 404；不可解析返回 null。 */
     private fun statusCodeOf(statusText: String): Int? =
         Regex("HTTP/\\d+(?:\\.\\d+)?\\s+(\\d{3})")
             .find(statusText)?.groupValues?.get(1)?.toIntOrNull()
 
-    /** 内嵌状态码 -> 分类诊断（根 response 非 2xx 时用）。 */
     private fun diagnosticForEmbeddedStatus(code: Int): TvWebDavDiagnostic =
         when {
             code == 401 || code == 403 -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.AUTH,
-                "鉴权失败（HTTP $code），请检查账号密码与权限", code
-            )
+                "鉴权失败（HTTP $code），请检查账号密码与权限", code)
             code == 404 -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.PATH_NOT_FOUND,
-                "未找到 WebDAV 目录（HTTP 404），请检查路径（常见为 /dav）", code
-            )
+                "未找到 WebDAV 目录（HTTP 404），请检查路径（常见为 /dav）", code)
             code == 429 -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.SERVER,
-                "请求过于频繁（HTTP 429），请稍后重试", code
-            )
+                "请求过于频繁（HTTP 429），请稍后重试", code)
             code in 500..599 -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.SERVER,
-                "服务器内部错误（HTTP $code），请稍后重试", code
-            )
+                "服务器内部错误（HTTP $code），请稍后重试", code)
             else -> TvWebDavDiagnostic(
                 TvWebDavErrorKind.SERVER,
-                "服务器拒绝了目录请求（HTTP $code），请检查路径与权限", code
-            )
+                "服务器拒绝了目录请求（HTTP $code），请检查路径与权限", code)
         }
 
-    private fun parseDavXmlDom(dirUrl: String, xml: String): DavParseResult {
-        // 服务器在 XML 前塞警告/BOM/空白时裁到第一个 '<'。
+    private fun parseDavXmlPull(dirUrl: String, xml: String): DavParseResult {
         val startIdx = xml.indexOf('<')
         if (startIdx < 0) return DavParseResult(emptyList(), null, 0L, error = true)
+        // DOCTYPE 外部实体风险：含 ENTITY 声明直接判失败走容错文本提取，
+        // XmlPullParser 本身不加载外部实体，双保险。
         val cleaned = xml.substring(startIdx)
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-            isXIncludeAware = false
-            isExpandEntityReferences = false
-            // 允许 DOCTYPE 声明本身（部分服务器带），但外部实体/DTD 一律不加载。
-            runCatching {
-                setFeature(
-                    "http://xml.org/sax/features/external-general-entities", false
-                )
-            }
-            runCatching {
-                setFeature(
-                    "http://xml.org/sax/features/external-parameter-entities", false
-                )
-            }
-            runCatching {
-                setFeature(
-                    "http://apache.org/xml/features/nonvalidating/load-external-dtd",
-                    false
-                )
-            }
-        }
-        val doc = factory.newDocumentBuilder()
-            .parse(ByteArrayInputStream(cleaned.toByteArray(Charsets.UTF_8)))
-        val root = doc.documentElement
-            ?: return DavParseResult(emptyList(), null, 0L, error = true)
-        // 根元素必须是 multistatus（RFC 4918）；网页/错误文档冒充目录
-        // 数据时判解析失败，绝不吞成空目录。
-        if (localNameOf(root) != "multistatus") {
+        if (cleaned.contains("<!ENTITY", ignoreCase = true)) {
             return DavParseResult(emptyList(), null, 0L, error = true)
         }
-        val responses = descendantsByLocalName(root, "response")
-        if (responses.isEmpty()) {
-            return DavParseResult(emptyList(), null, 0L, error = true)
-        }
-        val raws = responses.map { el ->
-            // 逐 response 读 status：直接子 status 优先；否则看 propstat
-            // 状态，全部非 2xx 才判该条目失败（部分 prop 404 正常）。
-            val directStatus = (0 until el.childNodes.length)
-                .mapNotNull { el.childNodes.item(it) as? Element }
-                .firstOrNull { localNameOf(it) == "status" }
-                ?.textContent?.let { statusCodeOf(it) }
-            val propstatCodes = descendantsByLocalName(el, "status")
-                .mapNotNull { statusCodeOf(it.textContent.orEmpty()) }
-            val statusCode = directStatus ?: when {
-                propstatCodes.isEmpty() -> null
-                propstatCodes.any { it in 200..299 } -> null
-                else -> propstatCodes.first()
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+        parser.setInput(cleaned.reader())
+        fun local(name: String?) =
+            name.orEmpty().substringAfter(':').lowercase()
+        var sawRoot = false
+        val raws = mutableListOf<DavEntryRaw>()
+        var inResponse = false
+        var depth = 0
+        var responseDepth = -1
+        var href = ""; var display = ""; var etag: String? = null
+        var modified = 0L; var collection = false; var contentType = ""
+        var directStatus: Int? = null
+        val propstatCodes = mutableListOf<Int>()
+        var capture: String? = null
+        var captureDepth = -1
+        val text = StringBuilder()
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    depth++
+                    val tag = local(parser.name)
+                    if (!sawRoot) {
+                        if (tag != "multistatus") {
+                            return DavParseResult(emptyList(), null, 0L, error = true)
+                        }
+                        sawRoot = true
+                    }
+                    when {
+                        tag == "response" && !inResponse -> {
+                            inResponse = true; responseDepth = depth
+                            href = ""; display = ""; etag = null; modified = 0L
+                            collection = false; contentType = ""
+                            directStatus = null; propstatCodes.clear()
+                        }
+                        inResponse && tag == "collection" -> collection = true
+                        inResponse && tag in setOf(
+                            "href", "displayname", "getetag",
+                            "getlastmodified", "getcontenttype", "status"
+                        ) -> {
+                            capture = tag; captureDepth = depth
+                            text.setLength(0)
+                        }
+                    }
+                }
+                XmlPullParser.TEXT, XmlPullParser.CDSECT -> {
+                    if (capture != null) text.append(parser.text.orEmpty())
+                }
+                XmlPullParser.END_TAG -> {
+                    val tag = local(parser.name)
+                    if (capture != null && tag == capture && depth == captureDepth) {
+                        val value = text.toString().trim()
+                        when (capture) {
+                            "href" -> if (href.isEmpty()) href = value
+                            "displayname" -> if (display.isEmpty()) display = value
+                            "getetag" -> if (etag == null) etag = value.ifEmpty { null }
+                            "getlastmodified" ->
+                                if (modified == 0L) modified =
+                                    parseDavModified(value) ?: 0L
+                            "getcontenttype" -> contentType = value
+                            "status" -> statusCodeOf(value)?.let { code ->
+                                // response 直接子 status 优先于 propstat 内。
+                                if (depth == responseDepth + 1) {
+                                    if (directStatus == null) directStatus = code
+                                } else propstatCodes.add(code)
+                            }
+                        }
+                        capture = null
+                    }
+                    if (inResponse && tag == "response" && depth == responseDepth) {
+                        val statusCode = directStatus ?: when {
+                            propstatCodes.isEmpty() -> null
+                            propstatCodes.any { it in 200..299 } -> null
+                            else -> propstatCodes.first()
+                        }
+                        raws.add(DavEntryRaw(
+                            href, display,
+                            collection || contentType.contains(
+                                "httpd/unix-directory", true),
+                            etag, modified, statusCode))
+                        inResponse = false
+                    }
+                    depth--
+                }
             }
-            DavEntryRaw(
-                href = firstTextByLocalName(el, "href"),
-                displayName = firstTextByLocalName(el, "displayname"),
-                isCollection = descendantsByLocalName(el, "collection").isNotEmpty() ||
-                    firstTextByLocalName(el, "getcontenttype")
-                        .contains("httpd/unix-directory", true),
-                etag = firstTextByLocalName(el, "getetag").takeIf { it.isNotEmpty() },
-                modifiedMs = parseDavModified(
-                    firstTextByLocalName(el, "getlastmodified")
-                ) ?: 0L,
-                statusCode = statusCode
-            )
+            event = parser.next()
+        }
+        if (!sawRoot || raws.isEmpty()) {
+            return DavParseResult(emptyList(), null, 0L, error = true)
         }
         return buildDavParseResult(dirUrl, raws)
     }
@@ -2312,12 +2336,8 @@ object TvWebDavScanner {
                 baseUri.resolve(encodeHrefUnsafe(href))
             }.getOrNull() ?: continue
             val fullUri = rewriteHrefOrigin(baseUri, resolved)
-            val decodedPath = TvWebDavConfig.percentDecode(
-                fullUri.rawPath.orEmpty()
-            ).trimEnd('/')
-            val basePath = TvWebDavConfig.percentDecode(
-                baseUri.rawPath.orEmpty()
-            ).trimEnd('/')
+            val decodedPath = canonicalPath(fullUri.rawPath.orEmpty())
+            val basePath = canonicalPath(baseUri.rawPath.orEmpty())
             if (decodedPath == basePath) {
                 // 根 response 内嵌非 2xx（207 里藏 401/404）：整目录失败
                 // 分类报错，绝不报空目录成功。

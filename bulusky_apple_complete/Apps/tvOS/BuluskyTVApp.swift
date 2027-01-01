@@ -76,6 +76,9 @@ struct TvLiveView: View {
     @State private var hideBarTask: Task<Void, Never>?
     @State private var playPauseNonce = 0
     @State private var revealHudNonce = 0
+    @State private var commandNonce = 0
+    @State private var playbackCommand: BuluskyPlaybackCommand = .info
+    @State private var surfaceOverlayVisible = false
     @State private var digitBuffer = ""
     @State private var digitTask: Task<Void, Never>?
 
@@ -215,6 +218,7 @@ struct TvLiveView: View {
                         }
                         .frame(width: 300, alignment: .leading)
                         .padding(22)
+                        .buluskyTvFocus(cornerRadius: 20)
                     }
                     .buttonStyle(.plain)
                     .buluskyGlassCard(cornerRadius: 20)
@@ -253,7 +257,10 @@ struct TvLiveView: View {
     private var fullscreenView: some View {
         ZStack(alignment: .bottom) {
             BuluskyPlayerSurface(state: appState, playPauseNonce: playPauseNonce,
-                                 revealHudNonce: revealHudNonce)
+                                 revealHudNonce: revealHudNonce,
+                                 commandNonce: commandNonce,
+                                 command: playbackCommand,
+                                 onOverlayChange: { surfaceOverlayVisible = $0 })
                 .ignoresSafeArea()
 
             if showChannelBar {
@@ -268,7 +275,7 @@ struct TvLiveView: View {
                 // left/right switch channel, up/down reveal the bar. Attached
                 // only while the bar is hidden so it never hijacks focus
                 // movement inside the bar.
-                Button { revealChannelBar() } label: {
+                Button { sendCommand(.menu) } label: {
                     Color.clear
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
@@ -276,10 +283,16 @@ struct TvLiveView: View {
                 .buttonStyle(.plain)
                 .focused($focus, equals: .fullscreenSurface)
                 .onMoveCommand { direction in
+                    let isVod = appState.libraryQueue.count > 1
                     switch direction {
-                    case .left: stepChannel(-1)
-                    case .right: stepChannel(1)
-                    case .up, .down: revealChannelBar()
+                    case .left:
+                        if isVod { sendCommand(.seekBack) } else { stepChannel(-1) }
+                    case .right:
+                        if isVod { sendCommand(.seekForward) } else { stepChannel(1) }
+                    case .up:
+                        sendCommand(.info)
+                    case .down:
+                        if isVod { sendCommand(.strip) } else { revealChannelBar() }
                     @unknown default: revealChannelBar()
                     }
                 }
@@ -291,7 +304,7 @@ struct TvLiveView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 36)
                     .padding(.vertical, 18)
-                    .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 20))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .padding(64)
             }
@@ -300,7 +313,13 @@ struct TvLiveView: View {
         .onExitCommand {
             // Layered back: bar visible -> hide bar; bar hidden -> browse
             // with focus restored to the playing channel card.
-            if showChannelBar {
+            if surfaceOverlayVisible {
+                sendCommand(.close)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    focus = .fullscreenSurface
+                }
+            } else if showChannelBar {
                 hideChannelBar()
             } else {
                 exitFullscreen()
@@ -308,6 +327,11 @@ struct TvLiveView: View {
         }
         .onAppear { scheduleBarHide() }
         .onDisappear { hideBarTask?.cancel() }
+    }
+
+    private func sendCommand(_ cmd: BuluskyPlaybackCommand) {
+        playbackCommand = cmd
+        commandNonce += 1
     }
 
     private func enterFullscreen() {

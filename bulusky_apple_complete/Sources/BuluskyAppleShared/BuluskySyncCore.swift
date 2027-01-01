@@ -267,6 +267,7 @@ public enum BuluskyConfigStore {
 }
 
 public struct BuluskyPersistedState: Codable {
+    public var schemaVersion: Int = BuluskyConfigSchema.current
     public var channels: [Channel] = []
     public var favoriteKeys: [String] = []
     public var recentChannelKeys: [String] = []
@@ -329,6 +330,7 @@ public struct BuluskyPersistedState: Codable {
         subscriptionRefreshHours = try c.decodeIfPresent(Int.self, forKey: .subscriptionRefreshHours) ?? 6
         posterCacheLimitMB = try c.decodeIfPresent(Int.self, forKey: .posterCacheLimitMB) ?? 512
         autoCheckUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdate) ?? true
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
     }
 }
 
@@ -393,6 +395,16 @@ public enum SubscriptionParser {
     /// Parses any supported subscription body into channels. Empty result means
     /// "keep the old list" for refresh callers.
     public static func parse(content: String, subscriptionId: String, sourceUrl: String = "") -> [Channel] {
+        let primary = parsePrimary(content: content, subscriptionId: subscriptionId, sourceUrl: sourceUrl)
+        if !primary.isEmpty { return primary }
+        // Android-baseline extended formats: PLS/XSPF/ASX/WPL/OPML/XML/RSS/CSV/YAML.
+        return BuluskyPlaylistFormats.parse(content).enumerated().map { idx, item in
+            makeChannel(name: item.name, url: item.url, group: item.group, logo: nil,
+                        headers: [:], subscriptionId: subscriptionId, index: idx)
+        }
+    }
+
+    static func parsePrimary(content: String, subscriptionId: String, sourceUrl: String = "") -> [Channel] {
         switch detect(content: content, sourceUrl: sourceUrl) {
         case .m3u:
             return M3uParser.parse(content: content, subscriptionId: subscriptionId).0

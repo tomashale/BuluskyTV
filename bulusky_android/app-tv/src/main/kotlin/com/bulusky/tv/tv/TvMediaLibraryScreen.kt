@@ -93,6 +93,10 @@ internal object TvLibraryScanHolder {
     var scanJob: Job? = null
     /** 单调显示计数：扫描进度只增不减，切走回来不回退。 */
     var displayCount: Int = 0
+    /** 扫描序号：每次真触发递增，日志脱敏只记序号/来源/计数。 */
+    var scanSeq: Long = 0
+    /** 进页序号：切导航销毁重进才递增，普通重组不递增。 */
+    var entrySeq: Long = 0
     var gridIndex: Int = 0
     var gridOffset: Int = 0
 }
@@ -677,7 +681,10 @@ fun TvMediaLibraryScreen(
         targets: List<TvMount> = mounts,
         onlyMountId: String? = null,
         // 手动刷新=true：WebDAV 不读目录缓存真全量；自动增量=false。
-        fullRefresh: Boolean = false
+        fullRefresh: Boolean = false,
+        // 触发源（auto-entry/manual/mount-change/pending-retry），
+        // 只入脱敏日志，定位重复扫描是哪一层触发。
+        source: String = "manual"
     ) {
         val enabled = targets.filter {
             it.enabled && (onlyMountId == null || it.id == onlyMountId)
@@ -713,13 +720,23 @@ fun TvMediaLibraryScreen(
                     }
                     TvMountScanGate.clearPending()
                     if (!TvMountScanGate.isRunning()) {
-                        triggerScan(targets, onlyMountId, fullRefresh)
+                        triggerScan(
+                            targets, onlyMountId, fullRefresh,
+                            source = "pending-retry:$source"
+                        )
                     }
                 }
             }
             return
         }
         if (fullRefresh) TvLibraryScanHolder.displayCount = 0
+        val scanId = ++TvLibraryScanHolder.scanSeq
+        android.util.Log.i(
+            "BuluskyScan",
+            "scanId=$scanId start source=$source " +
+                "full=$fullRefresh only=${onlyMountId != null} " +
+                "mounts=${enabled.size}"
+        )
         TvLibraryScanHolder.scanJob = scope.launch {
             isScanning = true
             // 扫描内存瘦身（v28）：刮削暂停、海报位图缓存释放、
@@ -729,6 +746,14 @@ fun TvMediaLibraryScreen(
             // 扫完重读首窗上墙。
             TvMetadataScraper.scanActive = true
             TvWebDavSharedCache.scanActive = true
+            // 扫描一开始就落盘标未完成：进程被杀/断电后下次打开
+            // 不会把半成品误判为完整新鲜而永不续扫。终态
+            // markScanMeta 再按真实结果推进完整性。
+            runCatching {
+                TvLibraryCache.markPartial(
+                    context, TvMountStore.load(context)
+                )
+            }
             wallGeneration++
             if (items.size > TV_WALL_PAGE_SIZE) {
                 items = items.take(TV_WALL_PAGE_SIZE)
@@ -908,6 +933,8 @@ fun TvMediaLibraryScreen(
                                     success = result.status ==
                                         TvWebDavScanStatus.SUCCESS
                                 )
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Throwable) {
                                 runCatching {
                                     tvAppendLibraryErrorLog(
@@ -1024,14 +1051,15 @@ fun TvMediaLibraryScreen(
                                     }
                                 ) { batch ->
                                     if (TvMountScanGate.isCurrent(gateToken)) {
-                                        runCatching {
-                                            TvLibraryCache
-                                                .upsertStreamingBatchSync(
-                                                    context, scanMounts,
-                                                    batch, 0,
-                                                    seenMountId = mount.id
-                                                )
-                                        }
+                                        // 落库异常必须上抛走单挂载失败
+                                        // 收尾，吞掉后按 SUCCESS 删未见
+                                        // 行会误删旧行。
+                                        TvLibraryCache
+                                            .upsertStreamingBatchSync(
+                                                context, scanMounts,
+                                                batch, 0,
+                                                seenMountId = mount.id
+                                            )
                                         statusText =
                                             "${mount.displayName()}：正在扫描"
                                     }
@@ -1118,14 +1146,12 @@ fun TvMediaLibraryScreen(
                                 onTruncated = { localTruncated = true }
                             ) { batch ->
                                 if (TvMountScanGate.isCurrent(gateToken)) {
-                                    runCatching {
-                                        TvLibraryCache
-                                            .upsertStreamingBatchSync(
-                                                context, scanMounts,
-                                                batch, 0,
-                                                seenMountId = mount.id
-                                            )
-                                    }
+                                    TvLibraryCache
+                                        .upsertStreamingBatchSync(
+                                            context, scanMounts,
+                                            batch, 0,
+                                            seenMountId = mount.id
+                                        )
                                 }
                             }
                             if (localTruncated) anyFailedOrPartial = true
@@ -1272,6 +1298,12 @@ fun TvMediaLibraryScreen(
                         "（保留已扫结果，日志已落盘）"
                 }
             } finally {
+                android.util.Log.i(
+                    "BuluskyScan",
+                    "scanId=$scanId end source=$source " +
+                        "failedOrPartial=$anyFailedOrPartial " +
+                        "errors=${errors.size}"
+                )
                 isScanning = false
                 TvMetadataScraper.scanActive = false
                 TvWebDavSharedCache.scanActive = false
@@ -1385,6 +1417,8 @@ fun TvMediaLibraryScreen(
     }
 
     LaunchedEffect(Unit) {
+        val entryId = ++TvLibraryScanHolder.entrySeq
+        android.util.Log.i("BuluskyScan", "library-entry entryId=$entryId scanning=${TvLibraryScanHolder.isScanning.value}")
         TvMediaServerClient.bindContext(context)
         TvWebDavSharedCache.bind(context)
         // 旧单 WebDAV 配置只在挂载 save 回读校验通过后由 store 清理，
@@ -1406,14 +1440,30 @@ fun TvMediaLibraryScreen(
         cacheComplete = window.complete
         applyWallWindow(window)
         val staleMs = 12L * 60 * 60 * 1000
-        val needAutoScan = enabledMountIds.isNotEmpty() && (
+        // 自动重扫冷却：上次未完成/失败收尾在 10 分钟内且已有
+        // 缓存墙时，切导航回来不立刻再触发一轮（失败源会让每次
+        // 进页都重扫，表现为反复扫描）；手动刷新不受冷却限制，
+        // 空库不冷却。savedAt 由扫描开始/收尾落盘推进。
+        val autoCooldown = window.total > 0 && !window.complete &&
+            window.savedAtMs > 0 &&
+            System.currentTimeMillis() - window.savedAtMs < 10L * 60 * 1000
+        val needAutoScan = !autoCooldown &&
+            enabledMountIds.isNotEmpty() && (
             window.total == 0 ||
                 (window.items.isEmpty() && !window.hasMore) ||
                 !window.complete ||
                 System.currentTimeMillis() - window.lastCompleteAtMs > staleMs
             )
+        android.util.Log.i(
+            "BuluskyScan",
+            "auto-entry entryId=$entryId total=${window.total} complete=${window.complete} " +
+                "cooldown=$autoCooldown need=$needAutoScan"
+        )
         if (window.total > 0) {
             statusText = when {
+                !window.complete && autoCooldown ->
+                    "上次扫描未完成，已显示 ${window.total} 部，" +
+                        "可手动刷新扫描续扫"
                 !window.complete ->
                     "上次扫描未完成，已显示 ${window.total} 部，" +
                         "正在后台增量续扫..."
@@ -1442,7 +1492,9 @@ fun TvMediaLibraryScreen(
             showMountManager = true
             openAddForm(directType)
         }
-        if (needAutoScan && !isScanning) triggerScan()
+        if (needAutoScan && !isScanning) {
+            triggerScan(source = "auto-entry")
+        }
     }
     // 切导航不取消扫描：扫描归进程级持有者，回来继续看进度。
     // 设置页点「编辑」直达该挂载表单（id 可带 #tick 重复定位）。
@@ -1689,13 +1741,16 @@ fun TvMediaLibraryScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             when {
+                                // Loading 与 Empty 分开：缓存未读完/
+                                // 扫描中不报空库。
                                 isScanning -> "正在扫描挂载影片与海报..."
+                                !initialCacheLoaded -> "正在加载影视库..."
                                 mounts.isEmpty() -> "尚未挂载影视库"
-                                else -> "尚未加载到影片资源"
+                                else -> "暂无影片，可刷新扫描"
                             },
                             color = Color(0xE6FFFFFF), fontSize = 17.sp
                         )
-                        if (!isScanning) {
+                        if (!isScanning && initialCacheLoaded) {
                             Spacer(modifier = Modifier.height(16.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 TvActionCapsule(

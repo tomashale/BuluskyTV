@@ -27,7 +27,10 @@ internal class TvLibraryDb(context: Context) :
             "CREATE TABLE items (" +
                 "id TEXT PRIMARY KEY, mount_id TEXT NOT NULL, " +
                 "sort_idx INTEGER NOT NULL, title TEXT NOT NULL, " +
-                "updated_at INTEGER NOT NULL, payload_enc TEXT NOT NULL)"
+                "updated_at INTEGER NOT NULL, payload_enc TEXT NOT NULL, " +
+                "generation INTEGER NOT NULL DEFAULT 0, " +
+                "last_seen_at INTEGER NOT NULL DEFAULT 0, " +
+                "scan_status TEXT NOT NULL DEFAULT 'complete')"
         )
         db.execSQL("CREATE INDEX idx_items_sort ON items(sort_idx)")
         db.execSQL("CREATE INDEX idx_items_mount ON items(mount_id)")
@@ -39,6 +42,11 @@ internal class TvLibraryDb(context: Context) :
         )
         db.execSQL(
             "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+        )
+        db.execSQL(
+            "CREATE TABLE scan_state (" +
+                "mount_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, " +
+                "status TEXT NOT NULL, updated_at INTEGER NOT NULL)"
         )
         db.execSQL(
             "CREATE TABLE scan_seen (" +
@@ -54,6 +62,23 @@ internal class TvLibraryDb(context: Context) :
                     "ON items(updated_at DESC, sort_idx ASC)"
             )
         }
+        if (old < 4) {
+            // generation/last_seen_at/scan_status：只加列不丢行；
+            // 旧行 generation=0、status=complete 视为已确认缓存。
+            runCatching { db.execSQL(
+                "ALTER TABLE items ADD COLUMN generation " +
+                    "INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL(
+                "ALTER TABLE items ADD COLUMN last_seen_at " +
+                    "INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL(
+                "ALTER TABLE items ADD COLUMN scan_status " +
+                    "TEXT NOT NULL DEFAULT 'complete'") }
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS scan_state (" +
+                    "mount_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, " +
+                    "status TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        }
         if (old < 3) {
             db.execSQL(
                 "CREATE TABLE IF NOT EXISTS scan_seen (" +
@@ -64,7 +89,7 @@ internal class TvLibraryDb(context: Context) :
 
     companion object {
         private const val DB_NAME = "bulusky_tv_library.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
 
         @Volatile
         private var instance: TvLibraryDb? = null
@@ -107,6 +132,70 @@ internal class TvLibraryDb(context: Context) :
                     "items", null, values,
                     SQLiteDatabase.CONFLICT_REPLACE
                 )
+                written++
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return written
+    }
+
+    /**
+     * 批次 upsert 与 seen 标记同一事务：崩溃/异常不留下
+     * “行已写但 seen 缺失”的中间态，完整收尾删未见行时
+     * 不会误删本批刚写入的行。
+     */
+    fun upsertBatchWithSeen(
+        items: List<TvMediaItem>, sortBase: Int, seenMountId: String?,
+        generation: Long = 0L
+    ): Int {
+        // 单事务上限 250 行（100-300 口径）：大批次拆分，
+        // 避免长事务锁库与崩溃整批丢失。
+        if (items.size > 250) {
+            var total = 0
+            items.chunked(250).forEachIndexed { idx, chunk ->
+                total += upsertBatchWithSeen(
+                    chunk, sortBase + idx * 250, seenMountId, generation)
+            }
+            return total
+        }
+        if (items.isEmpty()) return 0
+        val db = writableDatabase
+        if (seenMountId != null) ensureSeenTable(db)
+        var written = 0
+        db.beginTransaction()
+        try {
+            items.forEachIndexed { i, item ->
+                val enc = TvCrypto.encrypt(
+                    tvMediaItemToJson(item).toString()
+                )
+                if (enc.isEmpty()) return@forEachIndexed
+                val values = ContentValues().apply {
+                    put("id", item.id)
+                    put("mount_id", mountIdOf(item))
+                    put("sort_idx", sortBase + i)
+                    put("title", item.title)
+                    put("updated_at", item.updatedAt)
+                    put("payload_enc", enc)
+                    put("generation", if (generation > 0) generation else (seenMountId?.let { scanState(it)?.first } ?: 0L))
+                    put("last_seen_at", System.currentTimeMillis())
+                    put("scan_status", "scanning")
+                }
+                db.insertWithOnConflict(
+                    "items", null, values,
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+                if (seenMountId != null) {
+                    val seen = ContentValues().apply {
+                        put("id", item.id)
+                        put("mount_id", seenMountId)
+                    }
+                    db.insertWithOnConflict(
+                        "scan_seen", null, seen,
+                        SQLiteDatabase.CONFLICT_IGNORE
+                    )
+                }
                 written++
             }
             db.setTransactionSuccessful()
@@ -216,10 +305,90 @@ internal class TvLibraryDb(context: Context) :
         )
     }
 
-    fun beginScanSeen(mountId: String) {
+    /** 开始一轮扫描：generation+1、状态 scanning，与清 seen 同事务。 */
+    fun beginScanSeen(mountId: String): Long {
         val db = writableDatabase
         ensureSeenTable(db)
-        db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS scan_state (" +
+                "mount_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, " +
+                "status TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        var generation = 1L
+        db.beginTransaction()
+        try {
+            db.rawQuery(
+                "SELECT generation FROM scan_state WHERE mount_id=?",
+                arrayOf(mountId)).use { c ->
+                if (c.moveToFirst()) generation = c.getLong(0) + 1
+            }
+            val values = ContentValues().apply {
+                put("mount_id", mountId); put("generation", if (generation > 0) generation else (seenMountId?.let { scanState(it)?.first } ?: 0L))
+                put("status", "scanning")
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict(
+                "scan_state", null, values,
+                SQLiteDatabase.CONFLICT_REPLACE)
+            db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return generation
+    }
+
+    fun scanState(mountId: String): Pair<Long, String>? {
+        val db = writableDatabase
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS scan_state (" +
+                "mount_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, " +
+                "status TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        db.rawQuery(
+            "SELECT generation, status FROM scan_state WHERE mount_id=?",
+            arrayOf(mountId)).use { c ->
+            return if (c.moveToFirst()) {
+                c.getLong(0) to c.getString(1)
+            } else null
+        }
+    }
+
+    /**
+     * 原子收尾：删未见行（仅成功）+ 行状态 complete/partial +
+     * scan_state 终态同一事务提交；崩溃不留半收尾。
+     * 失败/取消只标 partial 并清 seen，旧行全保留。
+     */
+    fun finishScanAtomic(mountId: String, success: Boolean): Int {
+        val db = writableDatabase
+        ensureSeenTable(db)
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS scan_state (" +
+                "mount_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, " +
+                "status TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        var deleted = 0
+        db.beginTransaction()
+        try {
+            if (success) {
+                deleted = db.delete(
+                    "items",
+                    "mount_id=? AND id NOT IN " +
+                        "(SELECT id FROM scan_seen WHERE mount_id=?)",
+                    arrayOf(mountId, mountId))
+            }
+            val rowValues = ContentValues().apply {
+                put("scan_status", if (success) "complete" else "partial")
+            }
+            db.update("items", rowValues, "mount_id=?", arrayOf(mountId))
+            val state = ContentValues().apply {
+                put("status", if (success) "complete" else "partial")
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.update("scan_state", state, "mount_id=?", arrayOf(mountId))
+            db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return deleted
     }
 
     fun markSeen(mountId: String, ids: List<String>) {
@@ -247,13 +416,22 @@ internal class TvLibraryDb(context: Context) :
     fun deleteUnseenByMount(mountId: String): Int {
         val db = writableDatabase
         ensureSeenTable(db)
-        val deleted = db.delete(
-            "items",
-            "mount_id=? AND id NOT IN " +
-                "(SELECT id FROM scan_seen WHERE mount_id=?)",
-            arrayOf(mountId, mountId)
-        )
-        db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
+        // 删未见行与清 seen 同一事务：中途崩溃不留下
+        // seen 已清但旧行未删（或反之）的半收尾状态。
+        var deleted = 0
+        db.beginTransaction()
+        try {
+            deleted = db.delete(
+                "items",
+                "mount_id=? AND id NOT IN " +
+                    "(SELECT id FROM scan_seen WHERE mount_id=?)",
+                arrayOf(mountId, mountId)
+            )
+            db.delete("scan_seen", "mount_id=?", arrayOf(mountId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         return deleted
     }
 
