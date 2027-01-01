@@ -470,6 +470,39 @@ public struct HiddenPrivacyView: View {
 // 网络与缓存 / 更新与关于 / 支持与打赏. Hidden safety section stays hidden
 // (version row x5 within 3s; tvOS Menu x5 while the row is focused).
 
+/// tvOS has no Stepper/Slider: a focusable minus/value/plus row that really
+/// adjusts the bound value (remote-focusable buttons, bounds disable).
+private struct BuluskyValueAdjustRow: View {
+    var title: String
+    var valueText: String
+    var canDecrement: Bool
+    var canIncrement: Bool
+    var onDecrement: () -> Void
+    var onIncrement: () -> Void
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Text(title)
+            Spacer()
+            Button { onDecrement() } label: {
+                Image(systemName: "minus").frame(width: 44, height: 36)
+            }
+            .buttonStyle(BuluskyGlassButtonStyle())
+            .disabled(!canDecrement)
+            .accessibilityLabel("\(title)减少")
+            Text(valueText)
+                .font(.body.monospacedDigit())
+                .frame(minWidth: 72)
+            Button { onIncrement() } label: {
+                Image(systemName: "plus").frame(width: 44, height: 36)
+            }
+            .buttonStyle(BuluskyGlassButtonStyle())
+            .disabled(!canIncrement)
+            .accessibilityLabel("\(title)增加")
+        }
+    }
+}
+
 public struct BuluskySettingsView: View {
     @ObservedObject var state: BuluskyAppState
     var formFactor: BuluskyFormFactor = .phone
@@ -571,10 +604,21 @@ public struct BuluskySettingsView: View {
     private var subscriptionSection: some View {
         Section("订阅与节目单") {
             NavigationLink("直播订阅") { SubscriptionManagerView(state: state) }
+            #if os(tvOS)
+            BuluskyValueAdjustRow(
+                title: "自动更新间隔",
+                valueText: "\(state.subscriptionRefreshHours) 小时",
+                canDecrement: state.subscriptionRefreshHours > 1,
+                canIncrement: state.subscriptionRefreshHours < 48,
+                onDecrement: { state.subscriptionRefreshHours = max(1, state.subscriptionRefreshHours - 1) },
+                onIncrement: { state.subscriptionRefreshHours = min(48, state.subscriptionRefreshHours + 1) }
+            )
+            #else
             Stepper(
                 "自动更新间隔：\(state.subscriptionRefreshHours) 小时",
                 value: $state.subscriptionRefreshHours, in: 1...48
             )
+            #endif
             Text("更新失败保留旧列表，不清空频道。")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -607,9 +651,13 @@ public struct BuluskySettingsView: View {
     private var audioSubtitleSection: some View {
         Section("声音与字幕") {
             #if os(tvOS)
-            Stepper(
-                "默认音量：\(Int(state.defaultVolume * 100))%",
-                value: $state.defaultVolume, in: 0...1, step: 0.1
+            BuluskyValueAdjustRow(
+                title: "默认音量",
+                valueText: "\(Int((state.defaultVolume * 100).rounded()))%",
+                canDecrement: state.defaultVolume > 0,
+                canIncrement: state.defaultVolume < 1,
+                onDecrement: { state.defaultVolume = max(0, ((state.defaultVolume - 0.1) * 10).rounded() / 10) },
+                onIncrement: { state.defaultVolume = min(1, ((state.defaultVolume + 0.1) * 10).rounded() / 10) }
             )
             #else
             HStack {
@@ -646,9 +694,13 @@ public struct BuluskySettingsView: View {
                 }
             }
             #if os(tvOS)
-            Stepper(
-                "玻璃强度：\(Int(state.glassIntensity * 100))%",
-                value: $state.glassIntensity, in: 0...1, step: 0.1
+            BuluskyValueAdjustRow(
+                title: "玻璃强度",
+                valueText: "\(Int((state.glassIntensity * 100).rounded()))%",
+                canDecrement: state.glassIntensity > 0,
+                canIncrement: state.glassIntensity < 1,
+                onDecrement: { state.glassIntensity = max(0, ((state.glassIntensity - 0.1) * 10).rounded() / 10) },
+                onIncrement: { state.glassIntensity = min(1, ((state.glassIntensity + 0.1) * 10).rounded() / 10) }
             )
             #else
             HStack {

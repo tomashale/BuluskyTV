@@ -69,9 +69,18 @@ struct MacWorkspaceView: View {
     @State private var hoveredGroupKey: String?
     @State private var isDropTargeted = false
 
+    // SwiftUI List single selection must be optional; keep the workspace
+    // section non-optional so the detail pane never loses its page.
+    private var listSelection: Binding<MacSection?> {
+        Binding(
+            get: { section },
+            set: { if let value = $0 { section = value } }
+        )
+    }
+
     var body: some View {
         NavigationSplitView {
-            List(selection: $section) {
+            List(selection: listSelection) {
                 Section {
                     // Letters kept on desktop, inline in the sidebar row:
                     // no tray and no independent top-bar height.

@@ -165,17 +165,14 @@ public enum BuluskyDisplayMatching {
             guard let window = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene }).first?.windows.first else { return }
             let tracks = try? await playerItem.asset.loadTracks(withMediaType: .video)
-            let rate = tracks?.first?.nominalFrameRate ?? 0
-            guard rate > 0 else { return }
-            var range: AVDisplayCriteria.DynamicRange = .standard
-            if let desc = tracks?.first?.formatDescriptions.first {
-                let ext = CMFormatDescriptionGetExtensions(desc) as? [String: Any] ?? [:]
-                let transfer = (ext[kCMFormatDescriptionExtension_TransferFunction as String] as? String) ?? ""
-                if transfer.contains("PQ") || transfer.contains("2084") { range = .dolbyVision }
-                else if transfer.contains("HLG") || transfer.contains("2100") { range = .hlg }
-            }
+            guard let track = tracks?.first else { return }
+            let rate = track.nominalFrameRate
+            // Real tvOS 17 signature: the format description itself carries
+            // the dynamic range (SDR/HDR10/HLG/Dolby Vision). Without one
+            // there is nothing truthful to request, so stay a no-op.
+            guard rate > 0, let desc = track.formatDescriptions.first else { return }
             window.avDisplayManager.preferredDisplayCriteria =
-                AVDisplayCriteria(refreshRate: rate, dynamicRange: range)
+                AVDisplayCriteria(refreshRate: rate, formatDescription: desc)
         }
         #endif
     }
@@ -362,7 +359,14 @@ public struct BuluskyDiagnosticsExportView: View {
                 Text(text).font(.system(.footnote, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            #if os(tvOS)
+            // tvOS has no ShareLink / share sheet; show the text read-only
+            // instead of a dead export button.
+            Text("tvOS 无系统分享通道，诊断文本仅供本机查看；需要导出请在手机/电脑端打开同一页面。")
+                .font(.footnote).foregroundStyle(.secondary)
+            #else
             ShareLink(item: text) { Label("导出诊断", systemImage: "square.and.arrow.up") }
+            #endif
         }
         .padding()
     }
