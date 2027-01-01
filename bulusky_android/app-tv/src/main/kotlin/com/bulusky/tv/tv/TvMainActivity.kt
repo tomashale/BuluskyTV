@@ -121,6 +121,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -10746,6 +10747,7 @@ private fun TvSplashIntroOverlay(logoStyle: String, onFinished: () -> Unit) {
                 Image(
                     painter = painterResource(id = logoRes),
                     contentDescription = if (index == 0) "Bulusky" else null,
+                    filterQuality = FilterQuality.High,
                     modifier = Modifier.fillMaxWidth()
                         .graphicsLayer { this.alpha = alpha }
                         .drawWithContent {
@@ -11152,6 +11154,7 @@ private fun TvMainTopBar(
                 }
             ),
             contentDescription = "Bulusky",
+                    filterQuality = FilterQuality.High,
             modifier = Modifier.height(34.dp)
         )
         // 导航页签直接悬浮在连续背景上：无整组药丸底托/色带（旧版右侧
