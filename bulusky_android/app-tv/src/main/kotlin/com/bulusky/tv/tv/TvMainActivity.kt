@@ -3827,7 +3827,7 @@ private fun TvLiveExperienceScreen(
     ): Triple<List<TvChannelItem>?, String?, String> {
         // 同源互斥：全量/单源/管理拉取并发时串行，防覆盖竞态。
         return TvSubscriptionLocks.withLock(sub.id) {
-            fetchSourceChannelsLocked(sub, trigger)
+            this@TvMainActivity.fetchSourceChannelsLocked(sub, trigger)
         }
     }
 
