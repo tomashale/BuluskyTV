@@ -275,7 +275,7 @@ public struct VersionAndUpdateCard: View {
     private func openDownloaded(_ file: URL) {
         #if os(macOS)
         NSWorkspace.shared.activateFileViewerSelecting([file])
-        #elseif canImport(UIKit)
+        #elseif os(iOS)
         guard let scene = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene }).first,
               let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController else {
@@ -289,6 +289,8 @@ public struct VersionAndUpdateCard: View {
             )
         }
         root.present(sheet, animated: true)
+        #elseif os(tvOS)
+        checkMessage = "已下载：\(file.lastPathComponent)，tvOS 请通过电脑侧载安装"
         #endif
     }
 

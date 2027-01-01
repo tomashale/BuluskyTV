@@ -170,7 +170,8 @@ public enum BuluskyDisplayMatching {
             // Real tvOS 17 signature: the format description itself carries
             // the dynamic range (SDR/HDR10/HLG/Dolby Vision). Without one
             // there is nothing truthful to request, so stay a no-op.
-            guard rate > 0, let desc = track.formatDescriptions.first else { return }
+            guard rate > 0, let raw = track.formatDescriptions.first, CFGetTypeID(raw as CFTypeRef) == CMFormatDescriptionGetTypeID() else { return }
+            let desc = raw as! CMFormatDescription
             window.avDisplayManager.preferredDisplayCriteria =
                 AVDisplayCriteria(refreshRate: rate, formatDescription: desc)
         }
