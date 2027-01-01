@@ -299,7 +299,10 @@ jobs:
           (cd "$(dirname "$INSTALL_SH")" && PREFIX=/tmp/xcodegen-prefix sh ./install.sh)
           if [ ! -d /tmp/xcodegen-prefix/share/xcodegen/SettingPresets ]; then
             mkdir -p /tmp/xcodegen-prefix/share/xcodegen
-            cp -R "$(dirname "$INSTALL_SH")/share/SettingPresets" /tmp/xcodegen-prefix/share/xcodegen/
+            PRESETS_SRC="$(find /tmp/xcodegen -type d -name SettingPresets | head -1)"
+            if [ -z "$PRESETS_SRC" ]; then echo 'SettingPresets not found in xcodegen zip, tree:'; find /tmp/xcodegen -maxdepth 4 | head -100; exit 1; fi
+            echo "SettingPresets found at: $PRESETS_SRC"
+            cp -R "$PRESETS_SRC" /tmp/xcodegen-prefix/share/xcodegen/
           fi
           test -x /tmp/xcodegen-prefix/bin/xcodegen
           test -d /tmp/xcodegen-prefix/share/xcodegen/SettingPresets
