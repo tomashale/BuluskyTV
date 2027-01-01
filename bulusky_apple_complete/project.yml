@@ -96,6 +96,8 @@ targets:
     - path: Apps/macOS
     - path: Apps/Shared
     - path: Assets.xcassets
+      excludes:
+      - AppIcon.brandassets/**
     - path: PrivacyInfo.xcprivacy
     info:
       path: Apps/macOS/Info.plist
@@ -114,6 +116,15 @@ targets:
       product: BuluskyAppleShared
     - package: VLCKit
       product: VLCKit
+      embed: true
+      codeSign: false
+    preBuildScripts:
+    - name: Bulusky mac diagnostics
+      script: |
+        echo "BULUSKY-DIAG ARCHS=$ARCHS VALID_ARCHS=$VALID_ARCHS SDK=$SDK_NAME CONFIG=$CONFIGURATION CODE_SIGNING_ALLOWED=$CODE_SIGNING_ALLOWED"
+        echo "BULUSKY-DIAG SRCROOT=$SRCROOT BUILD_DIR=$BUILD_DIR"
+        find "$BUILD_DIR/../.." -path '*VLCKit*' -name '*.xcframework' -maxdepth 8 2>/dev/null | head -5 | while read f; do echo "BULUSKY-DIAG XCF $f"; ls "$f"; done
+        find "$SRCROOT/Assets.xcassets" -maxdepth 2 -print
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bulusky.tv.macos
