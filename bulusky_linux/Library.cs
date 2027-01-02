@@ -42,7 +42,7 @@ public static class MountKinds
     public static readonly Spec[] All =
     {
         new("WebDAV", "WebDAV", "DAV", "https", 0, false,
-            "填服务器地址即可，路径默认 /dav，填了其他路径会按你填的识别。"),
+            "填服务器地址即可，路径选填：留空先探测根目录，再探测 /dav；填了路径按你填的识别，不会被改写。"),
         new("Emby", "Emby", "Emby", "http", 8096, false,
             "Emby 默认端口 8096，只填主机地址会自动补齐。"),
         new("Jellyfin", "Jellyfin", "Jelly", "http", 8096, false,
@@ -84,8 +84,9 @@ public static class MountUrlDefaults
         if (!hasExplicitPort && spec.DefaultPort > 0 &&
             (!hadScheme || uri.Scheme.Equals(spec.DefaultScheme, StringComparison.OrdinalIgnoreCase)))
             builder.Port = spec.DefaultPort;
-        if (kind == "WebDAV" && (builder.Path is "" or "/"))
-            builder.Path = "/dav";
+        // WebDAV path optional (2027-01-01): never default /dav.
+        // Empty stays empty; ResolveBaseAsync probes root then /dav;
+        // an explicit path always wins.
         return builder.Uri.ToString().TrimEnd('/');
     }
 }
@@ -237,6 +238,20 @@ public static class LibraryLogic
         return kept.Count == 0 ? head : head + "?" + string.Join("&", kept);
     }
 
+    /// <summary>Escape a playback URL for LibVLC: Chinese/spaces/
+    /// brackets percent-encoded, existing %XX preserved, query kept.</summary>
+    public static string EscapeUrlForPlayback(string url)
+    {
+        if (string.IsNullOrEmpty(url) ||
+            !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https"))
+            return url ?? "";
+        var segments = uri.AbsolutePath.Split('/');
+        for (var i = 0; i < segments.Length; i++)
+            segments[i] = Uri.EscapeDataString(Uri.UnescapeDataString(segments[i]));
+        return new UriBuilder(uri) { Path = string.Join("/", segments) }.Uri.AbsoluteUri;
+    }
+
     /// <summary>Identity of an item inside its mount: same address = same
     /// item. Same title at different addresses is NOT merged (v20).</summary>
     public static string ItemKey(MediaItem item) =>
@@ -355,8 +370,8 @@ public static class WebDavClient
 {
     public sealed record Entry(string Href, bool IsDirectory, string DisplayName);
 
-    private const int MaxItems = 20000;
-    private const int MaxDirs = 4000;
+    // No item/dir caps: tens-of-thousands libraries must not truncate.
+    // Batches incremental; Complete=false only on real failures.
 
     public static IReadOnlyList<Entry> ParsePropfind(string xml)
     {
@@ -394,14 +409,12 @@ public static class WebDavClient
         var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         queue.Enqueue((baseUrl, 0));
         seenDirs.Add(baseUrl.TrimEnd('/'));
-        var visited = 0;
         var complete = true;
+        var lastBatchCount = 0;
         while (queue.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
-            if (items.Count >= MaxItems || visited >= MaxDirs) { complete = false; break; }
             var (url, depth) = queue.Dequeue();
-            visited++;
             List<Entry> entries;
             try
             {
@@ -425,7 +438,7 @@ public static class WebDavClient
                 if (entry.IsDirectory)
                 {
                     var dirUrl = absolute.TrimEnd('/') + "/";
-                    if (depth < 6 && seenDirs.Add(dirUrl.TrimEnd('/')))
+                    if (seenDirs.Add(dirUrl.TrimEnd('/'))) // no depth cap; seenDirs stops cycles
                         queue.Enqueue((dirUrl, depth + 1));
                     continue;
                 }
@@ -465,11 +478,15 @@ public static class WebDavClient
                 }
                 items.Add(item);
                 added = true;
-                if (items.Count >= MaxItems) { complete = false; break; }
             }
-            if (added) onBatch?.Invoke(new List<MediaItem>(items));
+            if (added && items.Count - lastBatchCount >= 500)
+            {
+                lastBatchCount = items.Count;
+                onBatch?.Invoke(new List<MediaItem>(items));
+            }
         }
         if (queue.Count > 0) complete = false;
+        onBatch?.Invoke(new List<MediaItem>(items));
         return new ScanResult(LibraryLogic.Dedupe(items), complete);
     }
 
@@ -489,6 +506,7 @@ public static class WebDavClient
             ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
         {
             if (!Uri.TryCreate(entered, UriKind.Absolute, out var uri)) throw;
+            if (uri.AbsolutePath.Trim('/').Length > 0) throw; // explicit path wins, no probing around it
             var candidates = new List<string>
             {
                 $"{uri.Scheme}://{uri.Authority}/dav/",
@@ -516,9 +534,10 @@ public static class WebDavClient
 
     private static string Resolve(string baseUrl, string href)
     {
-        if (href.StartsWith("http", StringComparison.OrdinalIgnoreCase)) return href;
-        var origin = new Uri(baseUrl);
-        return new Uri(origin, href).ToString();
+        if (href.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            return LibraryLogic.EscapeUrlForPlayback(href);
+        return LibraryLogic.EscapeUrlForPlayback(
+            new Uri(new Uri(baseUrl), href).AbsoluteUri);
     }
 
     private static HttpRequestMessage Request(
@@ -680,7 +699,7 @@ public static class EmbyClient
         var items = new List<MediaItem>();
         const int pageSize = 500;
         var total = int.MaxValue;
-        while (items.Count < total && items.Count < 20000)
+        while (items.Count < total)
         {
             ct.ThrowIfCancellationRequested();
             var url = $"{session.ServerUrl}/Users/{session.UserId}/Items?Recursive=true" +
@@ -698,7 +717,7 @@ public static class EmbyClient
             onBatch?.Invoke(new List<MediaItem>(items));
             if (page.Count < pageSize && total == int.MaxValue) break;
         }
-        var complete = items.Count >= total || (total == int.MaxValue && items.Count < 20000);
+        var complete = items.Count >= total || total == int.MaxValue;
         return new ScanResult(LibraryLogic.Dedupe(items), complete);
     }
 
@@ -782,7 +801,6 @@ public static class LocalLibrary
                 var name = Path.GetFileName(file);
                 if (!LibraryLogic.IsVideo(name)) continue;
                 if (LibraryLogic.IsPromoName(name)) continue;
-                if (items.Count >= 20000) { complete = false; break; }
                 var (title, year) = LibraryLogic.CleanTitle(name);
                 var item = new MediaItem
                 {
@@ -808,7 +826,7 @@ public static class LocalLibrary
                     catch { /* keep filename info */ }
                 }
                 items.Add(item);
-                if (items.Count % 200 == 0)
+                if (items.Count % 1000 == 0)
                     onBatch?.Invoke(new List<MediaItem>(items));
             }
             onBatch?.Invoke(new List<MediaItem>(items));

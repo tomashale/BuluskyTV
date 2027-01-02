@@ -52,21 +52,47 @@ public partial class MainWindow
     private string _updateStatus = "";
     private UpdateLogic.ReleaseAsset? _pendingUpdateAsset;
 
-    /// <summary>Eight settings categories in the confirmed order. Security
-    /// &amp; privacy is NOT a category: it stays hidden until F9 x5.</summary>
+    /// <summary>Nine categories, same names/order as Android baseline
+    /// (TVBUS between 声音与字幕 and 主题). Desktop form: category
+    /// list in left rail, one category at a time on the right.
+    /// Security &amp; privacy is NOT a category: hidden until F9 x5.</summary>
+    internal static readonly string[] SettingsCategories =
+    {
+        "播放与画质", "订阅与节目单", "影视库与网盘", "声音与字幕",
+        "TVBUS", "主题", "网络与缓存", "更新与关于", "支持与打赏",
+    };
+
     private void BuildSettingsPage()
     {
-        PagePanel.Children.Add(HeaderRow("设置", "全部设置都在这一页"));
-        BuildPlaybackSettings();      // 1 播放与画质 (+ desktop shortcuts)
-        BuildSubscriptionSettings();  // 2 订阅与节目单
-        BuildMountSettings();         // 3 影视库与网盘
-        BuildSyncSettings();          //   (LAN QR sync lives with mounts)
-        BuildSoundSettings();         // 4 声音与字幕
-        BuildAppearanceSettings();    // 5 主题
-        BuildNetworkCacheSettings();  // 6 网络与缓存
-        BuildUpdateAboutSettings();   // 7 更新与关于
-        BuildDonationSettings();      // 8 支持与打赏
+        PagePanel.Children.Add(HeaderRow("设置", _settingsCategory));
+        switch (_settingsCategory)
+        {
+            case "播放与画质": BuildPlaybackSettings(); break;
+            case "订阅与节目单": BuildSubscriptionSettings(); break;
+            case "影视库与网盘":
+                BuildMountSettings();
+                BuildSyncSettings();
+                break;
+            case "声音与字幕": BuildSoundSettings(); break;
+            case "TVBUS": BuildTvbusSettings(); break;
+            case "主题": BuildAppearanceSettings(); break;
+            case "网络与缓存": BuildNetworkCacheSettings(); break;
+            case "更新与关于": BuildUpdateAboutSettings(); break;
+            case "支持与打赏": BuildDonationSettings(); break;
+            default: BuildPlaybackSettings(); break;
+        }
         if (_privacy.SectionRevealed) BuildPrivacySettings();
+    }
+
+    private void BuildTvbusSettings()
+    {
+        var panel = Section("TVBUS");
+        panel.Children.Add(Txt(
+            "Linux 端暂未提供 TVBUS 组件，tvbus:// 地址当前不能播放，也不会被当作普通地址打开。",
+            14, color: SubFg()));
+        panel.Children.Add(Txt(
+            "风险说明：TVBUS 是 P2P 传输，开启后会暴露你的公网 IP、占用上行流量并连接未知节点，可能不稳定或造成损失。任何平台的开启都需要你明确授权，不会预先勾选。",
+            13, color: SubFg()));
     }
 
     private void BuildSubscriptionSettings()

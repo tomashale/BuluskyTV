@@ -98,8 +98,22 @@ public partial class MainWindow
                 break;
             case "Settings":
                 RailPanel.Children.Add(Txt("设置", 15, bold: true, AccentFg()));
-                InfoTitle.Text = "全部设置";
-                InfoText.Text = "播放与画质、订阅与节目单、影视库与网盘、声音与字幕、主题、网络与缓存、更新与关于、支持与打赏。";
+                foreach (var category in SettingsCategories)
+                {
+                    var captured = category;
+                    var button = Btn(category, () =>
+                    {
+                        _settingsCategory = captured;
+                        BuildRail();
+                        BuildPage();
+                    });
+                    button.HorizontalAlignment = HorizontalAlignment.Stretch;
+                    button.HorizontalContentAlignment = HorizontalAlignment.Left;
+                    if (category == _settingsCategory) button.FontWeight = FontWeight.Bold;
+                    RailPanel.Children.Add(button);
+                }
+                InfoTitle.Text = _settingsCategory;
+                InfoText.Text = "左侧选择分类，右侧只显示这一类设置。";
                 break;
         }
     }
@@ -215,6 +229,7 @@ public partial class MainWindow
         card.PointerEntered += (_, _) => OnChannelHover(channel);
         card.PointerExited += (_, _) => OnChannelHoverExit(channel);
         card.PointerPressed += (_, _) => PlayChannel(channel);
+        MakeFocusable(card, () => PlayChannel(channel));
         return card;
     }
 
@@ -573,6 +588,7 @@ public partial class MainWindow
         };
         card.PointerExited += (_, _) => SetBackdrop(null);
         card.PointerPressed += (_, _) => OpenDetail(item);
+        MakeFocusable(card, () => OpenDetail(item));
         return card;
     }
 
@@ -650,6 +666,7 @@ public partial class MainWindow
             Cursor = new Cursor(StandardCursorType.Hand),
         };
         row.PointerPressed += (_, _) => onClick();
+        MakeFocusable(row, onClick);
         return row;
     }
 

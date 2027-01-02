@@ -283,9 +283,21 @@ Check("ZSpace host gets http 8021",
 Check("explicit port/path never overwritten",
     MountUrlDefaults.Normalize("FnOS", "http://192.168.1.20:9000/custom")
         == "http://192.168.1.20:9000/custom");
-Check("WebDAV bare host defaults to /dav",
+Check("WebDAV bare host keeps empty path (no /dav default)",
     MountUrlDefaults.Normalize("WebDAV", "dav.example.com")
+        == "https://dav.example.com");
+Check("WebDAV explicit path preserved",
+    MountUrlDefaults.Normalize("WebDAV", "https://dav.example.com/custom")
+        == "https://dav.example.com/custom");
+Check("WebDAV explicit /dav preserved",
+    MountUrlDefaults.Normalize("WebDAV", "dav.example.com/dav")
         == "https://dav.example.com/dav");
+Check("playback URL escapes Chinese and spaces",
+    LibraryLogic.EscapeUrlForPlayback("https://nas.example/电影/测试 影片 (2024).mkv")
+        == "https://nas.example/%E7%94%B5%E5%BD%B1/%E6%B5%8B%E8%AF%95%20%E5%BD%B1%E7%89%87%20%282024%29.mkv");
+Check("playback URL keeps existing escapes",
+    LibraryLogic.EscapeUrlForPlayback("https://nas.example/%E7%94%B5%E5%BD%B1/a%20b.mkv?static=true")
+        == "https://nas.example/%E7%94%B5%E5%BD%B1/a%20b.mkv?static=true");
 Check("junk title filtered to folder name",
     LibraryLogic.DisplayTitle(new MediaItem
     {

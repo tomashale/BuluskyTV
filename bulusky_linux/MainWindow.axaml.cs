@@ -9,7 +9,10 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using LibVLCSharp.Shared;
+using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace Bulusky.Linux;
 
@@ -37,6 +40,7 @@ public partial class MainWindow : Window
     private string _page = "Live"; // Live | Library | Favorites | Search | Settings
     private string _category = "全部";
     private string _mountFilter = "";
+    private string _settingsCategory = "播放与画质";
     private string _searchQuery = "";
     private string _searchKind = "全部"; // 全部 | 直播 | 影视
     private string _searchYear = "";
@@ -100,6 +104,7 @@ public partial class MainWindow : Window
     {
         try
         {
+            RegisterLibVlcResolver();
             Core.Initialize();
             _libVlc = new LibVLC();
             _player = new MediaPlayer(_libVlc) { Volume = Math.Clamp(_settings.Volume, 0, 100) };
@@ -114,6 +119,25 @@ public partial class MainWindow : Window
             StatusText.Text = "播放组件未就绪：请先安装系统播放组件（Ubuntu 执行 sudo apt install vlc）后重启";
         }
         VolumeSlider.Value = Math.Clamp(_settings.Volume, 0, 100);
+    }
+
+
+    private static int _libVlcResolverRegistered;
+
+    // Ubuntu's vlc package ships libvlc.so.5 only (libvlc.so is the -dev
+    // symlink), while LibVLCSharp P/Invokes "libvlc". Map it explicitly;
+    // other distros fall through to the default loader unchanged.
+    private static void RegisterLibVlcResolver()
+    {
+        if (Interlocked.Exchange(ref _libVlcResolverRegistered, 1) != 0) return;
+        NativeLibrary.SetDllImportResolver(typeof(Core).Assembly, (name, assembly, path) =>
+        {
+            if (name != "libvlc") return IntPtr.Zero;
+            foreach (var candidate in new[] { "libvlc.so.5", "libvlc.so" })
+                if (NativeLibrary.TryLoad(candidate, assembly, path, out var handle))
+                    return handle;
+            return IntPtr.Zero;
+        });
     }
 
     private void WireChrome()
@@ -187,13 +211,14 @@ public partial class MainWindow : Window
             SplashIcon.RenderTransform = new ScaleTransform(scale, scale);
             for (var i = 0; i < letters.Length; i++)
                 letters[i].Opacity = Math.Clamp((t - (6 + i * 2)) / 3.0, 0, 1);
-            SplashHint.Opacity = Math.Clamp((t - 22) / 4.0, 0, 1);
-            if (t > 30) // hold, then fade out; ~1.8s total
-                SplashOverlay.Opacity = Math.Max(0, 1 - (t - 30) / 6.0);
-            if (t >= 36) EndSplash();
+            SplashHint.Opacity = Math.Clamp((t - 20) / 4.0, 0, 1);
+            if (t > 24) // brief hold, fade; ~1.5s total, never blocks browsing
+                SplashOverlay.Opacity = Math.Max(0, 1 - (t - 24) / 6.0);
+            if (t >= 30) EndSplash();
         };
-        _splashTimer.Start();
+        Opened += (_, _) => { if (SplashOverlay.IsVisible) _splashTimer.Start(); };
         SplashOverlay.PointerPressed += (_, _) => EndSplash();
+        KeyDown += (_, _) => { if (SplashOverlay.IsVisible) EndSplash(); };
     }
 
     private void EndSplash()
@@ -576,7 +601,7 @@ public partial class MainWindow : Window
         if (_currentChannel is null || _libVlc is null || _player is null) return;
         StopPreview();
         var route = _currentChannel.Routes[_routeIndex];
-        using var media = new Media(_libVlc, new Uri(route.Url));
+        using var media = new Media(_libVlc, new Uri(LibraryLogic.EscapeUrlForPlayback(route.Url)));
         foreach (var option in PlaybackLogic.MediaOptions(
                      route, _softDecodeAttempt, PlaybackLogic.BufferMs(_settings), "", ""))
             media.AddOption(option);
@@ -598,7 +623,7 @@ public partial class MainWindow : Window
         var isLocal = !playUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase);
         using var media = isLocal
             ? new Media(_libVlc, playUrl, FromType.FromPath)
-            : new Media(_libVlc, new Uri(playUrl));
+            : new Media(_libVlc, new Uri(LibraryLogic.EscapeUrlForPlayback(playUrl)));
         var pseudo = new Channel(
             LibraryLogic.DisplayTitle(_currentMedia), "", "", _currentMedia.Url);
         // WebDAV playback credentials via LibVLC options (401 fix); the
@@ -816,7 +841,7 @@ public partial class MainWindow : Window
         try
         {
             var route = channel.Routes[0];
-            using var media = new Media(_libVlc, new Uri(route.Url));
+            using var media = new Media(_libVlc, new Uri(LibraryLogic.EscapeUrlForPlayback(route.Url)));
             foreach (var option in PlaybackLogic.MediaOptions(
                          route, softDecode: true, bufferMs: 800, "", ""))
                 media.AddOption(option);
@@ -869,6 +894,20 @@ public partial class MainWindow : Window
         // Don't steal keys while typing in a text box (except Escape/F-keys).
         if (FocusManager?.GetFocusedElement() is TextBox && e.Key < Key.F1) return;
 
+        // Arrow-key spatial focus (keyboard/remote equivalence).
+        if (e.Key is Key.Left or Key.Right or Key.Up or Key.Down &&
+            FocusManager?.GetFocusedElement() is not Slider and not TextBox && !_isPlayingUi)
+        {
+            if (MoveFocusSpatial(e.Key)) e.Handled = true;
+            return;
+        }
+        if (e.Key is Key.Enter or Key.Space &&
+            FocusManager?.GetFocusedElement() is Border { Tag: Action activate })
+        {
+            activate();
+            e.Handled = true;
+            return;
+        }
         var action = _settings.Shortcuts
             .FirstOrDefault(kv => Enum.TryParse<Key>(kv.Value, out var key) && key == e.Key).Key;
         if (action is null) return;
@@ -885,6 +924,69 @@ public partial class MainWindow : Window
         }
         if (_isPlayingUi) ShowControls();
         e.Handled = true;
+    }
+
+    internal Border MakeFocusable(Border card, Action activate)
+    {
+        card.Focusable = true;
+        card.Tag = activate;
+        var normal = card.BorderBrush;
+        var normalThickness = card.BorderThickness;
+        card.GotFocus += (_, _) =>
+        {
+            card.BorderBrush = AccentFg();
+            card.BorderThickness = new Thickness(2);
+        };
+        card.LostFocus += (_, _) =>
+        {
+            card.BorderBrush = normal;
+            card.BorderThickness = normalThickness;
+        };
+        return card;
+    }
+
+    private bool MoveFocusSpatial(Key key)
+    {
+        var candidates = new List<(Control Control, Rect Bounds)>();
+        foreach (var visual in this.GetVisualDescendants())
+        {
+            if (visual is not Control control || !control.Focusable ||
+                !control.IsVisible || !control.IsEnabled)
+                continue;
+            var origin = control.TranslatePoint(new Point(0, 0), this);
+            if (origin is null) continue;
+            var bounds = new Rect(origin.Value, control.Bounds.Size);
+            if (bounds.Width <= 0 || bounds.Height <= 0) continue;
+            var ancestor = control.Parent as Control;
+            var hidden = false;
+            while (ancestor is not null)
+            {
+                if (!ancestor.IsVisible) { hidden = true; break; }
+                ancestor = ancestor.Parent as Control;
+            }
+            if (!hidden) candidates.Add((control, bounds));
+        }
+        if (candidates.Count == 0) return false;
+        var focused = FocusManager?.GetFocusedElement() as Control;
+        var current = candidates.FirstOrDefault(c => c.Control == focused);
+        if (current.Control is null) return candidates[0].Control.Focus();
+        var from = current.Bounds.Center;
+        (Control Control, double Score)? best = null;
+        foreach (var (control, bounds) in candidates)
+        {
+            if (control == focused) continue;
+            var dx = bounds.Center.X - from.X;
+            var dy = bounds.Center.Y - from.Y;
+            var primary = key switch
+            {
+                Key.Left => -dx, Key.Right => dx, Key.Up => -dy, _ => dy,
+            };
+            if (primary <= 4) continue;
+            var secondary = key is Key.Left or Key.Right ? Math.Abs(dy) : Math.Abs(dx);
+            var score = primary + secondary * 2.5;
+            if (best is null || score < best.Value.Score) best = (control, score);
+        }
+        return best is not null && best.Value.Control.Focus();
     }
 
     private void StepChannel(int delta)
