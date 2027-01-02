@@ -301,7 +301,7 @@ private data class ActivePinPrompt(
     val targetGroup: String? = null
 )
 
-private val XMLTV_OFFSET_REGEX = Regex("([+-])(\d{2})(\d{2})")
+private val XMLTV_OFFSET_REGEX = Regex("([+-])(\\d{2})(\\d{2})")
 
 class TvMainActivity : ComponentActivity() {
     private var onStepChannel: ((Int) -> Unit)? = null
@@ -8854,7 +8854,7 @@ private fun TvLiveExperienceScreen(
                                             ) {
                                                 Modifier.focusRequester(
                                                     liveMenuFirstFocus
-                                                ).then(realFocusTracker(\"liveMenuFirst\"))
+                                                ).then(realFocusTracker("liveMenuFirst"))
                                             } else Modifier,
                                             onClick = {
                                                 applyTrackSelection(
@@ -8885,7 +8885,7 @@ private fun TvLiveExperienceScreen(
                                         modifier = if (idx == 0) {
                                             Modifier.focusRequester(
                                                 liveMenuFirstFocus
-                                            ).then(realFocusTracker(\"liveMenuFirst\"))
+                                            ).then(realFocusTracker("liveMenuFirst"))
                                         } else Modifier,
                                         onClick = {
                                             runCatching {
@@ -8927,7 +8927,7 @@ private fun TvLiveExperienceScreen(
                                             modifier = if (index == 0) {
                                                 Modifier.focusRequester(
                                                     liveMenuFirstFocus
-                                                ).then(realFocusTracker(\"liveMenuFirst\"))
+                                                ).then(realFocusTracker("liveMenuFirst"))
                                             } else Modifier,
                                             onClick = {
                                                 if (!isCurrent) {
@@ -8955,7 +8955,7 @@ private fun TvLiveExperienceScreen(
                                 modifier = if (!panelHasFirstItem) {
                                     Modifier.focusRequester(
                                         liveMenuFirstFocus
-                                    ).then(realFocusTracker(\"liveMenuFirst\"))
+                                    ).then(realFocusTracker("liveMenuFirst"))
                                 } else Modifier,
                                 onClick = {
                                     liveMenu = null
@@ -12085,14 +12085,15 @@ private fun TvMountQrImportScreen(
                         qrBitmap = tvQrBitmapPeek(current.qrContent)
                             ?: tvQrBitmapCached(current.qrContent)
                     }
-                    if (qrBitmap != null) {
+                    val qrBmp = qrBitmap
+                    if (qrBmp != null) {
                         Box(
                             modifier = Modifier.clip(RoundedCornerShape(16.dp))
                                 .background(Color.White)
                                 .padding(14.dp)
                         ) {
                             Image(
-                                bitmap = qrBitmap.asImageBitmap(),
+                                bitmap = qrBmp.asImageBitmap(),
                                 contentDescription = "挂载添加二维码",
                                 modifier = Modifier.size(196.dp)
                             )

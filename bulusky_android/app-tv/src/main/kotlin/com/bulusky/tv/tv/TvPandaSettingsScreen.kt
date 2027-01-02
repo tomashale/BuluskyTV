@@ -1003,9 +1003,10 @@ private fun SubscriptionContent(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (qrBitmap != null) {
+                val qrBmp = qrBitmap
+                if (qrBmp != null) {
                     Image(
-                        bitmap = qrBitmap.asImageBitmap(),
+                        bitmap = qrBmp.asImageBitmap(),
                         contentDescription = "扫码添加订阅二维码，确认键放大",
                         modifier = Modifier.fillMaxSize().padding(12.dp)
                     )
@@ -1584,7 +1585,8 @@ private fun SubscriptionContent(
             }
         )
     }
-    if (qrEnlarged && qrBitmap != null) {
+    val qrEnlargedBmp = qrBitmap
+    if (qrEnlarged && qrEnlargedBmp != null) {
         val closeFocus = remember { FocusRequester() }
         Dialog(onDismissRequest = { qrEnlarged = false }) {
             TvDialogInitialFocus(closeFocus)
@@ -1603,7 +1605,7 @@ private fun SubscriptionContent(
                         .background(Color.White)
                 ) {
                     Image(
-                        bitmap = qrBitmap.asImageBitmap(),
+                        bitmap = qrEnlargedBmp.asImageBitmap(),
                         contentDescription = "扫码添加订阅二维码（放大）",
                         modifier = Modifier.fillMaxSize().padding(18.dp)
                     )
@@ -4847,7 +4849,8 @@ fun TvPandaSettingsScreen(
                                         modifier = Modifier.width(640.dp)
                                     )
                                     Spacer(modifier = Modifier.height(26.dp))
-                                    if (donationBitmap != null) {
+                                    val donationBmp = donationBitmap
+                                    if (donationBmp != null) {
                                         Box(
                                             modifier = Modifier.size(240.dp)
                                                 .recordFocus(
@@ -4875,7 +4878,7 @@ fun TvPandaSettingsScreen(
                                                 .background(Color.White)
                                         ) {
                                             Image(
-                                                bitmap = donationBitmap.asImageBitmap(),
+                                                bitmap = donationBmp.asImageBitmap(),
                                                 contentDescription = if (isChinese) {
                                                     "打赏二维码"
                                                 } else "Donation QR code",

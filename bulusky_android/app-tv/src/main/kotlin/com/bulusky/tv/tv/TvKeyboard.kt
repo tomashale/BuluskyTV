@@ -1187,20 +1187,21 @@ private fun TvKeyboardSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
+                                val qrBmp = qrBitmap
                                 Box(
                                     Modifier
                                         .size(qrSize)
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(
-                                            if (qrBitmap != null) Color.White
+                                            if (qrBmp != null) Color.White
                                             else KbSurface.copy(alpha = 0.7f)
                                         )
                                         .padding(10.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     when {
-                                        qrBitmap != null -> Image(
-                                            bitmap = qrBitmap.asImageBitmap(),
+                                        qrBmp != null -> Image(
+                                            bitmap = qrBmp.asImageBitmap(),
                                             contentDescription = "跨屏输入二维码",
                                             modifier = Modifier.fillMaxSize()
                                         )
