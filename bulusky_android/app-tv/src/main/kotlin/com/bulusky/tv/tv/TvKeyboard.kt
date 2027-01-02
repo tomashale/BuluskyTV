@@ -1436,7 +1436,7 @@ private fun KbKeyButton(
             .kbSurface(glassSpec, useHazeGlass, 10, Color(0xFF1D2636))
             .background(
                 when {
-                    focused -> KbCyan.copy(alpha = 0.92f)
+                    focused -> KbCyan.copy(alpha = 0.20f)
                     kbKey.active -> KbCyan.copy(alpha = 0.28f)
                     hovered -> Color.White.copy(alpha = 0.12f)
                     kbKey.emphasized -> KbCyan.copy(alpha = 0.12f)
@@ -1639,7 +1639,7 @@ private fun KbPillButton(
             .kbSurface(glassSpec, useHazeGlass, 24, Color(0xFF1D2636))
             .background(
                 when {
-                    focused -> KbCyan.copy(alpha = 0.92f)
+                    focused -> KbCyan.copy(alpha = 0.20f)
                     primary -> KbCyan.copy(alpha = 0.18f)
                     hovered -> Color.White.copy(alpha = 0.12f)
                     else -> Color.Transparent

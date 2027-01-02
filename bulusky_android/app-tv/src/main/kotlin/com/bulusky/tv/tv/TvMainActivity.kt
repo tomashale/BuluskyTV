@@ -195,9 +195,9 @@ internal fun Modifier.tvGlassSurface(
         val s = spec.strength.coerceIn(0, 100)
         clipped.hazeEffect(spec.hazeState) {
             style = HazeStyle(
-                backgroundColor = Color(0xFF101828),
+                backgroundColor = Color.Transparent,
                 tints = listOf(
-                    HazeTint(Color.White.copy(alpha = 0.02f + s / 100f * 0.05f))
+                    HazeTint(Color.White.copy(alpha = 0.01f + s / 100f * 0.03f))
                 ),
                 blurRadius = (4 + s * 0.14f).dp, // 上限18dp: 大半径全屏模糊是遥控迟钝主因
                 noiseFactor = 0f
@@ -1492,11 +1492,11 @@ private fun TvLiveExperienceScreen(
     fun fixedCategoryOf(ch: TvChannelItem): Set<String> {
         val t = (tvEffectiveGroup(ch) + " " + ch.name).lowercase()
         val out = mutableSetOf<String>()
-        if (listOf("电影","影院","movie","film","cinema").any { t.contains(it) }) out.add("电影")
-        if (listOf("体育","sport","足球","篮球","nba","cba","f1","网球","高尔夫").any { t.contains(it) }) out.add("体育")
-        if (listOf("新闻","news","资讯","财经").any { t.contains(it) }) out.add("新闻")
-        if (listOf("少儿","儿童","动画","kids","cartoon","卡通").any { t.contains(it) }) out.add("少儿")
-        if (listOf("时尚","旅游","旅行","fashion","travel","美食","生活").any { t.contains(it) }) out.add("时尚旅游")
+        if (listOf("电影","影院","movie","movies","film","cinema","电视剧","剧集","series","drama").any { t.contains(it) }) out.add("电影")
+        if (listOf("体育","sport","sports","足球","篮球","nba","cba","f1","网球","高尔夫").any { t.contains(it) }) out.add("体育")
+        if (listOf("新闻","news","资讯","财经","business").any { t.contains(it) }) out.add("新闻")
+        if (listOf("少儿","儿童","动画","kids","children","cartoon","卡通","family").any { t.contains(it) }) out.add("少儿")
+        if (listOf("时尚","旅游","旅行","fashion","travel","美食","生活","lifestyle","documentary","纪录","音乐","music","娱乐","entertainment").any { t.contains(it) }) out.add("时尚旅游")
         if (listOf("央视","卫视","cctv","中国","china","香港","台湾","澳门").any { t.contains(it) }) out.add("国家")
         if (listOf("english","中文","粤语","闽南","客家","维语","藏语","蒙语","language").any { t.contains(it) }) out.add("语言")
         return out
@@ -1505,25 +1505,12 @@ private fun TvLiveExperienceScreen(
     // 分类以订阅真实 group-title 为准（按频道数降序），无真实分组时
     // 回退固定关键词分类；「未分类」只在确有无分组频道时出现。
     val categories = remember(channelsVersion) {
-        val realGroups = allChannels.map { tvEffectiveGroup(it) }
-            .filter { it.isNotEmpty() }
-            .groupingBy { it }.eachCount()
-            .entries.sortedByDescending { it.value }.map { it.key }
-        val hasUngrouped = allChannels.any { tvEffectiveGroup(it).isEmpty() }
-        if (realGroups.isEmpty()) {
-            // 无真实分组只列确有频道命中的固定分类，禁止一排空按钮；
-            // 无分组频道归「未分类」保证点开必有频道。
-            val hitFixed = listOf(
-                "国家", "语言", "电影", "体育", "新闻", "少儿", "时尚旅游"
-            ).filter { cat ->
-                allChannels.any { fixedCategoryOf(it).contains(cat) }
-            }
-            listOf("全部") + hitFixed +
-                if (hasUngrouped) listOf("未分类") else emptyList()
-        } else {
-            listOf("全部") + realGroups.take(40) +
-                if (hasUngrouped) listOf("未分类") else emptyList()
-        }
+        // Cheal fixed seven only; raw group-title stays in data layer.
+        // Unmapped channels remain visible under 全部, no extra fallback row.
+        val hitFixed = listOf(
+            "国家", "语言", "电影", "体育", "新闻", "少儿", "时尚旅游"
+        ).filter { cat -> allChannels.any { fixedCategoryOf(it).contains(cat) } }
+        listOf("全部") + hitFixed
     }
 
     // 线路索引：频道表发布时一次建好。旧 routesFor 每次全表扫
@@ -1656,14 +1643,6 @@ private fun TvLiveExperienceScreen(
                 selectedSubCategory.isNotBlank() -> allChannels.filter {
                     isAllowed(it) && matchesTvSubFilter(selectedCategory, selectedSubCategory, it)
                 }
-                selectedCategory == "未分类" -> allChannels.filter {
-                    isAllowed(it) && tvEffectiveGroup(it).isEmpty()
-                }
-                allChannels.any { tvEffectiveGroup(it) == selectedCategory } ->
-                    allChannels.filter {
-                        isAllowed(it) &&
-                            tvEffectiveGroup(it) == selectedCategory
-                    }
                 else -> allChannels.filter { isAllowed(it) && fixedCategoryOf(it).contains(selectedCategory) }
             }
         }.let { list ->
@@ -8670,11 +8649,6 @@ private fun TvLiveExperienceScreen(
             modifier = Modifier.align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .padding(horizontal = 36.dp, vertical = 18.dp)
-                .tvGlassSurface(
-                    LocalTvGlassSpec.current, 22,
-                    TvBgElevated.copy(alpha = 0.72f)
-                )
-                .padding(horizontal = 18.dp, vertical = 14.dp)
                 // 焦点在本层内移动即重置闲置隐藏计时，遥控浏览
                 // 控制行/面板/选台栏期间不被自动收起。
                 .onFocusChanged {
@@ -10828,15 +10802,15 @@ private fun TvChannelPosterCard(
             .width(156.dp)
             .height(52.dp)
             .graphicsLayer { val sc = if (active) 1.03f else 1f; scaleX = sc; scaleY = sc }
-            .clip(RoundedCornerShape(10.dp))
-            .background(
+            .tvGlassSurface(
+                LocalTvGlassSpec.current, 10,
                 (if (selected) TvBgElevated else TvBgSurface)
-                    .copy(alpha = if (active) 0.96f else surfaceAlpha)
+                    .copy(alpha = if (active) 0.30f else 0.16f)
             )
-            .border(
-                width = if (focused) 1.5.dp else 0.dp,
-                color = if (focused) TvAccentCyan else Color.Transparent,
-                shape = RoundedCornerShape(10.dp)
+            .background(
+                if (active) TvAccentCyan.copy(alpha = 0.10f)
+                else Color.Transparent,
+                RoundedCornerShape(10.dp)
             )
             .hoverable(interaction)
             .onFocusChanged {
@@ -10868,7 +10842,7 @@ private fun TvChannelPosterCard(
                 Box(
                     modifier = Modifier.width(32.dp).height(24.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(TvAccentCyan.copy(alpha = 0.18f)),
+                        .background(TvAccentCyan.copy(alpha = 0.10f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -10964,19 +10938,13 @@ private fun TvFocusChip(
             .background(
                 when {
                     focused && noBorderFocus ->
-                        TvAccentCyan.copy(alpha = 0.45f)
-                    focused -> TvAccentCyan.copy(alpha = 0.32f)
+                        TvAccentCyan.copy(alpha = 0.20f)
+                    focused -> TvAccentCyan.copy(alpha = 0.18f)
                     bare -> Color.Transparent
-                    selected -> TvAccentCyan.copy(alpha = 0.16f)
+                    selected -> TvAccentCyan.copy(alpha = 0.08f)
                     hovered -> Color.White.copy(alpha = 0.12f)
-                    else -> TvBgElevated.copy(alpha = surfaceAlpha)
+                    else -> TvBgElevated.copy(alpha = 0.16f)
                 }
-            )
-            .border(
-                width = if (focused && !noBorderFocus) 1.5.dp else 0.dp,
-                color = if (focused && !noBorderFocus) TvAccentCyan
-                    else Color.Transparent,
-                shape = RoundedCornerShape(radius.dp)
             )
             .hoverable(interaction)
             .onFocusChanged {
@@ -11642,7 +11610,7 @@ private fun TvPlayerButton(
                 TvBgElevated.copy(alpha = 0.72f)
             )
             .background(
-                if (primary) TvAccentCyan.copy(alpha = 0.22f)
+                if (primary) TvAccentCyan.copy(alpha = 0.14f)
                 else Color.Transparent,
                 RoundedCornerShape(22.dp)
             )

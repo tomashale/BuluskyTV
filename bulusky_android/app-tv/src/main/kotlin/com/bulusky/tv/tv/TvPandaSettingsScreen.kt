@@ -325,11 +325,9 @@ private fun Modifier.setSurface(focused: Boolean, hovered: Boolean, radiusDp: In
     val spec = LocalTvGlassSpec.current
     val shape = RoundedCornerShape(radiusDp.dp)
     return when {
-        focused -> this.clip(shape)
-            .background(SetCyan.copy(alpha = 0.26f))
-            .border(1.5.dp, SetCyan, shape)
+        focused -> this.tvGlassSurface(spec, radiusDp, SetSurfaceSolid)
+            .background(SetCyan.copy(alpha = 0.16f), shape)
         hovered -> this.tvGlassSurface(spec, radiusDp, SetSurfaceSolid)
-            .border(1.dp, Color.White.copy(alpha = 0.30f), shape)
         else -> this.tvGlassSurface(spec, radiusDp, SetSurfaceSolid)
     }
 }
@@ -458,7 +456,7 @@ fun PandaPillButton(
                     // highlighted 焦点只有白 16%+细框，电视上看不出落点，
                     // 删除确认的取消/删除即因此无可见焦点。
                     focused && isDanger -> SetDanger
-                    focused -> SetCyan.copy(alpha = 0.95f)
+                    focused -> SetCyan.copy(alpha = 0.20f)
                     highlighted -> SetCyan.copy(alpha = 0.12f)
                     hovered -> Color.White.copy(alpha = 0.12f)
                     else -> Color.White.copy(alpha = 0.07f)
@@ -2379,7 +2377,7 @@ private fun MountsContent(
                                     .clip(scanShape)
                                     .background(
                                         when {
-                                            scanFocused -> SetCyan.copy(alpha = 0.92f)
+                                            scanFocused -> SetCyan.copy(alpha = 0.20f)
                                             scanHovered -> Color.White.copy(alpha = 0.08f)
                                             else -> SetCyan.copy(alpha = 0.10f)
                                         }
@@ -2479,7 +2477,7 @@ private fun MountsContent(
                                                 .clip(CircleShape)
                                                 .background(
                                                     if (tileFocused) {
-                                                        SetCyan.copy(alpha = 0.92f)
+                                                        SetCyan.copy(alpha = 0.20f)
                                                     } else {
                                                         Color.White.copy(alpha = 0.08f)
                                                     }

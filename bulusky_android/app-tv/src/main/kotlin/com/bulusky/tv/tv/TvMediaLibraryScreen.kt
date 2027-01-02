@@ -2723,7 +2723,7 @@ internal fun TvActionCapsule(
                     focused && danger -> Modifier.clip(RoundedCornerShape(18.dp))
                         .background(Color(0xFFF28B82))
                     focused -> Modifier.clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF38E1FF).copy(alpha = 0.92f))
+                        .background(Color(0xFF38E1FF).copy(alpha = 0.20f))
                     accent -> Modifier.clip(RoundedCornerShape(18.dp))
                         .background(Color(0xFF38E1FF).copy(alpha = 0.14f))
                     hovered -> Modifier.clip(RoundedCornerShape(18.dp))
@@ -3804,7 +3804,7 @@ private fun TvMountTypeTile(
         Box(
             modifier = Modifier.size(40.dp).clip(CircleShape)
                 .background(
-                    if (focused) Color(0xFF38E1FF).copy(alpha = 0.92f)
+                    if (focused) Color(0xFF38E1FF).copy(alpha = 0.20f)
                     else Color.White.copy(alpha = 0.08f)
                 ),
             contentAlignment = Alignment.Center
