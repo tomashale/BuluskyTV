@@ -139,6 +139,8 @@ public struct BuluskyRootContainer<Content: View>: View {
             // Content stays mounted under the splash so first-frame work
             // cannot swallow the animation; the splash overlays it.
             content()
+                // No blind focus movement behind the opaque splash.
+                .buluskyTvFocusable(!showSplash)
             if showSplash {
                 BuluskySplashView()
                     .transition(.opacity)
@@ -147,6 +149,7 @@ public struct BuluskyRootContainer<Content: View>: View {
                     #if os(tvOS)
                     .focusable()
                     .onPlayPauseCommand { dismissSplash() }
+                    .onExitCommand { dismissSplash() }
                     #endif
             }
         }
@@ -245,6 +248,7 @@ public struct FixedCategoryRow: View {
             .padding(.horizontal, large ? 48 : 14)
             .padding(.vertical, 8)
         }
+        .buluskyFocusSection()
     }
 }
 
@@ -277,6 +281,8 @@ public struct ChannelGroupRow: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .buluskyTvFocus(cornerRadius: 14, enabled: large)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -289,6 +295,8 @@ public struct ChannelGroupRow: View {
                 } label: {
                     Label("换线", systemImage: "arrow.triangle.2.circlepath")
                         .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .buluskyTvFocus(cornerRadius: 10, enabled: large)
                 }
                 .menuStyle(.borderlessButton)
             }
@@ -297,6 +305,8 @@ public struct ChannelGroupRow: View {
             } label: {
                 Image(systemName: isLiked ? "star.fill" : "star")
                     .foregroundStyle(BuluskyTheme.dolbyGold)
+                    .padding(10)
+                    .buluskyTvFocus(cornerRadius: 10, enabled: large)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isLiked ? "取消喜欢" : "喜欢")
@@ -404,6 +414,8 @@ public struct SubscriptionManagerView: View {
                             state.removeSubscription(id: sub.id)
                         } label: {
                             Image(systemName: "trash")
+                                .padding(8)
+                                .buluskyTvFocus(cornerRadius: 10)
                         }
                         .buttonStyle(.plain)
                     }
@@ -518,6 +530,7 @@ public struct BuluskySettingsView: View {
     @State private var needsPassword = false
     @State private var cacheText = ""
     @State private var hasCrashLog = false
+    @FocusState private var hiddenFocus: String?
 
     public init(state: BuluskyAppState, formFactor: BuluskyFormFactor = .phone,
                 onTvMenuExit: (() -> Void)? = nil) {
@@ -539,12 +552,14 @@ public struct BuluskySettingsView: View {
             if needsPassword && !state.privacyUnlocked {
                 Section("请输入密码") {
                     SecureField("密码", text: $unlockPassword)
+                        .focused($hiddenFocus, equals: "unlock")
                     Button("解锁") {
                         if state.unlockPrivacy(password: unlockPassword) {
                             needsPassword = false
                             showHidden = true
                             unlockPassword = ""
                             unlockMessage = ""
+                            focusHidden("hidden-link")
                         } else {
                             unlockMessage = "密码不正确。"
                         }
@@ -557,6 +572,7 @@ public struct BuluskySettingsView: View {
             if showHidden && state.privacyUnlocked {
                 Section {
                     NavigationLink("安全与隐私") { HiddenPrivacyView(state: state) }
+                        .focused($hiddenFocus, equals: "hidden-link")
                 }
             }
         }
@@ -750,6 +766,8 @@ public struct BuluskySettingsView: View {
                     Text(BuluskyVersionInfo.display)
                         .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .buluskyTvFocus(cornerRadius: 12, enabled: formFactor == .tv)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -813,9 +831,11 @@ public struct BuluskySettingsView: View {
     private func registerHiddenTriggerDirect() {
         if state.hasPrivacyPassword && !state.privacyUnlocked {
             needsPassword = true
+            focusHidden("unlock")
         } else {
             _ = state.unlockPrivacy(password: "")
             showHidden = true
+            focusHidden("hidden-link")
         }
     }
     #endif
@@ -824,9 +844,20 @@ public struct BuluskySettingsView: View {
         guard trigger.register() else { return }
         if state.hasPrivacyPassword && !state.privacyUnlocked {
             needsPassword = true
+            focusHidden("unlock")
         } else {
             _ = state.unlockPrivacy(password: "")
             showHidden = true
+            focusHidden("hidden-link")
+        }
+    }
+
+    /// The password/link sections appear below the fold; without this the
+    /// user must hunt for them with focus still on the version row.
+    private func focusHidden(_ target: String) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            hiddenFocus = target
         }
     }
 }

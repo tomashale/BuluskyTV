@@ -463,6 +463,10 @@ fun TvMediaLibraryScreen(
     var focusIdWhenScanBlocked by remember { mutableStateOf<String?>(null) }
     val cardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val initialFocus = remember { FocusRequester() }
+    // Real current focus (cleared on blur) for restore verification;
+    // lastFocusedItemId is memory and never clears.
+    var realFocusedItemId by remember { mutableStateOf<String?>(null) }
+    var initialFocusReal by remember { mutableStateOf(false) }
     val gridState = rememberLazyGridState(
         TvLibraryScanHolder.gridIndex, TvLibraryScanHolder.gridOffset
     )
@@ -514,15 +518,24 @@ fun TvMediaLibraryScreen(
         } else if (overlayWasOpen) {
             overlayWasOpen = false
             delay(60L)
-            val target = lastFocusedItemId?.let { cardFocusRequesters[it] }
-            val restored = target != null &&
-                runCatching { target.requestFocus() }.isSuccess
+            val targetId = lastFocusedItemId
+            val target = targetId?.let { cardFocusRequesters[it] }
+            var restored = target != null &&
+                tvRequestFocusVerified(target) {
+                    realFocusedItemId == targetId
+                }
             if (!restored) {
-                val first = items.firstOrNull()?.id
-                    ?.let { cardFocusRequesters[it] }
-                val okFirst = first != null &&
-                    runCatching { first.requestFocus() }.isSuccess
-                if (!okFirst) runCatching { initialFocus.requestFocus() }
+                val firstId = items.firstOrNull()?.id
+                val first = firstId?.let { cardFocusRequesters[it] }
+                restored = first != null &&
+                    tvRequestFocusVerified(first) {
+                        realFocusedItemId == firstId
+                    }
+            }
+            if (!restored) {
+                tvRequestFocusVerified(initialFocus) {
+                    initialFocusReal
+                }
             }
         }
     }
@@ -1694,7 +1707,9 @@ fun TvMediaLibraryScreen(
     }
 
     // 受保护隔离：未解锁受保护条目不进列表、不进预览（与直播同一口径）。
-    val visibleItems = remember(items, securityUnlocked) {
+    val visibleItems = remember(
+        System.identityHashCode(items), items.size, securityUnlocked
+    ) {
         val base = if (securityUnlocked) items else items.filter { item ->
             !tvIsProtectedItem(context, item)
         }
@@ -1762,27 +1777,41 @@ fun TvMediaLibraryScreen(
         ) {
             // 只在墙面首次出现时请求焦点（未组合完成则短重试）；
             // 扫描 publish 不再抢焦点、不随首项漂移。
+            // Re-entry: lastFocusedItemId persists across visits, so
+            // gating the loop on it being null meant no focus was
+            // ever requested on return. Target the remembered card
+            // (grid scroll position is restored separately), verify
+            // by real focus state, fall back to first card / empty
+            // state action.
             var attempt = 0
-            while (attempt < 12 && lastFocusedItemId == null &&
-                !initialWallFocusDone
-            ) {
+            while (attempt < 12 && !initialWallFocusDone) {
                 delay(90L)
                 attempt++
-                val firstId = visibleItems.firstOrNull()?.id
-                val target = firstId?.let { cardFocusRequesters[it] }
+                if (realFocusedItemId != null || initialFocusReal) {
+                    initialWallFocusDone = true
+                    break
+                }
+                val rememberedId = lastFocusedItemId?.takeIf { id ->
+                    visibleItems.any { it.id == id }
+                }
+                val targetId = rememberedId
+                    ?: visibleItems.firstOrNull()?.id
+                val target = targetId?.let { cardFocusRequesters[it] }
                 val ok = target != null &&
-                    runCatching { target.requestFocus() }.isSuccess
-                if (ok || lastFocusedItemId != null) {
+                    tvRequestFocusVerified(
+                        target, attempts = 2, intervalMs = 40L
+                    ) { realFocusedItemId == targetId }
+                if (ok) {
                     initialWallFocusDone = true
                 } else if (visibleItems.isEmpty() && attempt >= 3) {
-                    if (runCatching { initialFocus.requestFocus() }
-                            .isSuccess
+                    if (tvRequestFocusVerified(
+                            initialFocus, attempts = 2, intervalMs = 40L
+                        ) { initialFocusReal }
                     ) {
                         initialWallFocusDone = true
                     }
                 }
             }
-            if (lastFocusedItemId != null) initialWallFocusDone = true
         }
     }
 
@@ -1906,7 +1935,6 @@ fun TvMediaLibraryScreen(
                         fontSize = 30.sp,
                         fontWeight = FontWeight.Bold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable { detailItem = selectedItem }
                     )
                     val meta = tvMetaLine(selectedItem)
                     if (meta.isNotBlank()) {
@@ -1966,7 +1994,10 @@ fun TvMediaLibraryScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 TvActionCapsule(
                                     "扫码添加",
-                                    Modifier.focusRequester(initialFocus),
+                                    Modifier.focusRequester(initialFocus)
+                                        .onFocusChanged {
+                                            initialFocusReal = it.isFocused
+                                        },
                                     accent = true
                                 ) { onQrAddMount() }
                                 TvActionCapsule("挂载管理") { showMountManager = true }
@@ -1995,7 +2026,13 @@ fun TvMediaLibraryScreen(
                                 cardFocusRequesters.getOrPut(item.id) {
                                     FocusRequester()
                                 }
-                            ),
+                            ).onFocusChanged {
+                                if (it.hasFocus) {
+                                    realFocusedItemId = item.id
+                                } else if (realFocusedItemId == item.id) {
+                                    realFocusedItemId = null
+                                }
+                            },
                             isFavorite = filmFavoriteIds.contains(item.id),
                             isSelected = item.id == selectedItem?.id,
                             onFocused = {
@@ -2587,7 +2624,7 @@ internal fun TvPosterCard(
                 .border(
                     // 真焦点唯一强青框；hover 细框低透明弱高亮（同 TvActionCapsule）。
                     width = when {
-                        isFocused -> 2.5.dp
+                        isFocused -> 1.5.dp
                         hovered -> 1.dp
                         else -> 0.dp
                     },
@@ -3212,15 +3249,15 @@ private fun TvMountManagerOverlay(
         when {
             detailMountId != null -> {
                 delay(60L)
-                runCatching { detailBackFocus.requestFocus() }
+                tvRequestFocusVerified(detailBackFocus)
             }
             showAddGrid && mounts.isNotEmpty() -> {
                 delay(60L)
-                runCatching { scanFocus.requestFocus() }
+                tvRequestFocusVerified(scanFocus)
             }
             !showAddGrid && wasAddGrid && mounts.isNotEmpty() -> {
                 delay(60L)
-                runCatching { addButtonFocus.requestFocus() }
+                tvRequestFocusVerified(addButtonFocus)
             }
         }
         wasAddGrid = showAddGrid
@@ -3231,6 +3268,22 @@ private fun TvMountManagerOverlay(
             detailMountId != null -> detailMountId = null
             showAddGrid && mounts.isNotEmpty() -> showAddGrid = false
             else -> onDismiss()
+        }
+    }
+    // Delete confirm/cancel close: focus returns to a visible
+    // control instead of vanishing with the dialog.
+    var wasDeleteOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(deleteTarget) {
+        if (deleteTarget != null) {
+            wasDeleteOpen = true
+        } else if (wasDeleteOpen) {
+            wasDeleteOpen = false
+            delay(60L)
+            if (mounts.isNotEmpty() && !showAddGrid) {
+                tvRequestFocusVerified(addButtonFocus)
+            } else {
+                tvRequestFocusVerified(scanFocus)
+            }
         }
     }
     val rows = listOf(
@@ -3250,7 +3303,7 @@ private fun TvMountManagerOverlay(
                     listOf(Color(0xFF0B0E14), Color(0xFF101828), Color(0xFF0D111C))
                 )
             )
-            .focusProperties { exit = { FocusRequester.Cancel } }
+            .tvDialogFocusTrap()
             .pointerInput(Unit) {
                 // 吞掉覆盖层空白处指针，防穿透点击底层海报。
                 detectTapGestures { }
@@ -3425,7 +3478,7 @@ private fun TvMountManagerOverlay(
                                             }
                                         )
                                         .border(
-                                            if (qrFocused) 2.5.dp else 1.dp,
+                                            if (qrFocused) 1.5.dp else 1.dp,
                                             if (qrFocused) Color(0xFF38E1FF)
                                             else Color(0xFF38E1FF)
                                                 .copy(alpha = 0.45f),
@@ -3912,6 +3965,8 @@ private fun TvMountFormOverlay(
     val smartToggleFocus = remember { FocusRequester() }
     val pasteFocus = remember { FocusRequester() }
     val pasteParseFocus = remember { FocusRequester() }
+    val applyPasteFocus = remember { FocusRequester() }
+    val cancelPasteFocus = remember { FocusRequester() }
     val passFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     val saveFocus = remember { FocusRequester() }
@@ -4544,8 +4599,12 @@ private fun TvMountFormOverlay(
                                 .focusProperties {
                                     up = smartToggleFocus
                                     left = pasteFocus
-                                    down = cancelFocus
-                                    next = cancelFocus
+                                    down = if (pendingPaste != null) {
+                                        applyPasteFocus
+                                    } else cancelFocus
+                                    next = if (pendingPaste != null) {
+                                        applyPasteFocus
+                                    } else cancelFocus
                                     previous = pasteFocus
                                 },
                             accent = true,
@@ -4577,10 +4636,30 @@ private fun TvMountFormOverlay(
                         color = Color(0xFFFBBF24), fontSize = 13.sp
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TvActionCapsule("应用粘贴", accent = true) {
-                            confirmSmartPaste()
-                        }
-                        TvActionCapsule("取消粘贴") { pendingPaste = null }
+                        // Explicit chain: these were outside the
+                        // form focus graph and unreachable by D-pad.
+                        TvActionCapsule(
+                            "应用粘贴",
+                            Modifier.focusRequester(applyPasteFocus)
+                                .focusProperties {
+                                    up = pasteParseFocus
+                                    down = cancelFocus
+                                    right = cancelPasteFocus
+                                    next = cancelPasteFocus
+                                    previous = pasteParseFocus
+                                },
+                            accent = true
+                        ) { confirmSmartPaste() }
+                        TvActionCapsule(
+                            "取消粘贴",
+                            Modifier.focusRequester(cancelPasteFocus)
+                                .focusProperties {
+                                    up = pasteParseFocus
+                                    down = saveFocus
+                                    left = applyPasteFocus
+                                    previous = applyPasteFocus
+                                }
+                        ) { pendingPaste = null }
                     }
                 }
             }

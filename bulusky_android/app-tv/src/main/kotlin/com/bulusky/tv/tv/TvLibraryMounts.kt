@@ -447,6 +447,15 @@ object TvMountStore {
     /** 凭据解密失败的挂载 id -> (密码失败, 令牌失败)：未重填前禁止保存覆盖。 */
     private var credentialFailedIds: Map<String, Pair<Boolean, Boolean>> = emptyMap()
 
+    // Parsed-mounts cache keyed by the stored ciphertext. load() is
+    // called per poster card (poster config) and per item in
+    // protected-filter passes over tens of thousands of titles;
+    // decrypting every mount credential on each call froze D-pad
+    // navigation. Ciphertext equality is exact, so a hit is the
+    // same record; save() refreshes the cache with the new record.
+    private var cachedRaw: String? = null
+    private var cachedMounts: List<TvMount>? = null
+
     @Synchronized
     fun load(context: Context): List<TvMount> {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -458,6 +467,8 @@ object TvMountStore {
                 lastLoadError = "挂载记录为空或损坏，原始数据已保留未覆盖，请重新添加挂载"
                 return emptyList()
             }
+            val cached = cachedMounts
+            if (cached != null && raw == cachedRaw) return cached
             val decoded = decodeStored(raw)
             if (decoded != null) {
                 loadFailed = false
@@ -484,6 +495,9 @@ object TvMountStore {
                         !sp.getBoolean(KEY_MIGRATION_DONE, false))
                 ) {
                     save(context, decoded.mounts)
+                } else if (decoded.credentialErrors == 0) {
+                    cachedRaw = raw
+                    cachedMounts = decoded.mounts
                 }
                 return decoded.mounts
             }
@@ -732,6 +746,8 @@ object TvMountStore {
             Log.w("BuluskyMounts", "mounts save readback verify failed")
             return false
         }
+        cachedRaw = encrypted
+        cachedMounts = mounts
         preservedUnknownEntries = unknownByRaw.values.toList()
         credentialFailedIds = failedIds.filterKeys { id ->
             mounts.any { it.id == id }

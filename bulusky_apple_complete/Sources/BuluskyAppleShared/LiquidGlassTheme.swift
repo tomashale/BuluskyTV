@@ -32,6 +32,30 @@ public extension View {
         self
         #endif
     }
+
+    /// tvOS only: remove a subtree from the remote focus chain (video
+    /// surfaces, visual-only HUDs, content under the splash). Other
+    /// platforms keep keyboard/touch focus untouched. Deployment targets
+    /// (iOS 17 / macOS 14 / tvOS 17) all provide focusable(_:interactions:).
+    @ViewBuilder
+    func buluskyTvFocusable(_ enabled: Bool) -> some View {
+        #if os(tvOS)
+        self.focusable(enabled)
+        #else
+        self
+        #endif
+    }
+}
+
+/// Button style with no idle/pressed/focused decoration at all. Required
+/// for the invisible fullscreen focus catcher: PlainButtonStyle may paint
+/// a system focus platter sized to the button, which would cover the
+/// whole video when the catcher is full-screen.
+public struct BuluskyNoFocusEffectButtonStyle: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+    }
 }
 
 public extension View {

@@ -24,6 +24,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -479,7 +480,7 @@ fun TvTextInputField(
     fun refocusField() {
         scope.launch {
             delay(70)
-            runCatching { fieldFocus.requestFocus() }
+            tvRequestFocusVerified(fieldFocus) { focused }
         }
     }
     Box(
@@ -495,7 +496,7 @@ fun TvTextInputField(
                 RoundedCornerShape(14.dp)
             )
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = if (focused) KbCyan else Color.White.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(14.dp)
             )
@@ -595,7 +596,7 @@ fun TvTextInputField(
                     onValueChange(text)
                     scope.launch {
                         delay(70)
-                        runCatching { fieldFocus.requestFocus() }
+                        tvRequestFocusVerified(fieldFocus) { focused }
                         onDone()
                     }
                 },
@@ -685,6 +686,8 @@ private fun TvKeyboardSheet(
     // 预建全部键位请求器，focusProperties 查邻居时不缺失。
     layout.forEach { row -> row.forEach { req(it.id) } }
     if (crossVisible) req(KB_CROSS_ID)
+    var realFocusedKeyId by remember { mutableStateOf<String?>(null) }
+    var qrLayerRealFocus by remember { mutableStateOf<String?>(null) }
     val qrRetryFocus = remember { FocusRequester() }
     val qrBackFocus = remember { FocusRequester() }
     val pwCancelFocus = remember { FocusRequester() }
@@ -741,7 +744,9 @@ private fun TvKeyboardSheet(
     fun focusCrossSoon() {
         scope.launch {
             delay(50)
-            runCatching { req(KB_CROSS_ID).requestFocus() }
+            tvRequestFocusVerified(req(KB_CROSS_ID)) {
+                realFocusedKeyId == KB_CROSS_ID
+            }
         }
     }
 
@@ -869,16 +874,21 @@ private fun TvKeyboardSheet(
             isNumberKind -> "char:5"
             else -> "char:g"
         }
-        var focusedOk = false
-        repeat(4) { attempt ->
-            if (!focusedOk) {
-                delay(if (attempt == 0) 50L else 90L)
-                focusedOk = runCatching { req(target).requestFocus() }.getOrDefault(false)
-            }
+        delay(50L)
+        // Verify by real focus state, not requestFocus() return:
+        // a detached/not-yet-composed key can return false (or
+        // throw) while runCatching still reports success.
+        val focusedOk = tvRequestFocusVerified(req(target)) {
+            realFocusedKeyId == target
         }
         if (!focusedOk) {
-            val fallback = if (crossVisible) KB_CROSS_ID else layoutIds.firstOrNull()
-            if (fallback != null) runCatching { req(fallback).requestFocus() }
+            val fallback = if (crossVisible) KB_CROSS_ID
+                else layoutIds.firstOrNull()
+            if (fallback != null) {
+                tvRequestFocusVerified(req(fallback)) {
+                    realFocusedKeyId == fallback
+                }
+            }
         }
     }
 
@@ -888,11 +898,16 @@ private fun TvKeyboardSheet(
             // 密码确认初始焦点落在「取消」：防误按 OK 直接填入手机提交的密码，
             // 与同步确认弹窗初始焦点拒绝同一口径。
             delay(50)
-            runCatching { pwCancelFocus.requestFocus() }
+            tvRequestFocusVerified(pwCancelFocus) {
+                qrLayerRealFocus == "pwCancel"
+            }
         } else if (qrOpen) {
             delay(50)
-            val target = if (sessionError != null && provider != null) qrRetryFocus else qrBackFocus
-            runCatching { target.requestFocus() }
+            val retry = sessionError != null && provider != null
+            val target = if (retry) qrRetryFocus else qrBackFocus
+            tvRequestFocusVerified(target) {
+                qrLayerRealFocus == if (retry) "qrRetry" else "qrBack"
+            }
         }
     }
 
@@ -931,10 +946,13 @@ private fun TvKeyboardSheet(
     val currentSession = session
     // 只有 ready 且内容非空才生成二维码；generateRealQrBitmap 对空串有兜底地址，
     // 这里先行拦截，绝不显示假二维码。生成失败（内容过长等）走错误态。
-    val qrBitmap = remember(currentSession?.qrContent, currentSession?.ready) {
+    // Async + cached: 512px QR generation ran in remember on the
+    // main thread on every session refresh.
+    var qrBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(currentSession?.qrContent, currentSession?.ready) {
         val s = currentSession
-        if (s != null && s.ready && s.qrContent.isNotBlank()) {
-            runCatching { generateRealQrBitmap(s.qrContent, 512) }.getOrNull()
+        qrBitmap = if (s != null && s.ready && s.qrContent.isNotBlank()) {
+            tvQrBitmapPeek(s.qrContent) ?: tvQrBitmapCached(s.qrContent)
         } else {
             null
         }
@@ -981,6 +999,7 @@ private fun TvKeyboardSheet(
         Modifier
             .fillMaxSize()
             .focusProperties { exit = { FocusRequester.Cancel } }
+            .focusGroup()
             .onPreviewKeyEvent { ev ->
                 when {
                     ev.key == Key.Back || ev.key == Key.Escape -> {
@@ -1127,6 +1146,12 @@ private fun TvKeyboardSheet(
                                         label = "取消",
                                         primary = false,
                                         focusRequester = pwCancelFocus,
+                                        onFocusChanged = { has ->
+                                            if (has) qrLayerRealFocus = "pwCancel"
+                                            else if (qrLayerRealFocus == "pwCancel") {
+                                                qrLayerRealFocus = null
+                                            }
+                                        },
                                         leftFocus = pwCancelFocus,
                                         rightFocus = pwConfirmFocus,
                                         glassSpec = glassSpec,
@@ -1137,6 +1162,12 @@ private fun TvKeyboardSheet(
                                         label = "确认填入",
                                         primary = true,
                                         focusRequester = pwConfirmFocus,
+                                        onFocusChanged = { has ->
+                                            if (has) qrLayerRealFocus = "pwConfirm"
+                                            else if (qrLayerRealFocus == "pwConfirm") {
+                                                qrLayerRealFocus = null
+                                            }
+                                        },
                                         leftFocus = pwCancelFocus,
                                         rightFocus = pwConfirmFocus,
                                         glassSpec = glassSpec,
@@ -1234,6 +1265,12 @@ private fun TvKeyboardSheet(
                                                 label = if (qrErrorText != null) "重新生成" else "刷新二维码",
                                                 primary = qrErrorText != null,
                                                 focusRequester = qrRetryFocus,
+                                                onFocusChanged = { has ->
+                                                    if (has) qrLayerRealFocus = "qrRetry"
+                                                    else if (qrLayerRealFocus == "qrRetry") {
+                                                        qrLayerRealFocus = null
+                                                    }
+                                                },
                                                 leftFocus = qrRetryFocus,
                                                 rightFocus = qrBackFocus,
                                                 glassSpec = glassSpec,
@@ -1250,6 +1287,12 @@ private fun TvKeyboardSheet(
                                             label = "返回键盘",
                                             primary = qrErrorText == null,
                                             focusRequester = qrBackFocus,
+                                            onFocusChanged = { has ->
+                                                if (has) qrLayerRealFocus = "qrBack"
+                                                else if (qrLayerRealFocus == "qrBack") {
+                                                    qrLayerRealFocus = null
+                                                }
+                                            },
                                             leftFocus = if (provider != null) {
                                                 qrRetryFocus
                                             } else {
@@ -1291,6 +1334,7 @@ private fun TvKeyboardSheet(
                                         useHazeGlass = useHazeGlass,
                                         onFocused = {
                                             kbLastFocusedKeyByKind[kind] = KB_CROSS_ID
+                                            realFocusedKeyId = KB_CROSS_ID
                                         },
                                         onActivate = { openCross() }
                                     )
@@ -1326,6 +1370,7 @@ private fun TvKeyboardSheet(
                                                         useHazeGlass = useHazeGlass,
                                                         onFocused = {
                                                             kbLastFocusedKeyByKind[kind] = kbKey.id
+                                                            realFocusedKeyId = kbKey.id
                                                         },
                                                         onActivate = { onKeyActivate(kbKey) }
                                                     )
@@ -1399,7 +1444,7 @@ private fun KbKeyButton(
                 RoundedCornerShape(10.dp)
             )
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = when {
                     focused -> KbCyan
                     kbKey.active -> KbCyan.copy(alpha = 0.55f)
@@ -1498,7 +1543,7 @@ private fun KbCrossCard(
                 RoundedCornerShape(16.dp)
             )
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = if (focused) KbCyan else KbCyan.copy(alpha = 0.35f),
                 shape = RoundedCornerShape(16.dp)
             )
@@ -1582,6 +1627,7 @@ private fun KbPillButton(
     rightFocus: FocusRequester,
     glassSpec: TvGlassSpec?,
     useHazeGlass: Boolean,
+    onFocusChanged: (Boolean) -> Unit = {},
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -1600,7 +1646,7 @@ private fun KbPillButton(
                 RoundedCornerShape(50)
             )
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = when {
                     focused -> KbCyan
                     primary -> KbCyan.copy(alpha = 0.45f)
@@ -1617,7 +1663,10 @@ private fun KbPillButton(
                 next = rightFocus
                 previous = leftFocus
             }
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocusChanged(it.isFocused)
+            }
             .hoverable(interaction)
             .kbActivationKeys(onActivate = onClick)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)

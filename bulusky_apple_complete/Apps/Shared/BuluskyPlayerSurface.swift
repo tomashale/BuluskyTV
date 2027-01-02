@@ -222,7 +222,11 @@ struct BuluskyPlayerSurface: View {
     var revealHudNonce: Int = 0
     var commandNonce: Int = 0
     var command: BuluskyPlaybackCommand = .info
+    /// tvOS fullscreen only: error overlay may take focus there; in the
+    /// browse preview it must not steal focus from browsing.
+    var isFullscreen: Bool = false
     var onOverlayChange: (Bool) -> Void = { _ in }
+    var onErrorChange: (Bool) -> Void = { _ in }
 
     @State private var isPlaying: Bool = true
     @State private var showHUD: Bool = true
@@ -233,6 +237,8 @@ struct BuluskyPlayerSurface: View {
     @State private var softDecode: Bool = false
     @State private var softRetried: Bool = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var overlayHideTask: Task<Void, Never>?
+    @FocusState private var errorRetryFocused: Bool
     @State private var overlay: String? = nil
     @State private var menuSection: String = "清晰度"
     @State private var playbackRate: Float = 1.0
@@ -257,6 +263,7 @@ struct BuluskyPlayerSurface: View {
                 )
 
                 playerLayer(channel: channel, url: url, route: route)
+                    .buluskyTvFocusable(false)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         toggleHUD()
@@ -272,6 +279,7 @@ struct BuluskyPlayerSurface: View {
 
                 if showHUD || playbackError != nil {
                     hudOverlay(channel: channel, route: route)
+                        .buluskyTvFocusable(false)
                         .buluskyOverscanSafe()
                         .transition(.opacity)
                 }
@@ -325,15 +333,40 @@ struct BuluskyPlayerSurface: View {
             handleCommand()
         }
         .onChange(of: overlay) { newValue in
-            onOverlayChange(newValue != nil)
+            // Modal overlays only: the info strip has no focusable
+            // controls, so the parent catcher must keep focus under it.
+            onOverlayChange(newValue == "menu" || newValue == "strip")
             if newValue == "menu" {
-                overlayFocus = "section-清晰度"
+                // A section from the other mode (live vs VOD) may not exist
+                // in this menu; focus must land on the selected section.
+                let sections = isVod
+                    ? ["清晰度", "字幕", "音轨", "倍速", "统计信息"]
+                    : ["清晰度", "线路", "收藏", "统计信息"]
+                if !sections.contains(menuSection) { menuSection = "清晰度" }
+                focusOverlayChip("section-\(menuSection)")
                 scheduleOverlayHide(seconds: 10)
             } else if newValue == "strip" {
-                overlayFocus = "episode-\(state.libraryQueueIndex)"
+                let index = min(max(state.libraryQueueIndex, 0),
+                                max(state.libraryQueue.count - 1, 0))
+                focusOverlayChip("episode-\(index)")
                 scheduleOverlayHide(seconds: 8)
             } else if newValue == "info" {
                 scheduleOverlayHide(seconds: 4)
+            } else {
+                overlayHideTask?.cancel()
+                overlayFocus = nil
+            }
+        }
+        .onChange(of: playbackError) { newValue in
+            onErrorChange(newValue != nil)
+        }
+        .onChange(of: overlayFocus) { newValue in
+            // Moving inside the menu/strip keeps it alive; previously it
+            // vanished mid-navigation and dropped focus.
+            if newValue != nil, overlay == "menu" {
+                scheduleOverlayHide(seconds: 10)
+            } else if newValue != nil, overlay == "strip" {
+                scheduleOverlayHide(seconds: 8)
             }
         }
         .onAppear {
@@ -341,6 +374,7 @@ struct BuluskyPlayerSurface: View {
         }
         .onDisappear {
             hideTask?.cancel()
+            overlayHideTask?.cancel()
         }
     }
 
@@ -480,8 +514,10 @@ struct BuluskyPlayerSurface: View {
                         .background(Color.accentColor)
                         .foregroundColor(.white)
                         .clipShape(Capsule())
+                        .buluskyTvFocus(cornerRadius: 14)
                 }
                 .buttonStyle(.plain)
+                .focused($errorRetryFocused)
 
                 if let channel = state.selectedChannel,
                    let group = state.group(for: channel), group.lines.count > 1 {
@@ -497,6 +533,7 @@ struct BuluskyPlayerSurface: View {
                             .background(Color.white.opacity(0.2))
                             .foregroundColor(.white)
                             .clipShape(Capsule())
+                            .buluskyTvFocus(cornerRadius: 14)
                     }
                     .buttonStyle(.plain)
                 }
@@ -514,6 +551,7 @@ struct BuluskyPlayerSurface: View {
                             .background(Color.white.opacity(0.2))
                             .foregroundColor(.white)
                             .clipShape(Capsule())
+                            .buluskyTvFocus(cornerRadius: 14)
                     }
                     .buttonStyle(.plain)
                 }
@@ -522,6 +560,7 @@ struct BuluskyPlayerSurface: View {
         }
         .padding(20)
         .frame(maxWidth: 320)
+        .buluskyFocusSection()
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
@@ -687,11 +726,20 @@ struct BuluskyPlayerSurface: View {
     }
 
     private func scheduleOverlayHide(seconds: UInt64) {
-        hideTask?.cancel()
-        hideTask = Task {
+        overlayHideTask?.cancel()
+        overlayHideTask = Task {
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run { overlay = nil }
+        }
+    }
+
+    /// Set after the overlay chips are inserted, otherwise the focus
+    /// engine drops a synchronous FocusState write during the transition.
+    private func focusOverlayChip(_ id: String) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            if overlay != nil { overlayFocus = id }
         }
     }
 
@@ -733,12 +781,14 @@ struct BuluskyPlayerSurface: View {
                         }
                     }
                 }
+                .buluskyFocusSection()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         menuOptions(channel: channel)
                     }
                     .padding(.vertical, 8)
                 }
+                .buluskyFocusSection()
             }
             .padding(.horizontal, 48)
             .padding(.vertical, 28)
@@ -780,9 +830,11 @@ struct BuluskyPlayerSurface: View {
         case "字幕":
             menuChip("开启", selected: state.subtitleEnabled, focusId: "sub-on") {
                 state.subtitleEnabled = true; reloadNonce += 1
+                scheduleOverlayHide(seconds: 10)
             }
             menuChip("关闭", selected: !state.subtitleEnabled, focusId: "sub-off") {
                 state.subtitleEnabled = false; reloadNonce += 1
+                scheduleOverlayHide(seconds: 10)
             }
         case "音轨":
             ForEach([("", "跟随片源"), ("zh", "中文"), ("en", "英语"),
@@ -790,6 +842,7 @@ struct BuluskyPlayerSurface: View {
                 menuChip(label, selected: state.audioLanguage == code,
                          focusId: "audio-\(code)") {
                     state.audioLanguage = code; reloadNonce += 1
+                    scheduleOverlayHide(seconds: 10)
                 }
             }
         case "倍速":
@@ -847,6 +900,7 @@ struct BuluskyPlayerSurface: View {
                         }
                         .padding(.vertical, 8)
                     }
+                    .buluskyFocusSection()
                     .onAppear {
                         proxy.scrollTo(state.libraryQueueIndex, anchor: .center)
                     }
@@ -925,7 +979,14 @@ struct BuluskyPlayerSurface: View {
         }
         state.recordPlaybackFailure(channel)
         playbackError = BuluskyChineseError.message(forRaw: rawMessage)
+        overlay = nil
         showHUD = true
+        #if os(tvOS)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if playbackError != nil && isFullscreen { errorRetryFocused = true }
+        }
+        #endif
     }
 
     private func retryPlayback() {

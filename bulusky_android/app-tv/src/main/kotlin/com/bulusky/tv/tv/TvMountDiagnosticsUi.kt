@@ -53,6 +53,7 @@ import androidx.media3.datasource.DataSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -608,6 +609,8 @@ internal fun TvMountDiagnosticsOverlay(
     var exportError by remember(mount.id) { mutableStateOf("") }
     var job by remember(mount.id) { mutableStateOf<Job?>(null) }
     val runFocus = remember { FocusRequester() }
+    var runFocused by remember { mutableStateOf(false) }
+    var diagLastFocus by remember { mutableStateOf<String?>(null) }
     val backFocus = remember { FocusRequester() }
 
     fun startDiagnosis() {
@@ -641,7 +644,21 @@ internal fun TvMountDiagnosticsOverlay(
     LaunchedEffect(mount.id) { startDiagnosis() }
     // 初始焦点落顶部运行/取消按钮（可见区），不落滚动区底部
     // 的返回按钮（焦点在屏外等于看不见焦点）。
-    TvDialogInitialFocus(runFocus, mount.id)
+    TvDialogInitialFocus(runFocus, mount.id, isFocused = { runFocused })
+    // 取消诊断按钮在 running 结束时被重新诊断按钮替换（不同节点）：
+    // 焦点原在取消按钮上会随节点移除消失，恢复到新按钮。
+    var wasRunning by remember { mutableStateOf(false) }
+    LaunchedEffect(running) {
+        if (running) {
+            wasRunning = true
+        } else if (wasRunning) {
+            wasRunning = false
+            if (diagLastFocus == "run") {
+                delay(60L)
+                tvRequestFocusVerified(runFocus) { runFocused }
+            }
+        }
+    }
     DisposableEffect(mount.id) {
         onDispose { job?.cancel() }
     }
@@ -696,7 +713,11 @@ internal fun TvMountDiagnosticsOverlay(
                     if (running) {
                         TvActionCapsule(
                             "取消诊断",
-                            Modifier.focusRequester(runFocus),
+                            Modifier.focusRequester(runFocus)
+                                .onFocusChanged {
+                                    runFocused = it.isFocused
+                                    if (it.isFocused) diagLastFocus = "run"
+                                },
                             accent = true
                         ) { job?.cancel() }
                     } else {
@@ -704,7 +725,11 @@ internal fun TvMountDiagnosticsOverlay(
                             if (report == null && !cancelled) {
                                 "运行诊断"
                             } else "重新诊断",
-                            Modifier.focusRequester(runFocus),
+                            Modifier.focusRequester(runFocus)
+                                .onFocusChanged {
+                                    runFocused = it.isFocused
+                                    if (it.isFocused) diagLastFocus = "run"
+                                },
                             accent = true
                         ) { startDiagnosis() }
                         if (report != null) {

@@ -124,6 +124,12 @@ public struct VodHubView: View {
                         withAnimation { proxy.scrollTo(newValue, anchor: .center) }
                     }
                 }
+                .onChange(of: items.map(\.id)) { _, ids in
+                    if let focusedItemId, !ids.contains(focusedItemId),
+                       let first = ids.first {
+                        self.focusedItemId = first
+                    }
+                }
                 }
                 .background(BuluskyAmbientBackground())
                 .searchable(text: $searchInput, prompt: "搜索影片")
@@ -233,11 +239,9 @@ public struct VodHubView: View {
                 } label: {
                     Text("全部")
                         .font(.caption.weight(.medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(selectedCategoryId == nil ? BuluskyTheme.accent.opacity(0.28) : BuluskyTheme.card)
-                        .foregroundStyle(selectedCategoryId == nil ? BuluskyTheme.accent : .primary)
-                        .clipShape(Capsule())
+                        .modifier(BuluskyBareChip(
+                            selected: selectedCategoryId == nil, horizontal: 12, vertical: 6
+                        ))
                 }
                 .buttonStyle(.plain)
 
@@ -393,6 +397,7 @@ public struct VodDetailSheet: View {
     @State private var errorMessage: String?
     @State private var selectedLineIndex = 0
     @State private var playTarget: VodPlayTarget?
+    @FocusState private var episodeFocus: Int?
 
     private let epColumns = [
         GridItem(.adaptive(minimum: 82), spacing: 8)
@@ -472,6 +477,7 @@ public struct VodDetailSheet: View {
                                                 .font(.caption.weight(.medium))
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 6)
+                                                .buluskyTvFocus(cornerRadius: 14)
                                                 .background(selectedLineIndex == idx ? BuluskyTheme.accent : BuluskyTheme.card)
                                                 .foregroundStyle(.white)
                                                 .clipShape(Capsule())
@@ -480,6 +486,7 @@ public struct VodDetailSheet: View {
                                     }
                                 }
                             }
+                            .buluskyFocusSection()
                         }
 
                         let safeIdx = min(selectedLineIndex, detail.lines.count - 1)
@@ -498,13 +505,16 @@ public struct VodDetailSheet: View {
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 9)
                                         .padding(.horizontal, 6)
+                                        .buluskyTvFocus(cornerRadius: 8)
                                         .background(BuluskyTheme.card)
                                         .foregroundStyle(.primary)
                                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
+                                .focused($episodeFocus, equals: epIdx)
                             }
                         }
+                        .buluskyFocusSection()
                     } else {
                         Text("暂无可用播放线路")
                             .font(.callout)
@@ -530,6 +540,12 @@ public struct VodDetailSheet: View {
             do {
                 detail = try await MacCmsVodClient.fetchDetail(source: source, remoteId: summary.remoteId)
                 selectedLineIndex = 0
+                #if os(tvOS)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if episodeFocus == nil { episodeFocus = 0 }
+                }
+                #endif
             } catch {
                 errorMessage = BuluskyChineseError.message(for: error)
             }
@@ -582,6 +598,7 @@ public struct VodPlayerSheet: View {
                 Color.black
                 if let player {
                     VideoPlayer(player: player)
+                        .buluskyTvFocusable(false)
                 }
                 if let errorMessage {
                     Text(errorMessage)
@@ -648,6 +665,10 @@ public struct VodPlayerSheet: View {
         .onDisappear {
             player?.pause()
             player = nil
+        }
+        .onPlayPauseCommand {
+            guard let player else { return }
+            if player.rate == 0 { player.play() } else { player.pause() }
         }
     }
 
@@ -716,6 +737,7 @@ public struct VodSourceManagerView: View {
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
+                                    .buluskyTvFocus(cornerRadius: 12)
                                     .background(src.enabled ? BuluskyTheme.accent : Color.secondary.opacity(0.25))
                                     .foregroundStyle(.white)
                                     .clipShape(Capsule())
@@ -727,6 +749,8 @@ public struct VodSourceManagerView: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .foregroundStyle(.secondary)
+                                    .padding(8)
+                                    .buluskyTvFocus(cornerRadius: 10)
                             }
                             .buttonStyle(.plain)
                         }

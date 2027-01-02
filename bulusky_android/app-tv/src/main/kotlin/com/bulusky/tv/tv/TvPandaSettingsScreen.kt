@@ -3,6 +3,7 @@
 package com.bulusky.tv.tv
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,7 +48,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,7 +81,9 @@ import com.bulusky.tv.core.BuluskyDesignTokens
 import com.bulusky.tv.data.UpdateCheckResult
 import com.bulusky.tv.data.UpdateChecker
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 /**
@@ -324,8 +326,8 @@ private fun Modifier.setSurface(focused: Boolean, hovered: Boolean, radiusDp: In
     val shape = RoundedCornerShape(radiusDp.dp)
     return when {
         focused -> this.clip(shape)
-            .background(SetCyan.copy(alpha = 0.18f))
-            .border(2.5.dp, SetCyan, shape)
+            .background(SetCyan.copy(alpha = 0.26f))
+            .border(1.5.dp, SetCyan, shape)
         hovered -> this.tvGlassSurface(spec, radiusDp, SetSurfaceSolid)
             .border(1.dp, Color.White.copy(alpha = 0.30f), shape)
         else -> this.tvGlassSurface(spec, radiusDp, SetSurfaceSolid)
@@ -365,6 +367,66 @@ internal fun TvDialogInitialFocus(
 internal fun Modifier.tvDialogFocusTrap(): Modifier =
     this.focusProperties { exit = { FocusRequester.Cancel } }.focusGroup()
 
+/**
+ * Verified focus request: success is the target's real focus state
+ * ([isFocused], fed by onFocusChanged), never the requestFocus()
+ * return value alone and never runCatching.isSuccess (that only
+ * proves no exception was thrown; requestFocus returns false for a
+ * detached/not-yet-composed node without throwing, so the old
+ * isSuccess checks always "succeeded" and fallbacks never ran).
+ * Retries cover lazy-list items that compose after a scroll.
+ * Without [isFocused] this degrades to retrying on the return value.
+ * Must be called from a coroutine; stops as soon as real focus lands
+ * so it never fights later D-pad moves beyond the retry window.
+ */
+internal suspend fun tvRequestFocusVerified(
+    requester: FocusRequester,
+    attempts: Int = 24,
+    intervalMs: Long = 50L,
+    isFocused: (() -> Boolean)? = null
+): Boolean {
+    repeat(attempts) {
+        if (isFocused?.invoke() == true) return true
+        val requested = runCatching { requester.requestFocus() }
+            .getOrDefault(false)
+        if (isFocused == null && requested) return true
+        delay(intervalMs)
+        if (isFocused?.invoke() == true) return true
+    }
+    return isFocused?.invoke() == true
+}
+
+/**
+ * QR bitmap cache: category content is disposed on every category
+ * switch, so remember{} regenerated the 512px QR on the main thread
+ * on every left/right pass through subscription/donation. Cache by
+ * content (bounded, no credential content beyond the QR payload the
+ * user already displays) and generate off the main thread.
+ */
+private object TvQrBitmapCache {
+    private val cache = LinkedHashMap<String, Bitmap?>()
+    @Synchronized fun peek(content: String): Bitmap? =
+        if (cache.containsKey(content)) cache[content] else null
+    @Synchronized fun has(content: String): Boolean = cache.containsKey(content)
+    @Synchronized fun put(content: String, bmp: Bitmap?) {
+        cache[content] = bmp
+        while (cache.size > 4) cache.remove(cache.keys.first())
+    }
+}
+
+internal suspend fun tvQrBitmapCached(content: String): Bitmap? {
+    if (content.isBlank()) return null
+    if (TvQrBitmapCache.has(content)) return TvQrBitmapCache.peek(content)
+    val bmp = withContext(Dispatchers.Default) {
+        runCatching { generateRealQrBitmap(content, 512) }.getOrNull()
+    }
+    TvQrBitmapCache.put(content, bmp)
+    return bmp
+}
+
+internal fun tvQrBitmapPeek(content: String): Bitmap? =
+    if (content.isBlank()) null else TvQrBitmapCache.peek(content)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PandaPillButton(
@@ -403,7 +465,7 @@ fun PandaPillButton(
                 }
             )
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = when {
                     focused && isDanger -> SetDanger
                     focused -> SetCyan
@@ -459,17 +521,20 @@ private fun SetSelectChip(
     Box(
         modifier = modifier
             .widthIn(min = 68.dp)
+            .graphicsLayer {
+                val sc = if (focused) 1.06f else 1f; scaleX = sc; scaleY = sc
+            }
             .clip(shape)
             .background(
                 when {
                     selected -> SetCyan.copy(alpha = if (focused) 0.92f else 0.14f)
-                    focused -> Color.White.copy(alpha = 0.16f)
+                    focused -> SetCyan.copy(alpha = 0.38f)
                     hovered -> Color.White.copy(alpha = 0.12f)
                     else -> Color.White.copy(alpha = 0.06f)
                 }
             )
             .border(
-                width = if (focused) 2.5.dp else 1.dp,
+                width = if (focused) 1.5.dp else 1.dp,
                 color = when {
                     focused -> SetCyan
                     selected -> SetCyan.copy(alpha = 0.40f)
@@ -568,6 +633,19 @@ private fun SetActionRow(
     var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    // Left/right value cycling (glass strength, AI preset, ...):
+    // key repeat fires ~every 50ms and each step recomposes the root
+    // and re-blurs every glass surface. Coalesce repeats to ~11/s;
+    // the first press is never delayed.
+    var lastAdjustAt by remember { mutableStateOf(0L) }
+    fun adjust(action: (() -> Unit)?): Boolean {
+        if (action == null) return false
+        val now = System.currentTimeMillis()
+        if (now - lastAdjustAt < 90L) return true
+        lastAdjustAt = now
+        action()
+        return true
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -577,8 +655,8 @@ private fun SetActionRow(
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown) {
                     when (ev.key) {
-                        Key.DirectionLeft -> if (onLeft != null) { onLeft(); true } else false
-                        Key.DirectionRight -> if (onRight != null) { onRight(); true } else false
+                        Key.DirectionLeft -> adjust(onLeft)
+                        Key.DirectionRight -> adjust(onRight)
                         else -> false
                     }
                 } else false
@@ -805,6 +883,7 @@ private fun SubscriptionContent(
     val nameLabelFocus = remember { FocusRequester() }
     val m3uBoxFocus = remember { FocusRequester() }
     val epgBoxFocus = remember { FocusRequester() }
+    val sourcePillFocus = remember { mutableMapOf<String, FocusRequester>() }
     var restoreTarget by remember { mutableStateOf<FocusRequester?>(null) }
     var wasDialogOpen by remember { mutableStateOf(false) }
     LaunchedEffect(dialogOpen) {
@@ -812,7 +891,11 @@ private fun SubscriptionContent(
             val target = restoreTarget
             if (target != null) {
                 delay(60L)
-                runCatching { target.requestFocus() }
+                // Opener may be gone (deleted source pill): fall back
+                // to manual-add instead of leaving no visible focus.
+                if (!tvRequestFocusVerified(target)) {
+                    tvRequestFocusVerified(manualButtonFocus)
+                }
                 restoreTarget = null
             }
         }
@@ -846,10 +929,15 @@ private fun SubscriptionContent(
             pairingState = "" to 0L
         }
     }
-    val qrBitmap = remember(qrAccessUrl, qrServerReady) {
-        if (qrServerReady && qrAccessUrl.isNotBlank()) {
-            runCatching { generateRealQrBitmap(qrAccessUrl, 512) }.getOrNull()
-        } else null
+    var qrBitmap by remember(qrAccessUrl, qrServerReady) {
+        mutableStateOf(
+            if (qrServerReady) tvQrBitmapPeek(qrAccessUrl) else null
+        )
+    }
+    LaunchedEffect(qrAccessUrl, qrServerReady) {
+        if (qrServerReady && qrAccessUrl.isNotBlank() && qrBitmap == null) {
+            qrBitmap = tvQrBitmapCached(qrAccessUrl)
+        }
     }
 
     fun handleAdd(pending: PendingSourceAdd) {
@@ -890,7 +978,7 @@ private fun SubscriptionContent(
                         if (qrBitmap != null) {
                             Modifier.clip(RoundedCornerShape(16.dp)).background(Color.White)
                                 .border(
-                                    if (qrFocused) 3.dp else 1.dp,
+                                    if (qrFocused) 1.5.dp else 1.dp,
                                     if (qrFocused) SetCyan else Color.White.copy(alpha = 0.25f),
                                     RoundedCornerShape(16.dp)
                                 )
@@ -1115,7 +1203,7 @@ private fun SubscriptionContent(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .border(
-                                if (switchFocused) 2.5.dp else 1.dp,
+                                if (switchFocused) 1.5.dp else 1.dp,
                                 if (switchFocused) SetCyan else Color.Transparent,
                                 RoundedCornerShape(12.dp)
                             )
@@ -1243,16 +1331,21 @@ private fun SubscriptionContent(
                 contentPadding = PaddingValues(end = 8.dp)
             ) {
                 items(sources, key = { it.id }) { entry ->
+                    val pillFocus = sourcePillFocus.getOrPut(entry.id) {
+                        FocusRequester()
+                    }
                     PandaPillButton(
                         label = entry.name.ifBlank { "未命名订阅" },
                         highlighted = entry.id == selected?.id,
-                        modifier = if (entry.enabled) Modifier
-                        else Modifier.graphicsLayer(alpha = 0.45f),
+                        modifier = (if (entry.enabled) Modifier
+                        else Modifier.graphicsLayer(alpha = 0.45f))
+                            .focusRequester(pillFocus),
                         onClick = {
                             inlineError = null
                             onSelectSource(entry.id)
                         },
                         onLongClick = {
+                            restoreTarget = pillFocus
                             onSelectSource(entry.id)
                             capsuleMenuSource = entry
                         }
@@ -1733,7 +1826,7 @@ private fun SourceFormDialog(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .border(
-                                if (switchFocused) 2.5.dp else 1.dp,
+                                if (switchFocused) 1.5.dp else 1.dp,
                                 if (switchFocused) SetCyan else Color.Transparent,
                                 RoundedCornerShape(12.dp)
                             )
@@ -1767,7 +1860,7 @@ private fun SourceFormDialog(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(12.dp))
                                 .border(
-                                    if (enabledFocused) 2.5.dp else 1.dp,
+                                    if (enabledFocused) 1.5.dp else 1.dp,
                                     if (enabledFocused) SetCyan else Color.Transparent,
                                     RoundedCornerShape(12.dp)
                                 )
@@ -2092,15 +2185,15 @@ private fun MountsContent(
         when {
             detailMountId != null -> {
                 delay(60L)
-                runCatching { detailBackFocus.requestFocus() }
+                tvRequestFocusVerified(detailBackFocus)
             }
             showAddGrid && mountEntries.isNotEmpty() -> {
                 delay(60L)
-                runCatching { scanFocus.requestFocus() }
+                tvRequestFocusVerified(scanFocus)
             }
             !showAddGrid && wasAddGrid && mountEntries.isNotEmpty() -> {
                 delay(60L)
-                runCatching { addButtonFocus.requestFocus() }
+                tvRequestFocusVerified(addButtonFocus)
             }
         }
         wasAddGrid = showAddGrid
@@ -2290,7 +2383,7 @@ private fun MountsContent(
                                         }
                                     )
                                     .border(
-                                        width = if (scanFocused) 2.5.dp else 1.dp,
+                                        width = if (scanFocused) 1.5.dp else 1.dp,
                                         color = if (scanFocused) SetCyan
                                         else SetCyan.copy(alpha = 0.45f),
                                         shape = scanShape
@@ -2683,14 +2776,16 @@ private fun ChannelManagerScreen(
     onChannelSplit: (channelId: String) -> Unit,
     onChannelLockLine: (channelId: String, lineIndex: Int) -> Unit
 ) {
-    var channels by remember(entries) { mutableStateOf(entries) }
+    var channels by remember(System.identityHashCode(entries), entries.size) {
+        mutableStateOf(entries)
+    }
     var searchText by remember { mutableStateOf("") }
     var selectedId by remember { mutableStateOf<String?>(null) }
     var mergeSourceId by remember { mutableStateOf<String?>(null) }
     var lockLineTarget by remember { mutableStateOf<PandaChannelEntry?>(null) }
     var keyboardRequest by remember { mutableStateOf<KeyboardRequest?>(null) }
     val backFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(60L); runCatching { backFocus.requestFocus() } }
+    LaunchedEffect(Unit) { delay(60L); tvRequestFocusVerified(backFocus) }
 
     val initialBackTick = remember { backTick }
     LaunchedEffect(backTick) {
@@ -3040,7 +3135,7 @@ private fun TvPandaLongTextScreen(
 ) {
     val scrollState = rememberScrollState()
     val backFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(60L); runCatching { backFocus.requestFocus() } }
+    LaunchedEffect(Unit) { delay(60L); tvRequestFocusVerified(backFocus) }
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -3108,7 +3203,7 @@ private fun TvProtectedGroupsScreen(
     onBack: () -> Unit
 ) {
     val backFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { delay(60L); runCatching { backFocus.requestFocus() } }
+    LaunchedEffect(Unit) { delay(60L); tvRequestFocusVerified(backFocus) }
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -3488,8 +3583,14 @@ fun TvPandaSettingsScreen(
     val contentInitialRequesters = remember {
         SettingsCategory.entries.associateWith { FocusRequester() }
     }
+    // Plain map, NOT snapshot state: this is written on every content
+    // focus move and was read by downTarget() during chip composition,
+    // so each left/right step invalidated and recomposed the whole
+    // settings page. downTarget is re-read whenever focus returns to
+    // the category row (focusInContent/category change recomposes),
+    // which is the only time the down target is used.
     val lastFocusByCategory = remember {
-        mutableStateMapOf<SettingsCategory, FocusRequester>()
+        mutableMapOf<SettingsCategory, FocusRequester>()
     }
     val resolutionChipRequesters = remember { List(4) { FocusRequester() } }
     val decodeChipRequesters = remember { List(3) { FocusRequester() } }
@@ -3526,11 +3627,17 @@ fun TvPandaSettingsScreen(
             else -> contentInitialRequesters.getValue(cat)
         }
 
+    var focusedCategoryChip by remember {
+        mutableStateOf<SettingsCategory?>(null)
+    }
     LaunchedEffect(Unit) {
-        delay(80L)
-        runCatching {
-            categoryChipRequesters.getValue(SettingsCategory.PLAYBACK).requestFocus()
-        }
+        // Focus the deep-linked category chip, not always PLAYBACK:
+        // chip focus switches category, so requesting PLAYBACK here
+        // silently undid initialCategory. Verify real chip focus.
+        tvRequestFocusVerified(
+            categoryChipRequesters.getValue(category),
+            isFocused = { focusedCategoryChip == category }
+        )
     }
     // 子页返回主分类页后恢复焦点（该分类最后控件或分类芯片）。
     var previousSubPage by remember { mutableStateOf(PandaSubPage.MAIN) }
@@ -3539,9 +3646,23 @@ fun TvPandaSettingsScreen(
             delay(60L)
             val target = lastFocusByCategory[category]
                 ?: categoryChipRequesters.getValue(category)
-            runCatching { target.requestFocus() }
+            tvRequestFocusVerified(target)
         }
         previousSubPage = subPage
+    }
+
+    // Category content debounce: holding left/right across the chip
+    // row used to dispose+compose every intermediate category
+    // (subscription QR, mount list, ...) per repeat step. Chip
+    // highlight follows focus immediately; heavy content only
+    // switches once focus settles (~90ms).
+    var displayedCategory by remember { mutableStateOf(category) }
+    val settingsScope = rememberCoroutineScope()
+    LaunchedEffect(category) {
+        if (displayedCategory != category) {
+            delay(90L)
+            displayedCategory = category
+        }
     }
 
     val backConsumable = subPage != PandaSubPage.MAIN || showUpdateDialog ||
@@ -3555,8 +3676,14 @@ fun TvPandaSettingsScreen(
             subPage != PandaSubPage.MAIN -> subPage = PandaSubPage.MAIN
             subscriptionDialogOpen -> subBackTick++
             mountsDialogOpen -> mountsBackTick++
-            focusInContent -> runCatching {
-                categoryChipRequesters.getValue(category).requestFocus()
+            focusInContent -> {
+                val target = categoryChipRequesters.getValue(category)
+                val cat = category
+                settingsScope.launch {
+                    tvRequestFocusVerified(target) {
+                        focusedCategoryChip == cat
+                    }
+                }
             }
             else -> onBack()
         }
@@ -3850,8 +3977,33 @@ fun TvPandaSettingsScreen(
                                     .weight(cat.label.length + 1.5f)
                                     .focusRequester(categoryChipRequesters.getValue(cat))
                                     .focusProperties { down = downTarget(cat) }
+                                    .onPreviewKeyEvent { ev ->
+                                        // Down during the 90ms content
+                                        // debounce: flush the pending
+                                        // category now and move focus
+                                        // once it composes, instead of
+                                        // a dead Down press.
+                                        if (ev.type == KeyEventType.KeyDown &&
+                                            ev.key == Key.DirectionDown &&
+                                            displayedCategory != cat
+                                        ) {
+                                            displayedCategory = cat
+                                            settingsScope.launch {
+                                                delay(60L)
+                                                tvRequestFocusVerified(
+                                                    downTarget(cat)
+                                                )
+                                            }
+                                            true
+                                        } else false
+                                    }
                                     .onFocusChanged {
-                                        if (it.isFocused) category = cat
+                                        if (it.isFocused) {
+                                            focusedCategoryChip = cat
+                                            category = cat
+                                        } else if (focusedCategoryChip == cat) {
+                                            focusedCategoryChip = null
+                                        }
                                     },
                                 onClick = { category = cat },
                                 fontSizeSp = 13,
@@ -3867,7 +4019,7 @@ fun TvPandaSettingsScreen(
                             .fillMaxWidth()
                             .onFocusChanged { focusInContent = it.hasFocus }
                     ) {
-                        when (category) {
+                        when (displayedCategory) {
                             SettingsCategory.PLAYBACK -> {
                                 // 定版：左侧单列四行，其余播放项不在本页出现。
                                 // 左边缘与页眉/分类行同为页边距 32dp；选项
@@ -4654,12 +4806,16 @@ fun TvPandaSettingsScreen(
                                 var donationFocused by remember {
                                     mutableStateOf(false)
                                 }
-                                val donationBitmap = remember(donationQrContent) {
-                                    if (donationQrContent.isNotBlank()) {
-                                        runCatching {
-                                            generateRealQrBitmap(donationQrContent, 512)
-                                        }.getOrNull()
-                                    } else null
+                                var donationBitmap by remember(donationQrContent) {
+                                    mutableStateOf(tvQrBitmapPeek(donationQrContent))
+                                }
+                                LaunchedEffect(donationQrContent) {
+                                    if (donationQrContent.isNotBlank() &&
+                                        donationBitmap == null
+                                    ) {
+                                        donationBitmap =
+                                            tvQrBitmapCached(donationQrContent)
+                                    }
                                 }
                                 Column(
                                     modifier = Modifier.fillMaxSize(),
@@ -4710,7 +4866,7 @@ fun TvPandaSettingsScreen(
                                                 }
                                                 .focusable()
                                                 .border(
-                                                    if (donationFocused) 3.dp else 0.dp,
+                                                    if (donationFocused) 1.5.dp else 0.dp,
                                                     if (donationFocused) SetCyan
                                                     else Color.Transparent,
                                                     RoundedCornerShape(16.dp)
@@ -4745,7 +4901,7 @@ fun TvPandaSettingsScreen(
                                                 }
                                                 .focusable()
                                                 .border(
-                                                    if (donationFocused) 3.dp else 0.dp,
+                                                    if (donationFocused) 1.5.dp else 0.dp,
                                                     if (donationFocused) SetCyan
                                                     else Color.Transparent,
                                                     RoundedCornerShape(16.dp)
@@ -4850,7 +5006,7 @@ fun TvPandaSourcesSplitScreen(
     val initialFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
         delay(80L)
-        runCatching { initialFocus.requestFocus() }
+        tvRequestFocusVerified(initialFocus)
     }
     Column(
         modifier = Modifier

@@ -48,6 +48,9 @@ public struct BuluskyMountManagerView: View {
     @State private var statusText = ""
     @State private var isWorking = false
     @State private var showFolderPicker = false
+    /// "kind-<raw>" / "name" / "save": restore targets after edit, delete
+    /// and save (disabled/removed controls otherwise drop focus).
+    @FocusState private var mountFocus: String?
 
     public init(state: BuluskyAppState, formFactor: BuluskyFormFactor = .phone) {
         self.state = state
@@ -66,6 +69,7 @@ public struct BuluskyMountManagerView: View {
                         .padding(.vertical, 12)
                 }
                 .buttonStyle(.borderedProminent)
+                .buluskyFocusSection()
 
                 kindGrid
                 formSection
@@ -119,6 +123,7 @@ public struct BuluskyMountManagerView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
+                    .buluskyTvFocus(cornerRadius: 14, enabled: formFactor == .tv)
                     .background(
                         selected ? BuluskyTheme.accent.opacity(0.20) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -126,6 +131,7 @@ public struct BuluskyMountManagerView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focused($mountFocus, equals: "kind-\(item.rawValue)")
                 .accessibilityLabel(item.displayName)
             }
         }
@@ -143,6 +149,7 @@ public struct BuluskyMountManagerView: View {
 
             TextField("名称（可选）", text: $name)
                 .buluskyRoundedTextField()
+                .focused($mountFocus, equals: "name")
 
             if kind == .local {
                 #if os(tvOS)
@@ -201,6 +208,7 @@ public struct BuluskyMountManagerView: View {
                     Task { await save() }
                 }
                 .buttonStyle(.borderedProminent)
+                .focused($mountFocus, equals: "save")
                 .disabled(isWorking || !canSave)
                 if editingId != nil {
                     Button("取消编辑") { resetForm() }
@@ -211,6 +219,7 @@ public struct BuluskyMountManagerView: View {
         }
         .padding(16)
         .buluskyGlassCard(cornerRadius: 18)
+        .buluskyFocusSection()
     }
 
     private var canSave: Bool {
@@ -286,9 +295,15 @@ public struct BuluskyMountManagerView: View {
                 .accessibilityLabel(mount.enabled ? "停用挂载" : "启用挂载")
             }
             HStack(spacing: 14) {
-                Button("编辑") { beginEdit(mount) }
-                Button("重新扫描") {
+                Button { beginEdit(mount) } label: {
+                    Text("编辑").padding(.horizontal, 10).padding(.vertical, 6)
+                        .buluskyTvFocus(cornerRadius: 10, enabled: formFactor == .tv)
+                }
+                Button {
                     state.libraryStore.manualRefresh(state: state, mountId: mount.id)
+                } label: {
+                    Text("重新扫描").padding(.horizontal, 10).padding(.vertical, 6)
+                        .buluskyTvFocus(cornerRadius: 10, enabled: formFactor == .tv)
                 }
                 .disabled(!mount.enabled)
                 Spacer()
@@ -296,8 +311,12 @@ public struct BuluskyMountManagerView: View {
                     if editingId == mount.id { resetForm() }
                     state.removeMount(id: mount.id)
                     statusText = "已删除挂载「\(mount.displayName)」。"
+                    // Focused row was removed; land on its kind tile.
+                    mountFocus = "kind-\(mount.kind.rawValue)"
                 } label: {
                     Label("删除", systemImage: "trash")
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .buluskyTvFocus(cornerRadius: 10, enabled: formFactor == .tv)
                 }
             }
             .font(.callout)
@@ -326,6 +345,12 @@ public struct BuluskyMountManagerView: View {
         localBookmark = mount.localBookmark
         localPath = mount.localPath
         statusText = ""
+        if formFactor == .tv {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                mountFocus = "name"
+            }
+        }
     }
 
     private func resetForm() {
@@ -374,7 +399,18 @@ public struct BuluskyMountManagerView: View {
     /// on failure.
     private func save() async {
         isWorking = true
-        defer { isWorking = false }
+        defer {
+            isWorking = false
+            // Disabling the focused save button dropped focus; restore it
+            // (or the kind tile when the form reset made save disabled).
+            if formFactor == .tv && mountFocus == nil {
+                let target = canSave ? "save" : "kind-\(kind.rawValue)"
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    if mountFocus == nil { mountFocus = target }
+                }
+            }
+        }
         var mount = BuluskyMountConfig(
             id: editingId ?? UUID(),
             name: name.trimmingCharacters(in: .whitespaces),
@@ -453,6 +489,7 @@ public struct BuluskyLibraryView: View {
     @State private var previewItem: AppleLibraryItem?
     @State private var previewTask: Task<Void, Never>?
     @State private var didInitialFocus = false
+    @FocusState private var chromeFocused: Bool
 
     public init(state: BuluskyAppState, formFactor: BuluskyFormFactor = .phone) {
         self.state = state
@@ -540,8 +577,16 @@ public struct BuluskyLibraryView: View {
                 schedulePreview()
             }
         }
-        .onChange(of: items.count) { _, _ in
+        .onChange(of: items.map(\.id)) { _, ids in
             setInitialFocusIfNeeded()
+            // Focused card removed by a scan/mount change: land on the
+            // first remaining card instead of dropping to the tab bar.
+            // (focusedId is nil when focus is in header/preview/tab bar,
+            // so this never steals from chrome.)
+            if formFactor == .tv, let focusedId, !ids.contains(focusedId),
+               let first = ids.first {
+                self.focusedId = first
+            }
         }
     }
 
@@ -567,21 +612,32 @@ public struct BuluskyLibraryView: View {
             Spacer()
             if store.isScanning {
                 ProgressView()
-                Button("取消扫描") { store.cancelScan() }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(BuluskyTheme.accent)
+                Button { store.cancelScan() } label: {
+                    Text("取消扫描").padding(.horizontal, 10).padding(.vertical, 6)
+                        .buluskyTvFocus(cornerRadius: 10, enabled: formFactor == .tv)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(BuluskyTheme.accent)
+                .focused($chromeFocused)
             } else if !state.mounts.isEmpty {
-                Button("刷新扫描") { store.manualRefresh(state: state) }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(BuluskyTheme.accent)
+                Button { store.manualRefresh(state: state) } label: {
+                    Text("刷新扫描").padding(.horizontal, 10).padding(.vertical, 6)
+                        .buluskyTvFocus(cornerRadius: 10, enabled: formFactor == .tv)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(BuluskyTheme.accent)
+                .focused($chromeFocused)
             }
             NavigationLink {
                 VodHubView(store: vodStore)
             } label: {
                 Text("点播源库")
                     .foregroundStyle(BuluskyTheme.accent)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .buluskyTvFocus(cornerRadius: 10, enabled: formFactor == .tv)
             }
             .buttonStyle(.plain)
+            .focused($chromeFocused)
         }
         .buluskyFocusSection()
     }
@@ -606,6 +662,7 @@ public struct BuluskyLibraryView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)
+        .buluskyFocusSection()
     }
 
     /// Focused-item header: dimmed real poster backdrop (never a fake
@@ -647,9 +704,12 @@ public struct BuluskyLibraryView: View {
                     } label: {
                         Label("立即播放", systemImage: "play.fill")
                             .font(.headline)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .buluskyTvFocus(cornerRadius: 12, enabled: formFactor == .tv)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(BuluskyTheme.accent)
+                    .focused($chromeFocused)
                     Button {
                         state.toggleFavoriteLibrary(item)
                     } label: {
@@ -658,9 +718,12 @@ public struct BuluskyLibraryView: View {
                             systemImage: state.favoriteLibraryIds.contains(item.id)
                                 ? "star.fill" : "star"
                         )
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .buluskyTvFocus(cornerRadius: 12, enabled: formFactor == .tv)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.white)
+                    .focused($chromeFocused)
                 }
             }
             .padding(formFactor == .tv ? 36 : 20)
@@ -719,7 +782,7 @@ public struct BuluskyLibraryView: View {
         didInitialFocus = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 150_000_000)
-            if focusedId == nil { focusedId = first.id }
+            if focusedId == nil && !chromeFocused { focusedId = first.id }
         }
     }
 
@@ -805,6 +868,10 @@ private struct BuluskyMutedPreview: View {
                 Color.clear
             }
         }
+        // Preview only: must never take remote focus or taps (native
+        // transport controls would trap the focus engine).
+        .focusable(false)
+        .allowsHitTesting(false)
         .onAppear {
             let item: AVPlayerItem
             if headers.isEmpty {
@@ -875,6 +942,8 @@ public struct BuluskyLibraryDetailView: View {
     @State private var isLoading = false
     @State private var errorText = ""
     @FocusState private var playFocused: Bool
+    @FocusState private var chromeFocused: Bool
+    @State private var didInitialFocus = false
 
     public init(state: BuluskyAppState, item: AppleLibraryItem,
                 formFactor: BuluskyFormFactor = .phone) {
@@ -946,7 +1015,9 @@ public struct BuluskyLibraryDetailView: View {
                         )
                     }
                     .buttonStyle(.bordered)
+                    .focused($chromeFocused)
                 }
+                .buluskyFocusSection()
                 if !episodes.isEmpty {
                     Text("选集（共 \(episodes.count) 集）")
                         .font(.headline)
@@ -976,16 +1047,25 @@ public struct BuluskyLibraryDetailView: View {
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("关闭") { dismiss() }
+                    .focused($chromeFocused)
             }
         }
         .task { await loadDetail() }
-        .onAppear {
-            if formFactor == .tv {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 200_000_000)
-                    playFocused = true
-                }
-            }
+        .onAppear { focusPlayIfReady() }
+        .onChange(of: episodes.count) { _, _ in focusPlayIfReady() }
+        .onChange(of: isLoading) { _, _ in focusPlayIfReady() }
+    }
+
+    /// Initial focus on Play, but only once it is actually enabled
+    /// (series Play is disabled until episodes load; focusing a disabled
+    /// button drops focus) and never over a user-moved chrome focus.
+    private func focusPlayIfReady() {
+        guard formFactor == .tv, !didInitialFocus,
+              !(item.isSeries && episodes.isEmpty) else { return }
+        didInitialFocus = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if !chromeFocused { playFocused = true }
         }
     }
 
@@ -1051,6 +1131,7 @@ public struct BuluskyFavoritesView: View {
     var formFactor: BuluskyFormFactor = .phone
     @State private var segment = 0
     @State private var selectedItem: AppleLibraryItem?
+    @FocusState private var focusedId: String?
 
     public init(state: BuluskyAppState, formFactor: BuluskyFormFactor = .phone) {
         self.state = state
@@ -1072,6 +1153,7 @@ public struct BuluskyFavoritesView: View {
             }
             .pickerStyle(.segmented)
             .padding(formFactor.pagePadding)
+            .buluskyFocusSection()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     switch segment {
@@ -1096,6 +1178,8 @@ public struct BuluskyFavoritesView: View {
                                         )
                                     }
                                     .buttonStyle(.plain)
+                                    .focused($focusedId, equals: item.id)
+                                    .id(item.id)
                                 }
                             }
                             .buluskyFocusSection()
@@ -1118,6 +1202,13 @@ public struct BuluskyFavoritesView: View {
             }
         }
         .onAppear { state.libraryStore.ensureLoadedAndMaybeScan(state: state) }
+        .onChange(of: favoriteItems.map(\.id)) { _, ids in
+            // Unfavouriting the focused card (via detail) removes it.
+            if formFactor == .tv, let focusedId, !ids.contains(focusedId),
+               let first = ids.first {
+                self.focusedId = first
+            }
+        }
     }
 
     @ViewBuilder
@@ -1125,11 +1216,14 @@ public struct BuluskyFavoritesView: View {
         if groups.isEmpty {
             Text(empty).foregroundStyle(.secondary)
         } else {
-            ForEach(groups) { group in
-                ChannelGroupRow(state: state, group: group, large: formFactor == .tv)
-                    .padding(12)
-                    .buluskyGlassCard(cornerRadius: 16)
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(groups) { group in
+                    ChannelGroupRow(state: state, group: group, large: formFactor == .tv)
+                        .padding(12)
+                        .buluskyGlassCard(cornerRadius: 16)
+                }
             }
+            .buluskyFocusSection()
         }
     }
 }
@@ -1147,6 +1241,8 @@ public struct BuluskySearchView: View {
     @State private var yearFilter = "全部年份"
     @State private var selectedItem: AppleLibraryItem?
     @FocusState private var searchFocused: Bool
+    @FocusState private var focusedId: String?
+    @State private var didInitialFocus = false
 
     public init(state: BuluskyAppState, formFactor: BuluskyFormFactor = .phone) {
         self.state = state
@@ -1224,11 +1320,14 @@ public struct BuluskySearchView: View {
                 if !liveResults.isEmpty {
                     Text("直播频道")
                         .font(.headline)
-                    ForEach(liveResults) { group in
-                        ChannelGroupRow(state: state, group: group, large: formFactor == .tv)
-                            .padding(12)
-                            .buluskyGlassCard(cornerRadius: 16)
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(liveResults) { group in
+                            ChannelGroupRow(state: state, group: group, large: formFactor == .tv)
+                                .padding(12)
+                                .buluskyGlassCard(cornerRadius: 16)
+                        }
                     }
+                    .buluskyFocusSection()
                 }
 
                 Text("影视库（\(filteredItems.count) 部）")
@@ -1250,6 +1349,8 @@ public struct BuluskySearchView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .focused($focusedId, equals: item.id)
+                            .id(item.id)
                         }
                     }
                     .buluskyFocusSection()
@@ -1266,11 +1367,20 @@ public struct BuluskySearchView: View {
         }
         .onAppear {
             state.libraryStore.ensureLoadedAndMaybeScan(state: state)
-            if formFactor == .tv {
+            // First entry only: re-appearing (tab return) must not steal
+            // focus back to the search field from results/filters.
+            if formFactor == .tv && !didInitialFocus {
+                didInitialFocus = true
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 200_000_000)
-                    searchFocused = true
+                    if focusedId == nil { searchFocused = true }
                 }
+            }
+        }
+        .onChange(of: filteredItems.map(\.id)) { _, ids in
+            if formFactor == .tv, let focusedId, !ids.contains(focusedId),
+               let first = ids.first {
+                self.focusedId = first
             }
         }
     }
@@ -1290,16 +1400,16 @@ public struct BuluskySearchView: View {
                     .foregroundStyle(.secondary)
                 ForEach(options, id: \.self) { option in
                     let selected = selection.wrappedValue == option
-                    Button(option) { selection.wrappedValue = option }
-                        .buttonStyle(.plain)
-                        .font(formFactor == .tv ? .title3.weight(.semibold) : .caption.weight(.medium))
-                        .padding(.horizontal, formFactor == .tv ? 22 : 12)
-                        .padding(.vertical, formFactor == .tv ? 12 : 7)
-                        .background(
-                            selected ? BuluskyTheme.accent.opacity(0.28) : Color.clear,
-                            in: Capsule()
-                        )
-                        .foregroundStyle(selected ? BuluskyTheme.accent : Color.primary)
+                    Button { selection.wrappedValue = option } label: {
+                        Text(option)
+                            .font(formFactor == .tv ? .title3.weight(.semibold) : .caption.weight(.medium))
+                            .modifier(BuluskyBareChip(
+                                selected: selected,
+                                horizontal: formFactor == .tv ? 22 : 12,
+                                vertical: formFactor == .tv ? 12 : 7
+                            ))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.vertical, 4)

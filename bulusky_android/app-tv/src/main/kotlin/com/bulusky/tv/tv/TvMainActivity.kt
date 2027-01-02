@@ -301,6 +301,8 @@ private data class ActivePinPrompt(
     val targetGroup: String? = null
 )
 
+private val XMLTV_OFFSET_REGEX = Regex("([+-])(\d{2})(\d{2})")
+
 class TvMainActivity : ComponentActivity() {
     private var onStepChannel: ((Int) -> Unit)? = null
     private var onToggleChannelBar: (() -> Unit)? = null
@@ -776,10 +778,13 @@ class TvMainActivity : ComponentActivity() {
     private var centerDownAt = 0L
     private var centerLongFired = false
     private val centerLongRunnable = Runnable {
-        centerLongFired = true
-        onLongPressCenter?.invoke()
+        // Only mark fired when the handler actually handled it.
+        // Previously every 650ms hold (settings, library, keyboard,
+        // dialogs) swallowed the key-up, breaking combinedClickable
+        // long-click completion and plain click release there.
+        centerLongFired = onLongPressCenter?.invoke() == true
     }
-    var onLongPressCenter: (() -> Unit)? = null
+    var onLongPressCenter: (() -> Boolean)? = null
     // 返回 true 表示已作跳台数字消费；false 放行给聚焦输入框（搜索框数字归输入）。
     var onDigitKey: ((Int) -> Boolean)? = null
     var onMediaKey: ((Int) -> Unit)? = null
@@ -1071,7 +1076,15 @@ private fun TvLiveExperienceScreen(
     val menuPressTimes = remember { mutableListOf<Long>() }
     val liveFocusRequester = remember { FocusRequester() }
     val hazeState = rememberHazeState()
-    fun touchChrome() { lastInteractionAt = System.currentTimeMillis(); chromeVisible = true }
+    // Throttled: called on every focus move; writing lastInteractionAt
+    // (read by hide-timer effects in this root scope) recomposed the
+    // whole screen per D-pad repeat step. 250ms still extends the
+    // 4s hide timers while navigating.
+    fun touchChrome() {
+        val now = System.currentTimeMillis()
+        if (now - lastInteractionAt >= 250L) lastInteractionAt = now
+        if (!chromeVisible) chromeVisible = true
+    }
     // 敏感数据加密落盘助手：订阅 URL/历史 URL/收藏 URL/死线路 URL 等经
     // TvCrypto（KeyStore AES-GCM）存 <key>_enc；旧明文读到后迁移并删明文键；
     // 加密失败不回退明文（保留旧密文，调用方提示）。
@@ -1350,6 +1363,7 @@ private fun TvLiveExperienceScreen(
     val searchLastFilterFocus = remember { FocusRequester() }
     val searchPosterFocus = remember { FocusRequester() }
     val favFirstFocus = remember { FocusRequester() }
+    val searchTabFocus = remember { FocusRequester() }
     var lastSearchReturnFocus by remember { mutableStateOf<FocusRequester?>(null) }
     // 点播播放器状态（与直播沉浸分离：vodItem 非空即点播控制层）。
     var vodItem by remember { mutableStateOf<TvMediaItem?>(null) }
@@ -1435,6 +1449,15 @@ private fun TvLiveExperienceScreen(
     // 焦点记忆（主屏）：频道卡/影片卡最后聚焦项，菜单/详情关闭后还原。
     var lastFocusedChannelId by remember { mutableStateOf<String?>(null) }
     var lastFocusedFilmId by remember { mutableStateOf<String?>(null) }
+    // Real current focus (cleared on blur), unlike the last-focused
+    // memory above. Restore verification checks this, not the
+    // requestFocus() return value.
+    var mainRealFocusedKey by remember { mutableStateOf<String?>(null) }
+    fun realFocusTracker(key: String): Modifier =
+        Modifier.onFocusChanged {
+            if (it.hasFocus) mainRealFocusedKey = key
+            else if (mainRealFocusedKey == key) mainRealFocusedKey = null
+        }
     val channelCardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val filmCardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     var mainOverlayWasOpen by remember { mutableStateOf(false) }
@@ -1506,6 +1529,20 @@ private fun TvLiveExperienceScreen(
     // 线路索引：频道表发布时一次建好。旧 routesFor 每次全表扫
     // 11204 条且逐条克隆死线路表，台卡组合/选线/菜单反复调用
     // 在主线程抢 CPU，是直播列表与起播变卡的实锤嫌疑之一。
+    // Was routeCountsFor(allChannels) inline at both bottom-bar call
+    // sites: O(channel table) groupBy on every root recomposition,
+    // i.e. every focus move.
+    val routeCounts = remember(channelsVersion) {
+        routeCountsFor(allChannels)
+    }
+    // Settings state construction ran these over the full channel
+    // table on every root recomposition while in settings.
+    val availableGroupsCached = remember(channelsVersion) {
+        allChannels.map { it.group }.distinct().sorted()
+    }
+    val deadRouteCountCached = remember(deadRouteTick) {
+        deadRouteMap().count { it.value[0] >= 3 }
+    }
     val routesByKey = remember(channelsVersion) {
         allChannels.groupBy { ch ->
             ch.routeKeyOverride.ifBlank { ch.tvgId.ifBlank { ch.name }.lowercase() }
@@ -1713,7 +1750,7 @@ private fun TvLiveExperienceScreen(
             val min = digits.substring(10, 12).toInt()
             val sec = if (digits.length >= 14) digits.substring(12, 14).toInt() else 0
             // XMLTV 时区偏移（如 +0800）必须解析，跨时区节目不错位；无偏移按本地。
-            val offsetMatch = Regex("([+-])(\\d{2})(\\d{2})")
+            val offsetMatch = XMLTV_OFFSET_REGEX
                 .find(raw.substring(digits.length))
             val zone = if (offsetMatch != null) {
                 val sign = if (offsetMatch.groupValues[1] == "-") -1 else 1
@@ -1728,10 +1765,23 @@ private fun TvLiveExperienceScreen(
         }.getOrNull()
     }
 
-    /** 真实 EPG 当前/下一档/进度；无 XMLTV 数据返回空，不编造、不弹失败。 */
+    // EPG per-channel cache (1-minute bucket): card composition used
+    // to re-run lookup + parse every programme timestamp (Regex +
+    // GregorianCalendar each) twice per visible card on every focus
+    // move. Cache key includes epgRefreshTick via remember below.
+    val epgInfoCache = remember(epgRefreshTick) {
+        mutableMapOf<String, Triple<String, String, Float?>>()
+    }
     fun epgNowNext(ch: TvChannelItem): Triple<String, String, Float?> {
+        val bucket = System.currentTimeMillis() / 60_000L
+        val cacheKey = ch.id + "|" + bucket
+        epgInfoCache[cacheKey]?.let { return it }
         val progs = epgLookup(ch)
-        if (progs.isEmpty()) return Triple("", "", null)
+        if (progs.isEmpty()) {
+            val empty = Triple("", "", null)
+            epgInfoCache[cacheKey] = empty
+            return empty
+        }
         val nowMs = System.currentTimeMillis()
         var current = ""
         var next = ""
@@ -1747,65 +1797,38 @@ private fun TvLiveExperienceScreen(
                 next = prog.title
             }
         }
-        return Triple(current, next, progress)
+        val result = Triple(current, next, progress)
+        if (epgInfoCache.size > 512) epgInfoCache.clear()
+        epgInfoCache[cacheKey] = result
+        return result
     }
 
     val currentEpgTitle = remember(activeChannel?.id, activeChannel?.name, epgRefreshTick) {
         if (activeChannel == null) {
             null
         } else {
-            val progs = epgLookup(activeChannel)
-            val nowMs = System.currentTimeMillis()
-            val matched = progs.firstOrNull { p ->
-                val s = parseXmltvEpochMs(p.start)
-                val e = parseXmltvEpochMs(p.stop)
-                s != null && e != null && nowMs in s..e
-            }
-            val nextProg = progs.firstOrNull { p ->
-                val s = parseXmltvEpochMs(p.start)
-                s != null && s > nowMs
-            }
+            val (current, next, _) = epgNowNext(activeChannel)
             when {
-                matched != null && nextProg != null -> "${matched.title} → 下一档：${nextProg.title}"
-                matched != null -> matched.title
-                nextProg != null -> "即将播出：${nextProg.title}"
-                else -> progs.firstOrNull()?.title
+                current.isNotBlank() && next.isNotBlank() ->
+                    "$current → 下一档：$next"
+                current.isNotBlank() -> current
+                next.isNotBlank() -> "即将播出：$next"
+                else -> epgLookup(activeChannel).firstOrNull()?.title
             }
         }
     }
 
-    // 每频道 EPG 当前/下一档 + 进度（真实 XMLTV 数据；无数据返回空/null 不造假）
     fun epgTextFor(ch: TvChannelItem): String {
-        val progs = epgLookup(ch)
-        if (progs.isEmpty()) return ""
-        val nowMs = System.currentTimeMillis()
-        val current = progs.firstOrNull { prog ->
-            val s = parseXmltvEpochMs(prog.start)
-            val e = parseXmltvEpochMs(prog.stop)
-            s != null && e != null && nowMs in s..e
-        }
-        val next = progs.firstOrNull { prog ->
-            val s = parseXmltvEpochMs(prog.start)
-            s != null && s > nowMs
-        }
+        val (current, next, _) = epgNowNext(ch)
         return when {
-            current != null && next != null -> "正在播：${current.title} · 下一档：${next.title}"
-            current != null -> "正在播：${current.title}"
-            next != null -> "即将播出：${next.title}"
+            current.isNotBlank() && next.isNotBlank() ->
+                "正在播：$current · 下一档：$next"
+            current.isNotBlank() -> "正在播：$current"
+            next.isNotBlank() -> "即将播出：$next"
             else -> ""
         }
     }
-    fun epgProgressFor(ch: TvChannelItem): Float? {
-        val nowMs = System.currentTimeMillis()
-        for (prog in epgLookup(ch)) {
-            val s = parseXmltvEpochMs(prog.start) ?: continue
-            val e = parseXmltvEpochMs(prog.stop) ?: continue
-            if (nowMs in s until e && e > s) {
-                return ((nowMs - s).toFloat() / (e - s).toFloat()).coerceIn(0f, 1f)
-            }
-        }
-        return null
-    }
+    fun epgProgressFor(ch: TvChannelItem): Float? = epgNowNext(ch).third
 
     LaunchedEffect(activeChannel?.id, activeStreamUrl, autoSkipIntroOutro, autoPlayNext) {
         playerAdapter.setOnAutoSkipNext {
@@ -2032,8 +2055,15 @@ private fun TvLiveExperienceScreen(
         persistFilmFavorites()
     }
 
+    // Index once per library publish: rehydratedFilm and favorites
+    // cards previously linear-scanned tens of thousands of items
+    // per visible card on every recomposition.
+    val libraryById = remember(
+        System.identityHashCode(libraryItemsCache),
+        libraryItemsCache.size
+    ) { libraryItemsCache.associateBy { it.id } }
     fun rehydratedFilm(item: TvMediaItem): TvMediaItem =
-        libraryItemsCache.firstOrNull { it.id == item.id } ?: item
+        libraryById[item.id] ?: item
 
     fun loadHistoryAndFilmFavorites() {
         val detailRaw = getEncryptedPref("watch_history_detail_json")
@@ -5790,10 +5820,12 @@ private fun TvLiveExperienceScreen(
         }
         delay(60L)
         when {
-            liveMenu != null ->
-                runCatching { liveMenuFirstFocus.requestFocus() }
-            liveControlsVisible ->
-                runCatching { livePlayFocus.requestFocus() }
+            liveMenu != null -> tvRequestFocusVerified(
+                liveMenuFirstFocus
+            ) { mainRealFocusedKey == "liveMenuFirst" }
+            liveControlsVisible -> tvRequestFocusVerified(
+                livePlayFocus
+            ) { mainRealFocusedKey == "livePlay" }
             else -> Unit
         }
     }
@@ -5950,8 +5982,15 @@ private fun TvLiveExperienceScreen(
             val targetId = lastFocusedChannelId
                 ?.takeIf { id -> displayedChannels.any { it.id == id } }
                 ?: displayedChannels[idx].id
-            runCatching {
-                channelCardFocusRequesters[targetId]?.requestFocus()
+            val cardTarget = channelCardFocusRequesters[targetId]
+            val restored = cardTarget != null &&
+                tvRequestFocusVerified(cardTarget) {
+                    mainRealFocusedKey == "ch:$targetId"
+                }
+            if (!restored) {
+                tvRequestFocusVerified(liveFocusRequester) {
+                    mainRealFocusedKey == "liveTab"
+                }
             }
         }
     }
@@ -5962,8 +6001,12 @@ private fun TvLiveExperienceScreen(
         }
         delay(80L)
         when (activeTab) {
-            TvTopTab.SEARCH -> runCatching { searchFirstFilterFocus.requestFocus() }
-            TvTopTab.FAVORITES -> runCatching { favFirstFocus.requestFocus() }
+            TvTopTab.SEARCH -> tvRequestFocusVerified(
+                searchFirstFilterFocus
+            ) { mainRealFocusedKey == "searchFirst" }
+            TvTopTab.FAVORITES -> tvRequestFocusVerified(
+                favFirstFocus
+            ) { mainRealFocusedKey == "favFirst" }
             else -> Unit
         }
     }
@@ -6031,15 +6074,35 @@ private fun TvLiveExperienceScreen(
         } else if (mainOverlayWasOpen) {
             mainOverlayWasOpen = false
             delay(60L)
-            val filmTarget = lastFocusedFilmId?.let { filmCardFocusRequesters[it] }
-            val channelTarget = lastFocusedChannelId?.let {
+            // Verify by real focus state: runCatching{}.isSuccess
+            // only proved no exception, so the fallback below was
+            // unreachable and focus silently vanished.
+            val filmId = lastFocusedFilmId
+            val filmTarget = filmId?.let { filmCardFocusRequesters[it] }
+            val channelId = lastFocusedChannelId
+            val channelTarget = channelId?.let {
                 channelCardFocusRequesters[it]
             }
-            val restored = (filmTarget != null &&
-                runCatching { filmTarget.requestFocus() }.isSuccess) ||
-                (channelTarget != null &&
-                    runCatching { channelTarget.requestFocus() }.isSuccess)
-            if (!restored) runCatching { liveFocusRequester.requestFocus() }
+            var restored = filmTarget != null &&
+                tvRequestFocusVerified(filmTarget) {
+                    mainRealFocusedKey == "film:$filmId"
+                }
+            if (!restored && activeTab == TvTopTab.FAVORITES) {
+                restored = tvRequestFocusVerified(favFirstFocus) {
+                    mainRealFocusedKey == "favFirst"
+                }
+            }
+            if (!restored) {
+                restored = channelTarget != null &&
+                    tvRequestFocusVerified(channelTarget) {
+                        mainRealFocusedKey == "ch:$channelId"
+                    }
+            }
+            if (!restored) {
+                tvRequestFocusVerified(liveFocusRequester) {
+                    mainRealFocusedKey == "liveTab"
+                }
+            }
         }
     }
 
@@ -6057,12 +6120,14 @@ private fun TvLiveExperienceScreen(
             !liveControlsVisible && vodItem == null
         ) {
             delay(60L)
-            val target = activeChannel?.id?.let { channelCardFocusRequesters[it] }
-            val restored = target != null &&
-                runCatching { target.requestFocus() }.isSuccess
-            if (!restored) {
-                // 无频道卡时焦点留在原处，方向/OK 仍由全屏拦截路径处理。
+            val targetId = activeChannel?.id
+            val target = targetId?.let { channelCardFocusRequesters[it] }
+            if (target != null) {
+                tvRequestFocusVerified(target) {
+                    mainRealFocusedKey == "ch:$targetId"
+                }
             }
+            // 无频道卡时焦点留在原处，方向/OK 仍由全屏拦截路径处理。
         }
     }
     LaunchedEffect(
@@ -6083,12 +6148,19 @@ private fun TvLiveExperienceScreen(
             activeTab != TvTopTab.SETTINGS
         ) {
             delay(60L)
-            val cardTarget = lastFocusedChannelId?.let {
+            val cardId = lastFocusedChannelId
+            val cardTarget = cardId?.let {
                 channelCardFocusRequesters[it]
             }
             val restored = cardTarget != null &&
-                runCatching { cardTarget.requestFocus() }.isSuccess
-            if (!restored) runCatching { liveFocusRequester.requestFocus() }
+                tvRequestFocusVerified(cardTarget) {
+                    mainRealFocusedKey == "ch:$cardId"
+                }
+            if (!restored) {
+                tvRequestFocusVerified(liveFocusRequester) {
+                    mainRealFocusedKey == "liveTab"
+                }
+            }
         }
     }
 
@@ -6279,9 +6351,9 @@ private fun TvLiveExperienceScreen(
                     latestActivePinPrompt != null || latestShowChannelMenu ||
                         latestVodItem != null || latestShowMediaLibrary ||
                         latestShowQrSplitScreen ||
-                        latestActiveTab == TvTopTab.SETTINGS -> Unit
+                        latestActiveTab == TvTopTab.SETTINGS -> false
                     latestLibraryDetailItem != null ||
-                        latestLibraryEpisodeItem != null -> Unit
+                        latestLibraryEpisodeItem != null -> false
                     // 搜索/收藏长按影片卡：切换影视收藏。
                     (latestActiveTab == TvTopTab.SEARCH ||
                         latestActiveTab == TvTopTab.FAVORITES) &&
@@ -6299,7 +6371,8 @@ private fun TvLiveExperienceScreen(
                             } else {
                                 "已取消收藏影片：${item.title}"
                             }
-                        }
+                            true
+                        } else false
                     }
                     // 直播/收藏/搜索长按频道卡：频道菜单（以聚焦卡为准）。
                     latestActiveTab != TvTopTab.SETTINGS &&
@@ -6313,12 +6386,27 @@ private fun TvLiveExperienceScreen(
                             latestDisplayedChannels.isNotEmpty()
                         ) {
                             showChannelMenu = true
-                        }
+                            true
+                        } else false
                     }
-                    else -> Unit
+                    else -> false
                 }
             }
             act.onMediaKey = { code ->
+                // Modal trap for playback keys: next/previous used to
+                // switch channel/episode behind dialogs, settings,
+                // library and PIN/search keyboards. Volume mute stays
+                // global; transport keys only act on playback surfaces.
+                val modalOpen = latestActivePinPrompt != null ||
+                    latestShowChannelMenu || latestAiPanelText != null ||
+                    latestLibraryDetailItem != null ||
+                    latestLibraryEpisodeItem != null ||
+                    latestSearchKeyboardOpen || latestShowMediaLibrary ||
+                    latestShowQrSplitScreen ||
+                    latestActiveTab == TvTopTab.SETTINGS
+                if (!modalOpen ||
+                    code == android.view.KeyEvent.KEYCODE_VOLUME_MUTE
+                ) {
                 val exo = runCatching { playerAdapter.getOrCreatePlayer() }.getOrNull()
                 when (code) {
                     android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ->
@@ -6382,6 +6470,7 @@ private fun TvLiveExperienceScreen(
                     }
                 }
                 touchChrome()
+                }
             }
             act.onWakeChrome = {
                 touchChrome()
@@ -6491,9 +6580,12 @@ private fun TvLiveExperienceScreen(
                     !latestShowMediaLibrary && !latestShowQrSplitScreen &&
                         !latestIsFullscreenPreview -> {
                         activeTab = TvTopTab.SEARCH
-                        uiHandler.postDelayed({
-                            runCatching { searchInputFocus.requestFocus() }
-                        }, 120L)
+                        mainScope.launch {
+                            delay(120L)
+                            tvRequestFocusVerified(searchInputFocus) {
+                                searchInputFocused
+                            }
+                        }
                     }
                 }
             }
@@ -6615,9 +6707,14 @@ private fun TvLiveExperienceScreen(
                 latestSearchKeyboardOpen -> {
                     searchKeyboardOpen = false
                     val target = lastSearchReturnFocus ?: searchInputFocus
-                    uiHandler.postDelayed({
-                        runCatching { target.requestFocus() }
-                    }, 60L)
+                    mainScope.launch {
+                        delay(60L)
+                        if (!tvRequestFocusVerified(target)) {
+                            tvRequestFocusVerified(
+                                searchFirstFilterFocus
+                            ) { mainRealFocusedKey == "searchFirst" }
+                        }
+                    }
                     true
                 }
                 latestSearchInputFocused &&
@@ -6868,7 +6965,7 @@ private fun TvLiveExperienceScreen(
                 cacheSizeBytes = cacheSizeBytes,
                 subscriptionCount = subscriptions.size,
                 channelCount = allChannels.size,
-                availableGroups = allChannels.map { it.group }.distinct().sorted(),
+                availableGroups = availableGroupsCached,
                 customLockedGroups = customLockedGroups,
                 hasPassword = AdultGateHelper.hasPassword(context),
                 subAutoUpdate = subAutoUpdate,
@@ -6879,7 +6976,7 @@ private fun TvLiveExperienceScreen(
                 } else "尚未更新",
                 mergeChannels = mergeChannels,
                 deadRoutePrune = deadRoutePrune,
-                deadRouteCount = deadRouteMap().count { it.value[0] >= 3 },
+                deadRouteCount = deadRouteCountCached,
                 decodeMode = when (decodeMode) {
                     "hardware" -> "硬件解码"
                     "software" -> "软件解码"
@@ -7433,15 +7530,21 @@ private fun TvLiveExperienceScreen(
         LaunchedEffect(vodControlsVisible, vodItem?.id) {
             if (vodControlsVisible && vodMenu == null) {
                 delay(60L)
-                runCatching { vodPlayFocus.requestFocus() }
+                tvRequestFocusVerified(vodPlayFocus) {
+                    mainRealFocusedKey == "vodPlay"
+                }
             }
         }
         LaunchedEffect(vodMenu) {
             delay(60L)
             if (vodMenu != null) {
-                runCatching { menuFirstFocus.requestFocus() }
+                tvRequestFocusVerified(menuFirstFocus) {
+                    mainRealFocusedKey == "vodMenuFirst"
+                }
             } else if (vodControlsVisible) {
-                runCatching { vodPlayFocus.requestFocus() }
+                tvRequestFocusVerified(vodPlayFocus) {
+                    mainRealFocusedKey == "vodPlay"
+                }
             }
         }
         fun seekBy(deltaMs: Long) {
@@ -7669,6 +7772,12 @@ private fun TvLiveExperienceScreen(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth()
+                            // Focus moves refresh idle-hide timer:
+                            // navigating VOD controls no longer lets
+                            // the layer hide under the user.
+                            .onFocusChanged {
+                                if (it.hasFocus) touchChrome()
+                            }
                             .onPreviewKeyEvent { ev ->
                                 if (ev.type ==
                                     KeyEventType.KeyDown &&
@@ -7714,7 +7823,8 @@ private fun TvLiveExperienceScreen(
                                 label = if (vodPlaying) "暂停"
                                     else "播放",
                                 modifier = Modifier
-                                    .focusRequester(vodPlayFocus),
+                                    .focusRequester(vodPlayFocus)
+                                        .then(realFocusTracker("vodPlay")),
                                 primary = true
                             ) {
                                 val exo = runCatching {
@@ -7816,8 +7926,14 @@ private fun TvLiveExperienceScreen(
                             TvPlayerButton(
                                 label = label,
                                 primary = index == episodeIndex,
-                                modifier = if (index == episodeIndex) {
+                                // episodeIndex can be -1 (playing URL
+                                // not in list): then no item owned the
+                                // requester and focus went nowhere.
+                                modifier = if (index ==
+                                    episodeIndex.coerceAtLeast(0)
+                                ) {
                                     Modifier.focusRequester(menuFirstFocus)
+                                        .then(realFocusTracker("vodMenuFirst"))
                                 } else Modifier
                             ) {
                                 vodEpisodeStripVisible = false
@@ -7828,7 +7944,9 @@ private fun TvLiveExperienceScreen(
                 }
                 LaunchedEffect(vodEpisodeStripVisible) {
                     delay(60L)
-                    runCatching { menuFirstFocus.requestFocus() }
+                    tvRequestFocusVerified(menuFirstFocus) {
+                        mainRealFocusedKey == "vodMenuFirst"
+                    }
                 }
             }
             if (vodShowStats) {
@@ -8020,7 +8138,8 @@ private fun TvLiveExperienceScreen(
                                 TvFocusChip(
                                     label = (if (vodVideoTrackOptions.none { it.selected }) "✓ " else "") + "自动（按网络自适应）",
                                     selected = vodVideoTrackOptions.none { it.selected },
-                                    modifier = Modifier.focusRequester(menuFirstFocus),
+                                    modifier = Modifier.focusRequester(menuFirstFocus)
+                                        .then(realFocusTracker("vodMenuFirst")),
                                     onClick = {
                                         applyTrackSelection(playerAdapter, C.TRACK_TYPE_VIDEO, null)
                                         vodMenu = null; touchChrome()
@@ -8619,7 +8738,8 @@ private fun TvLiveExperienceScreen(
                                         selected = liveVideoTrackOptions
                                             .none { it.selected },
                                         modifier = Modifier
-                                            .focusRequester(liveMenuFirstFocus),
+                                            .focusRequester(liveMenuFirstFocus)
+                                            .then(realFocusTracker("liveMenuFirst")),
                                         onClick = {
                                             applyTrackSelection(
                                                 playerAdapter,
@@ -8734,7 +8854,7 @@ private fun TvLiveExperienceScreen(
                                             ) {
                                                 Modifier.focusRequester(
                                                     liveMenuFirstFocus
-                                                )
+                                                ).then(realFocusTracker(\"liveMenuFirst\"))
                                             } else Modifier,
                                             onClick = {
                                                 applyTrackSelection(
@@ -8765,7 +8885,7 @@ private fun TvLiveExperienceScreen(
                                         modifier = if (idx == 0) {
                                             Modifier.focusRequester(
                                                 liveMenuFirstFocus
-                                            )
+                                            ).then(realFocusTracker(\"liveMenuFirst\"))
                                         } else Modifier,
                                         onClick = {
                                             runCatching {
@@ -8807,7 +8927,7 @@ private fun TvLiveExperienceScreen(
                                             modifier = if (index == 0) {
                                                 Modifier.focusRequester(
                                                     liveMenuFirstFocus
-                                                )
+                                                ).then(realFocusTracker(\"liveMenuFirst\"))
                                             } else Modifier,
                                             onClick = {
                                                 if (!isCurrent) {
@@ -8835,7 +8955,7 @@ private fun TvLiveExperienceScreen(
                                 modifier = if (!panelHasFirstItem) {
                                     Modifier.focusRequester(
                                         liveMenuFirstFocus
-                                    )
+                                    ).then(realFocusTracker(\"liveMenuFirst\"))
                                 } else Modifier,
                                 onClick = {
                                     liveMenu = null
@@ -8850,6 +8970,10 @@ private fun TvLiveExperienceScreen(
                 Box(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth()
+                            // Focus moves refresh idle-hide timer.
+                            .onFocusChanged {
+                                if (it.hasFocus) touchChrome()
+                            }
                             .padding(
                                 horizontal = 14.dp, vertical = 10.dp
                             ),
@@ -8863,7 +8987,8 @@ private fun TvLiveExperienceScreen(
                         TvPlayerButton(
                             label = if (livePlaying) "暂停" else "播放",
                             modifier = Modifier
-                                .focusRequester(livePlayFocus),
+                                .focusRequester(livePlayFocus)
+                                .then(realFocusTracker("livePlay")),
                             primary = true
                         ) {
                             val exo = runCatching {
@@ -8938,7 +9063,7 @@ private fun TvLiveExperienceScreen(
                 channels = displayedChannels,
                 currentIndex = currentChannelIndex,
                 channelListState = channelListState,
-                routeCounts = routeCountsFor(allChannels),
+                routeCounts = routeCounts,
                 epgTextFor = { epgTextFor(it) },
                 epgProgressFor = { epgProgressFor(it) },
                 cardFocusRequesters = channelCardFocusRequesters,
@@ -8976,7 +9101,13 @@ private fun TvLiveExperienceScreen(
                     chromeVisible = false
                     touchChrome()
                 },
-                onCardLongClick = { _, _ -> } // 长按统一收口 Activity 650ms 通道，防双触发
+                onCardLongClick = { _, _ -> }, // 长按统一收口 Activity 650ms 通道，防双触发
+                onCardRealFocus = { id, has ->
+                    if (has) mainRealFocusedKey = "ch:$id"
+                    else if (mainRealFocusedKey == "ch:$id") {
+                        mainRealFocusedKey = null
+                    }
+                }
             )
             }
         }
@@ -8990,7 +9121,8 @@ private fun TvLiveExperienceScreen(
         val metaSplitRegex = remember { Regex("[,，/、|]") }
         val searchYearRegex = remember { Regex("(19|20)\\d{2}") }
         val visibleLibrary = remember(
-            libraryItemsCache, securitySessionUnlocked
+            System.identityHashCode(libraryItemsCache),
+            libraryItemsCache.size, securitySessionUnlocked
         ) {
             libraryItemsCache.filter {
                 securitySessionUnlocked || !tvIsProtectedItem(context, it)
@@ -9026,7 +9158,7 @@ private fun TvLiveExperienceScreen(
                 else -> c.contains(cat)
             }
         }
-        val categoryOptions = remember(visibleLibrary) {
+        val categoryOptions = remember(System.identityHashCode(visibleLibrary), visibleLibrary.size) {
             listOf("全部") + listOf(
                 "电视剧", "电影", "动漫", "综艺", "演唱会", "纪录片"
             ).filter { cat ->
@@ -9035,13 +9167,13 @@ private fun TvLiveExperienceScreen(
                 }
             }
         }
-        val genreOptions = remember(visibleLibrary) {
+        val genreOptions = remember(System.identityHashCode(visibleLibrary), visibleLibrary.size) {
             metaOptions { it.genre }
         }
-        val regionOptions = remember(visibleLibrary) {
+        val regionOptions = remember(System.identityHashCode(visibleLibrary), visibleLibrary.size) {
             metaOptions { it.region }
         }
-        val yearOptions = remember(visibleLibrary) {
+        val yearOptions = remember(System.identityHashCode(visibleLibrary), visibleLibrary.size) {
             listOf("全部") + visibleLibrary
                 .mapNotNull {
                     searchYearRegex.find(it.year)?.value
@@ -9049,7 +9181,8 @@ private fun TvLiveExperienceScreen(
         }
         val query = searchQuery.trim()
         val filmResults = remember(
-            visibleLibrary, searchCategory, searchGenre,
+            System.identityHashCode(visibleLibrary), visibleLibrary.size,
+            searchCategory, searchGenre,
             searchRegion, searchYear, query, searchSort
         ) {
         val filmMatched = visibleLibrary.filter { item ->
@@ -9126,6 +9259,8 @@ private fun TvLiveExperienceScreen(
                 logoStyle = logoStyle,
                 activeTab = activeTab,
                 liveFocusRequester = liveFocusRequester,
+                activeTabFocusRequester = searchTabFocus,
+                liveFocusTracker = realFocusTracker("liveTab"),
                 onTab = { tab ->
                     if (tab == TvTopTab.LIBRARY) {
                         showMediaLibrary = true
@@ -9192,6 +9327,10 @@ private fun TvLiveExperienceScreen(
                                                 .first() ->
                                             Modifier.focusRequester(
                                                 searchFirstFilterFocus
+                                            ).then(
+                                                realFocusTracker(
+                                                    "searchFirst"
+                                                )
                                             )
                                         rowIdx ==
                                             filterRows.lastIndex &&
@@ -9230,8 +9369,14 @@ private fun TvLiveExperienceScreen(
                                             ev.key ==
                                             Key.DirectionUp
                                         ) {
+                                            // Up leaves the filter
+                                            // stack to the top nav.
+                                            // Was: bottom search
+                                            // input, whose Up returns
+                                            // here — top nav was
+                                            // unreachable by D-pad.
                                             runCatching {
-                                                searchInputFocus
+                                                searchTabFocus
                                                     .requestFocus()
                                             }
                                             true
@@ -9274,7 +9419,7 @@ private fun TvLiveExperienceScreen(
                                     .getOrPut(ch.id) {
                                         FocusRequester()
                                     }
-                            ),
+                            ).then(realFocusTracker("ch:" + ch.id)),
                             onFocused = {
                                 lastFocusedChannelId = ch.id
                                 lastSearchReturnFocus =
@@ -9374,6 +9519,7 @@ private fun TvLiveExperienceScreen(
                                 .any { it.id == item.id },
                             modifier = Modifier
                                 .focusRequester(cardFocus)
+                                .then(realFocusTracker("film:" + item.id))
                                 .onPreviewKeyEvent { ev ->
                                     if (idx < 6 &&
                                         ev.type ==
@@ -9416,7 +9562,7 @@ private fun TvLiveExperienceScreen(
                         TvBgElevated.copy(alpha = 0.96f)
                     )
                     .border(
-                        width = if (inputFocused) 2.5.dp
+                        width = if (inputFocused) 1.5.dp
                             else 0.dp,
                         color = if (inputFocused) TvAccentCyan
                             else Color.Transparent,
@@ -9494,17 +9640,30 @@ private fun TvLiveExperienceScreen(
                     searchKeyboardOpen = false
                     val target = lastSearchReturnFocus
                         ?: searchFirstFilterFocus
-                    uiHandler.postDelayed({
-                        runCatching { target.requestFocus() }
-                    }, 60L)
+                    mainScope.launch {
+                        delay(60L)
+                        // Return target may be gone after the query
+                        // changed the result set: fall back to the
+                        // first filter chip (real-focus verified).
+                        if (!tvRequestFocusVerified(target)) {
+                            tvRequestFocusVerified(searchFirstFilterFocus) {
+                                mainRealFocusedKey == "searchFirst"
+                            }
+                        }
+                    }
                 },
                 onDismiss = {
                     searchKeyboardOpen = false
                     val target = lastSearchReturnFocus
                         ?: searchInputFocus
-                    uiHandler.postDelayed({
-                        runCatching { target.requestFocus() }
-                    }, 60L)
+                    mainScope.launch {
+                        delay(60L)
+                        if (!tvRequestFocusVerified(target)) {
+                            tvRequestFocusVerified(searchFirstFilterFocus) {
+                                mainRealFocusedKey == "searchFirst"
+                            }
+                        }
+                    }
                 }
             )
         }
@@ -9513,16 +9672,25 @@ private fun TvLiveExperienceScreen(
     // 收藏页（原 6583-6923 行）
     val favoritesContent: @Composable BoxScope.() -> Unit = {
         // ---------- 收藏页：三行同时可见，一块连续背景 ----------
-        val visibleHistory = historyEntries.filter {
-            securitySessionUnlocked ||
-                !TvPinLockManager.isTitleProtected(
-                    context, it.title
-                )
+        // Remembered: these ran on every recomposition (every focus
+        // move) including per-item protected checks.
+        val visibleHistory = remember(
+            System.identityHashCode(historyEntries), historyEntries.size,
+            securitySessionUnlocked
+        ) {
+            historyEntries.filter {
+                securitySessionUnlocked ||
+                    !TvPinLockManager.isTitleProtected(context, it.title)
+            }
         }
-        val visibleFilmFavorites = filmFavorites
-            .distinctBy { it.id }.filter {
+        val visibleFilmFavorites = remember(
+            System.identityHashCode(filmFavorites), filmFavorites.size,
+            securitySessionUnlocked
+        ) {
+            filmFavorites.distinctBy { it.id }.filter {
                 securitySessionUnlocked || !tvIsProtectedItem(context, it)
             }
+        }
         Column(
             modifier = Modifier.fillMaxSize()
                 .verticalScroll(rememberScrollState())
@@ -9533,6 +9701,7 @@ private fun TvLiveExperienceScreen(
                 logoStyle = logoStyle,
                 activeTab = activeTab,
                 liveFocusRequester = liveFocusRequester,
+                liveFocusTracker = realFocusTracker("liveTab"),
                 onTab = { tab ->
                     if (tab == TvTopTab.LIBRARY) {
                         showMediaLibrary = true
@@ -9562,7 +9731,8 @@ private fun TvLiveExperienceScreen(
                         label = "去直播",
                         selected = true,
                         modifier = Modifier
-                            .focusRequester(favFirstFocus),
+                            .focusRequester(favFirstFocus)
+                            .then(realFocusTracker("favFirst")),
                         onClick = {
                             activeTab = TvTopTab.LIVE
                         }
@@ -9586,12 +9756,9 @@ private fun TvLiveExperienceScreen(
                             entry == visibleHistory.first()
                         TvContinueCard(
                             entry = entry,
-                            posterHeaders = libraryItemsCache
-                                .firstOrNull {
-                                    it.id == entry.refId
-                                }?.headers ?: emptyMap(),
-                            posterConfig = libraryItemsCache
-                                .firstOrNull { it.id == entry.refId }
+                            posterHeaders = libraryById[entry.refId]
+                                ?.headers ?: emptyMap(),
+                            posterConfig = libraryById[entry.refId]
                                 ?.let { tvPosterConfigFor(context, it) }
                                 ?: TvWebDavConfig(),
                             modifier = Modifier.focusRequester(
@@ -9600,6 +9767,11 @@ private fun TvLiveExperienceScreen(
                                     .getOrPut(
                                         "hist:" + entry.url
                                     ) { FocusRequester() }
+                            ).then(
+                                realFocusTracker(
+                                    if (isFirst) "favFirst"
+                                    else "film:hist:" + entry.url
+                                )
                             ),
                             onFocused = {
                                 lastFocusedFilmId =
@@ -9775,6 +9947,11 @@ private fun TvLiveExperienceScreen(
                                             .getOrPut(item.id) {
                                                 FocusRequester()
                                             }
+                                    )
+                                    .then(
+                                        realFocusTracker(
+                                            "film:" + item.id
+                                        )
                                     ),
                                 onFocused = {
                                     lastFocusedFilmId = item.id
@@ -9832,7 +10009,7 @@ private fun TvLiveExperienceScreen(
                                     .getOrPut(ch.id) {
                                         FocusRequester()
                                     }
-                            ),
+                            ).then(realFocusTracker("ch:" + ch.id)),
                             onFocused = {
                                 lastFocusedChannelId = ch.id
                             },
@@ -9876,6 +10053,7 @@ private fun TvLiveExperienceScreen(
                 logoStyle = logoStyle,
                 activeTab = activeTab,
                 liveFocusRequester = liveFocusRequester,
+                liveFocusTracker = realFocusTracker("liveTab"),
                 onTab = { tab ->
                     if (tab == TvTopTab.LIBRARY) {
                         showMediaLibrary = true
@@ -10019,7 +10197,7 @@ private fun TvLiveExperienceScreen(
                     channels = displayedChannels,
                     currentIndex = currentChannelIndex,
                     channelListState = channelListState,
-                    routeCounts = routeCountsFor(allChannels),
+                    routeCounts = routeCounts,
                     epgTextFor = { epgTextFor(it) },
                     epgProgressFor = { epgProgressFor(it) },
                     cardFocusRequesters =
@@ -10056,7 +10234,13 @@ private fun TvLiveExperienceScreen(
                         chromeVisible = false
                         touchChrome()
                     },
-                    onCardLongClick = { _, _ -> } // 长按统一收口 Activity 650ms 通道，防双触发
+                    onCardLongClick = { _, _ -> }, // 长按统一收口 Activity 650ms 通道，防双触发
+                    onCardRealFocus = { id, has ->
+                        if (has) mainRealFocusedKey = "ch:$id"
+                        else if (mainRealFocusedKey == "ch:$id") {
+                            mainRealFocusedKey = null
+                        }
+                    }
                 )
             }
         }
@@ -10538,7 +10722,9 @@ private fun TvLiveExperienceScreen(
 }
 
 // tvg-logo 台标内存缓存（真实订阅台标；失败缓存 null 不反复请求，首字占位）
-private val tvLogoCache = mutableMapOf<String, Bitmap?>()
+// Bounded: unbounded map retained every logo (and failure) for the
+// process lifetime while scrolling thousands of channels.
+private val tvLogoCache = LinkedHashMap<String, Bitmap?>()
 // 台标并发闸：可见台卡几十张同时拉图与直播流抢带宽/连接，
 // 限 4 并发；解码降采样到台卡实际尺寸量级，防大图占堆。
 private val tvLogoGate = kotlinx.coroutines.sync.Semaphore(4)
@@ -10561,7 +10747,20 @@ private suspend fun loadTvChannelLogo(url: String, headers: Map<String, String>)
             try {
                 if (conn.responseCode !in 200..299) null
                 else conn.inputStream.use { input ->
-                    val bytes = input.readBytes()
+                    // Cap logo bytes: readBytes() was unbounded, a huge
+                    // or endless logo response could OOM the TV box.
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    var overflow = false
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        total += read
+                        if (total > 2 * 1024 * 1024) { overflow = true; break }
+                        out.write(buf, 0, read)
+                    }
+                    val bytes = if (overflow) ByteArray(0) else out.toByteArray()
                     val bounds = BitmapFactory.Options()
                         .apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeByteArray(
@@ -10585,7 +10784,12 @@ private suspend fun loadTvChannelLogo(url: String, headers: Map<String, String>)
     } finally {
         tvLogoGate.release()
     }
-    synchronized(tvLogoCache) { tvLogoCache[url] = bmp }
+    synchronized(tvLogoCache) {
+        tvLogoCache[url] = bmp
+        while (tvLogoCache.size > 256) {
+            tvLogoCache.remove(tvLogoCache.keys.first())
+        }
+    }
     return bmp
 }
 
@@ -10630,7 +10834,7 @@ private fun TvChannelPosterCard(
                     .copy(alpha = if (active) 0.96f else surfaceAlpha)
             )
             .border(
-                width = if (focused) 2.5.dp else 0.dp,
+                width = if (focused) 1.5.dp else 0.dp,
                 color = if (focused) TvAccentCyan else Color.Transparent,
                 shape = RoundedCornerShape(10.dp)
             )
@@ -10769,7 +10973,7 @@ private fun TvFocusChip(
                 }
             )
             .border(
-                width = if (focused && !noBorderFocus) 2.5.dp else 0.dp,
+                width = if (focused && !noBorderFocus) 1.5.dp else 0.dp,
                 color = if (focused && !noBorderFocus) TvAccentCyan
                     else Color.Transparent,
                 shape = RoundedCornerShape(radius.dp)
@@ -11274,6 +11478,8 @@ private fun TvMainTopBar(
     logoStyle: String,
     activeTab: TvTopTab,
     liveFocusRequester: FocusRequester? = null,
+    activeTabFocusRequester: FocusRequester? = null,
+    liveFocusTracker: Modifier = Modifier,
     onTab: (TvTopTab) -> Unit
 ) {
     Row(
@@ -11306,10 +11512,18 @@ private fun TvMainTopBar(
                     selected = activeTab == tab,
                     compact = true,
                     bare = true,
-                    modifier = if (tab == TvTopTab.LIVE &&
-                        liveFocusRequester != null
-                    ) Modifier.focusRequester(liveFocusRequester)
-                    else Modifier,
+                    modifier = when {
+                        tab == TvTopTab.LIVE &&
+                            liveFocusRequester != null ->
+                            Modifier.focusRequester(liveFocusRequester)
+                                .then(liveFocusTracker)
+                        tab == activeTab &&
+                            activeTabFocusRequester != null ->
+                            Modifier.focusRequester(
+                                activeTabFocusRequester
+                            )
+                        else -> Modifier
+                    },
                     onClick = { onTab(tab) }
                 )
             }
@@ -11335,7 +11549,8 @@ private fun TvLiveBottomBar(
     onSubCategory: (String) -> Unit,
     onCardFocused: (Int, TvChannelItem) -> Unit,
     onCardClick: (Int, TvChannelItem) -> Unit,
-    onCardLongClick: (Int, TvChannelItem) -> Unit
+    onCardLongClick: (Int, TvChannelItem) -> Unit,
+    onCardRealFocus: (String, Boolean) -> Unit = { _, _ -> }
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -11387,7 +11602,9 @@ private fun TvLiveBottomBar(
                             cardFocusRequesters.getOrPut(ch.id) {
                                 FocusRequester()
                             }
-                        ),
+                        ).onFocusChanged {
+                            onCardRealFocus(ch.id, it.hasFocus)
+                        },
                         onFocused = { onCardFocused(idx, ch) },
                         onHover = { onCardFocused(idx, ch) },
                         onClick = { onCardClick(idx, ch) },
@@ -11407,6 +11624,7 @@ private fun TvPlayerButton(
     modifier: Modifier = Modifier,
     primary: Boolean = false,
     enabled: Boolean = true,
+    onFocused: () -> Unit = {},
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -11429,13 +11647,16 @@ private fun TvPlayerButton(
                 RoundedCornerShape(22.dp)
             )
             .border(
-                width = if (focused) 2.5.dp else 0.dp,
+                width = if (focused) 1.5.dp else 0.dp,
                 color = if (focused) TvAccentCyan
                     else Color.Transparent,
                 shape = RoundedCornerShape(22.dp)
             )
             .hoverable(interaction)
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            }
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
@@ -11494,7 +11715,7 @@ private fun TvMainPosterCard(
                 .clip(RoundedCornerShape(10.dp))
                 .background(TvBgSurface.copy(alpha = 0.35f))
                 .border(
-                    width = if (focused) 2.5.dp else 0.dp,
+                    width = if (focused) 1.5.dp else 0.dp,
                     color = if (focused) TvAccentCyan else Color.Transparent,
                     shape = RoundedCornerShape(10.dp)
                 )
@@ -11599,7 +11820,7 @@ private fun TvContinueCard(
                 .clip(RoundedCornerShape(10.dp))
                 .background(TvBgSurface.copy(alpha = 0.35f))
                 .border(
-                    width = if (focused) 2.5.dp else 0.dp,
+                    width = if (focused) 1.5.dp else 0.dp,
                     color = if (focused) TvAccentCyan else Color.Transparent,
                     shape = RoundedCornerShape(10.dp)
                 )
@@ -11650,7 +11871,7 @@ private fun TvContinueCard(
                         else Color.Black.copy(alpha = 0.55f)
                     )
                     .border(
-                        width = if (playFocused) 2.5.dp else 0.dp,
+                        width = if (playFocused) 1.5.dp else 0.dp,
                         color = if (playFocused) Color.White
                             else Color.Transparent,
                         shape = CircleShape
@@ -11748,7 +11969,7 @@ private fun TvFavChannelCard(
             }
             .clip(RoundedCornerShape(12.dp))
             .border(
-                width = if (focused) 2.5.dp else 0.dp,
+                width = if (focused) 1.5.dp else 0.dp,
                 color = if (focused) TvAccentCyan else Color.Transparent,
                 shape = RoundedCornerShape(12.dp)
             )
@@ -11857,10 +12078,12 @@ private fun TvMountQrImportScreen(
                     color = Color(0xFFFFC9C9), fontSize = 14.sp
                 )
                 else -> {
-                    val qrBitmap = remember(current.qrContent) {
-                        runCatching {
-                            generateRealQrBitmap(current.qrContent, 512)
-                        }.getOrNull()
+                    var qrBitmap by remember {
+                        mutableStateOf<android.graphics.Bitmap?>(null)
+                    }
+                    LaunchedEffect(current.qrContent) {
+                        qrBitmap = tvQrBitmapPeek(current.qrContent)
+                            ?: tvQrBitmapCached(current.qrContent)
                     }
                     if (qrBitmap != null) {
                         Box(
